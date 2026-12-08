@@ -136,6 +136,10 @@ fn tun_online_offline_db() {
         registered_at: None,
         last_seen_at: None,
         expires_at: None,
+        last_error: None,
+        last_error_kind: None,
+        last_error_at: None,
+        last_error_transport: None,
     };
     db::upsert_tun(&conn, &tun).unwrap();
 

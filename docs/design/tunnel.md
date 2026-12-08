@@ -154,6 +154,85 @@ opens any request stream on that connection. An invalid token closes
 the connection and is logged the same way an invalid WebSocket token
 is.
 
+## The tun row's last connection error
+
+A refused connection used to leave no trace outside the gateway's log:
+the admin's `/tun` page said "offline", the sites behind the tun
+answered 502, and the operator had to SSH to the gateway to learn why.
+Since issue #285 the reason lives on the `tun` row itself, in four
+columns added by the V18 migration:
+
+| column | holds |
+| --- | --- |
+| `last_error` | the gateway's own technical wording. It may name the tun; it never carries the token or the token's sha256 |
+| `last_error_kind` | one of the five kinds below |
+| `last_error_at` | RFC-3339, when the gateway recorded it |
+| `last_error_transport` | `quic` or `tcp` — the transport the attempt came in on |
+
+`last_error_kind` is a **closed set**, so the dashboard can localise
+and aggregate on it while the free text keeps the detail:
+
+| kind | the gateway refused the connection because |
+| --- | --- |
+| `token_mismatch` | the name exists, but the presented token's sha256 is not the stored `token_hash` |
+| `expired` | the token matched, but `expires_at` is in the past |
+| `disabled` | the token matched, but the row is `enabled = 0` |
+| `protocol_version` | the tun speaks a protocol version the gateway does not |
+| `duplicate_name` | a session under the same name is already registered |
+
+The rules around the four columns:
+
+- **Only a failure the gateway can attribute to a row is recorded.** An
+  unknown name, a malformed `AUTH` line, an upgrade request without
+  `?name=`, a handshake that never completes and a database read that
+  fails have no row to show it on — they stay in the log. A name the
+  `tun` table does not hold never costs a write, because the tunnel
+  port is usually public and anyone can send it names.
+- **One write per name per ten seconds.** The throttle is process-local
+  and keyed by the tun's name; a name that is already failing keeps the
+  error it has, so a client retrying with a wrong token cannot turn the
+  database into the bottleneck. The throttle map only ever holds names
+  that have a row.
+- **A successful connection clears all four columns** and sets
+  `online`. The error describes the current failure, so there is no
+  history and no "clear" button.
+- **The tunnel path owns the columns.** `db::upsert_tun` does not write
+  them, so an admin or dashboard write — which reads the whole row,
+  changes a field and writes it back — cannot blank a recorded error.
+  Rotating the token, toggling `enabled` or moving `expires_at` leaves
+  it alone; the next connection attempt overwrites or clears it.
+- **Recording is a side channel.** A throttled write, a missing row or a
+  database that refuses the write only produces a log line; the
+  handshake and the request path never see it. The writes run on the
+  blocking pool, like every other database access.
+- **The answer the tun receives does not change.** The gateway tells a
+  wrong token and an expired one apart *internally*; both are still a
+  401, a disabled tun is still a 403, and a database failure is still a
+  500. The wire protocol is a published contract, and a finer answer
+  would also tell a caller whether a name exists.
+
+## What `tun.online` means
+
+`online` says "this gateway has a live session for the tun" — nothing
+more. Two things used to break that:
+
+- it was only written when a session registered or ended, so a gateway
+  that was killed left every tun "online" for good;
+- during a graceful reload the outgoing generation closed its sessions
+  and wrote "offline" **after** the incoming generation had already
+  registered the reconnecting tun.
+
+So a generation marks every tun offline when it starts — before any
+tunnel listener accepts — and a generation that is draining does not
+write "offline" when a session ends. The cost is that a tun shows
+"offline" for the moment between the handover and its reconnect.
+
+Both `/tun` (the list page and the edit page) and the dashboard's
+`TunView` show the recorded error next to the status: an offline tun
+with an error gets a red badge, a disabled one keeps its amber badge
+and a duplicate name keeps the green one. See
+[`docs/apis/dash.md`](../apis/dash.md) for the view.
+
 ## The QUIC certificate and the tun's trust in it
 
 The tunnel has no public hostname of its own, so the gateway generates

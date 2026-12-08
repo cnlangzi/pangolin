@@ -119,6 +119,10 @@ fn admin_tun_crud() {
         registered_at: None,
         last_seen_at: None,
         expires_at: None,
+        last_error: None,
+        last_error_kind: None,
+        last_error_at: None,
+        last_error_transport: None,
     };
 
     // Create
@@ -162,6 +166,10 @@ fn admin_tun_auth() {
             registered_at: None,
             last_seen_at: None,
             expires_at: None,
+            last_error: None,
+            last_error_kind: None,
+            last_error_at: None,
+            last_error_transport: None,
         },
     )
     .unwrap();

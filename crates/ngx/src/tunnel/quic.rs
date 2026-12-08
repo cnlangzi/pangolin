@@ -31,15 +31,16 @@ use log::{info, warn};
 use std::sync::{LazyLock, Mutex};
 use tokio::io::AsyncWriteExt;
 
+use pangolin_core::types::TunErrorKind;
 use pangolin_tun::{
-    QuicBiStream, QuicCert, QuicServerTransport, TUNNEL_PROTOCOL_VERSION, TunnelTransport,
-    bind_endpoint_with_socket, decode_auth, encode_auth_reply, protocol_version_mismatch,
-    read_crlf_line,
+    QuicBiStream, QuicCert, QuicServerTransport, TUNNEL_PROTOCOL_VERSION, TransportKind,
+    TunnelTransport, bind_endpoint_with_socket, decode_auth, encode_auth_reply,
+    protocol_version_mismatch, read_crlf_line,
 };
 
 use crate::App;
 use crate::runtime::{Service, ServiceContext};
-use crate::tunnel::validate_token;
+use crate::tunnel::authenticate;
 
 /// How long the gateway waits for the tun's `AUTH` control line.
 ///
@@ -257,21 +258,32 @@ async fn handle_quic_client(app: Arc<App>, connection: quinn::Connection) -> any
     if version != TUNNEL_PROTOCOL_VERSION {
         let msg = protocol_version_mismatch(TUNNEL_PROTOCOL_VERSION, version);
         warn!("tunnel {}: {}", tun_name, msg);
+        crate::tunnel::record_tun_error(
+            &app,
+            &tun_name,
+            TunErrorKind::ProtocolVersion,
+            &msg,
+            TransportKind::Quic,
+        )
+        .await;
         let _ = control.write_all(&encode_auth_reply(Err(&msg))).await;
         let _ = control.flush().await;
         connection.close(0u32.into(), msg.as_bytes());
         return Ok(());
     }
 
-    match validate_token(&app, &token, &tun_name).await {
+    match authenticate(&app, &token, &tun_name, TransportKind::Quic).await {
         Ok(()) => {}
-        Err(status) => {
-            let reason = match status {
+        Err(failure) => {
+            let reason = match failure.status {
                 401 => "Unauthorized",
                 403 => "Forbidden",
                 _ => "Internal Server Error",
             };
-            warn!("tunnel auth failed for {}: status {}", tun_name, status);
+            warn!(
+                "tunnel auth failed for {}: status {}",
+                tun_name, failure.status
+            );
             let _ = control.write_all(&encode_auth_reply(Err(reason))).await;
             let _ = control.flush().await;
             connection.close(0u32.into(), reason.as_bytes());
@@ -290,6 +302,14 @@ async fn handle_quic_client(app: Arc<App>, connection: quinn::Connection) -> any
         Arc::new(QuicServerTransport::new(connection.clone()));
     if !app.register_tun(tun_name.clone(), transport.clone()).await {
         warn!("tunnel: duplicate tun_name '{}' rejected", tun_name);
+        crate::tunnel::record_tun_error(
+            &app,
+            &tun_name,
+            TunErrorKind::DuplicateName,
+            "another session for this tunnel node is already registered",
+            TransportKind::Quic,
+        )
+        .await;
         connection.close(0u32.into(), b"duplicate tun name");
         return Ok(());
     }

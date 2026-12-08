@@ -494,13 +494,37 @@ keeps the stored one.
   "registered_at": null,
   "last_seen_at": null,
   "expires_at": null,
-  "has_token": true
+  "has_token": true,
+  "last_error": "the tunnel node presented a token that does not match the stored one",
+  "last_error_kind": "token_mismatch",
+  "last_error_at": "2026-12-08T01:45:11Z",
+  "last_error_transport": "quic"
 }
 ```
 
 The token is **never** part of a read answer. It is returned exactly
 once — in the answer of the `POST` that created the tunnel, and in the
 answer of the `PUT` that rotated it.
+
+The four `last_error*` keys are **always present** and `null` for a tun
+the gateway has never refused (issue #285). `last_error` is the
+gateway's own technical wording and is not translated — `last_error_kind`
+is the closed set to localise and aggregate on:
+
+| `last_error_kind` | the gateway refused the connection because |
+| --- | --- |
+| `token_mismatch` | the presented token's sha256 is not the stored one |
+| `expired` | the token's `expires_at` is in the past |
+| `disabled` | the row is `enabled = 0` |
+| `protocol_version` | the tun speaks a protocol version the gateway does not |
+| `duplicate_name` | a session under the same name is already registered |
+
+`last_error_transport` is `quic` or `tcp`. The text never carries the
+token or its sha256, and a successful connection clears all four — the
+keys are an **additive** change: no existing key changed type or
+meaning, so the API version does not move. See
+[tunnel design](../design/tunnel.md) for when the gateway records an
+error and when it does not.
 
 **Write body**:
 
@@ -1038,6 +1062,16 @@ both numbers and says that the dashboard's next sync will overwrite the
 local change, so the operator is not surprised by it.
 
 ### The upgrades
+
+#### Additive changes that did not move the version
+
+**`TunView` gained four keys (issue #285).** `last_error`,
+`last_error_kind`, `last_error_at` and `last_error_transport` are
+always present and `null` when the gateway has never refused the tun.
+No existing key changed type or meaning and nothing in the signing
+protocol changed, so the version stays at **v3**: a dashboard that
+ignores the four keys keeps working, and one that reads them needs no
+new signature. The `V18` migration adds the columns behind them.
 
 #### To v3 (issue #273)
 

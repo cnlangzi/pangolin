@@ -389,6 +389,77 @@ pub struct Tun {
     pub last_seen_at: Option<DateTime<Utc>>,
     /// Per-tun token expiry. `None` = never expires.
     pub expires_at: Option<DateTime<Utc>>,
+    /// The gateway's own wording of the last refused connection
+    /// (V18, issue #285). Never carries the token or its sha256.
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// One of [`TunErrorKind`]'s spellings; `None` when the tun has
+    /// never failed.
+    #[serde(default)]
+    pub last_error_kind: Option<String>,
+    /// When the gateway recorded `last_error`.
+    #[serde(default)]
+    pub last_error_at: Option<DateTime<Utc>>,
+    /// The transport the refused connection came in on — `quic` or
+    /// `tcp`.
+    #[serde(default)]
+    pub last_error_transport: Option<String>,
+}
+
+/// Why the gateway refused a tunnel node's connection (V18, issue #285).
+///
+/// The kind is a **closed set**: the dashboard localises and aggregates
+/// on it, while the free-text `tun.last_error` keeps the detail. The
+/// database read failure is deliberately absent — when the gateway
+/// cannot read the row it cannot write the reason either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunErrorKind {
+    /// The name exists, but the presented token's sha256 is not the
+    /// stored `token_hash`.
+    TokenMismatch,
+    /// The token matched, but `expires_at` is in the past.
+    Expired,
+    /// The token matched, but the row is `enabled = 0`.
+    Disabled,
+    /// The tun speaks a protocol version the gateway does not.
+    ProtocolVersion,
+    /// A session under the same name is already registered.
+    DuplicateName,
+}
+
+impl TunErrorKind {
+    /// Every kind — the closed set the pages and the dashboard map.
+    pub const ALL: [TunErrorKind; 5] = [
+        TunErrorKind::TokenMismatch,
+        TunErrorKind::Expired,
+        TunErrorKind::Disabled,
+        TunErrorKind::ProtocolVersion,
+        TunErrorKind::DuplicateName,
+    ];
+
+    /// The kind a stored `tun.last_error_kind` names, if it names one of
+    /// the five. `None` for a value an older or newer gateway wrote.
+    pub fn from_stored(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+    }
+
+    /// The spelling stored in `tun.last_error_kind`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TunErrorKind::TokenMismatch => "token_mismatch",
+            TunErrorKind::Expired => "expired",
+            TunErrorKind::Disabled => "disabled",
+            TunErrorKind::ProtocolVersion => "protocol_version",
+            TunErrorKind::DuplicateName => "duplicate_name",
+        }
+    }
+}
+
+impl std::fmt::Display for TunErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Lifecycle state of a `certs` row (issue #45).

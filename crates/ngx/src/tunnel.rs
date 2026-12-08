@@ -50,10 +50,12 @@ use std::time::{Duration, Instant};
 use fastwebsockets::{Role as WsRole, WebSocket};
 use log::{debug, error, info, warn};
 
+use pangolin_core::db::TunAuthState;
+use pangolin_core::types::TunErrorKind;
 use pangolin_tun::{
-    TUNNEL_PROTOCOL_VERSION, TUNNEL_VERSION_HEADER, TunnelRole, TunnelTransport, bearer_token,
-    protocol_version_mismatch, read_ws_upgrade_request, tunnel_over_websocket, write_http_error,
-    write_ws_accept_response,
+    TUNNEL_PROTOCOL_VERSION, TUNNEL_VERSION_HEADER, TransportKind, TunnelRole, TunnelTransport,
+    bearer_token, protocol_version_mismatch, read_ws_upgrade_request, tunnel_over_websocket,
+    write_http_error, write_ws_accept_response,
 };
 
 use crate::App;
@@ -191,48 +193,217 @@ pub(crate) async fn close_sessions_for_drain(budget: Duration) {
 
 // ---- Auth ----
 
+/// Why the gateway refused a tun's connection (issue #285).
+///
+/// The status is what the tun is told — it does not change with this
+/// issue; the wire protocol is a published contract. The `kind` and
+/// `message` are what the **operator** is told, on the `tun` row.
+///
+/// `kind` is `None` when nothing can be attributed to a row: an unknown
+/// name has no row, and a database that cannot be read cannot be
+/// written either.
+#[derive(Debug)]
+pub(crate) struct AuthFailure {
+    pub(crate) status: u16,
+    pub(crate) kind: Option<TunErrorKind>,
+    pub(crate) message: String,
+}
+
+impl AuthFailure {
+    /// A refusal the gateway cannot record on a row.
+    fn unrecorded(status: u16) -> Self {
+        Self {
+            status,
+            kind: None,
+            message: String::new(),
+        }
+    }
+
+    /// A refusal the gateway records on the tun's row.
+    fn recorded(status: u16, kind: TunErrorKind, message: &str) -> Self {
+        Self {
+            status,
+            kind: Some(kind),
+            message: message.to_string(),
+        }
+    }
+}
+
 /// Validate a tun's (name, token) against the `tun` table.
 ///
-/// V3: `auth_tun` hashes the inbound token and compares
-/// against `tun.token_hash`. We hash *here* in the call
-/// path; the DB lookup is just the equality check.
-pub(crate) async fn validate_token(app: &App, token: &str, tun_name: &str) -> Result<(), u16> {
+/// V3: the inbound token is hashed and compared against
+/// `tun.token_hash`. Issue #285 looks the row up by name first, so the
+/// gateway can tell a wrong token from an expired one — the answer the
+/// tun receives is unchanged (401 / 403 / 500).
+///
+/// No message here may carry the presented token or its sha256: the
+/// text lands on the row and in the dashboard's view.
+pub(crate) async fn validate_token(
+    app: &App,
+    token: &str,
+    tun_name: &str,
+) -> Result<(), AuthFailure> {
     // The lookup runs on the blocking pool: it is a synchronous
     // SQLite call, and a worker thread that runs one is a worker
     // thread that is not proxying requests (issue #254).
     let token = token.to_string();
     let tun_name = tun_name.to_string();
-    let row = match app
-        .with_db(move |conn| pangolin_core::db::auth_tun(conn, &tun_name, &token))
+    let state = match app
+        .with_db(move |conn| pangolin_core::db::tun_auth_state(conn, &tun_name, &token))
         .await
     {
-        Ok(Ok(row)) => row,
+        Ok(Ok(state)) => state,
         // A refused read and a panicked read are the same answer for
         // the client: the gateway could not check the token.
-        Ok(Err(_)) | Err(_) => return Err(500),
+        Ok(Err(_)) | Err(_) => return Err(AuthFailure::unrecorded(500)),
     };
-    let now = chrono::Utc::now();
-    match row {
-        None => Err(401),
-        Some((false, _)) => Err(403),
-        Some((true, None)) => Ok(()),
-        Some((true, Some(expires_at))) if expires_at > now => Ok(()),
-        Some((true, Some(_))) => Err(401),
+    match state {
+        TunAuthState::Authenticated => Ok(()),
+        TunAuthState::UnknownName => Err(AuthFailure::unrecorded(401)),
+        TunAuthState::TokenMismatch => Err(AuthFailure::recorded(
+            401,
+            TunErrorKind::TokenMismatch,
+            "the tunnel node presented a token that does not match the stored one",
+        )),
+        TunAuthState::Disabled => Err(AuthFailure::recorded(
+            403,
+            TunErrorKind::Disabled,
+            "the tunnel node is disabled",
+        )),
+        TunAuthState::Expired => Err(AuthFailure::recorded(
+            401,
+            TunErrorKind::Expired,
+            "the tunnel node's token has expired",
+        )),
     }
 }
 
+/// Validate a tun's credential **and** record why it was refused.
+///
+/// Both transports call this, so the row says the same thing whichever
+/// one the tun came in on — the answer the tun receives is the
+/// [`AuthFailure`]'s status, unchanged by the recording.
+pub(crate) async fn authenticate(
+    app: &App,
+    token: &str,
+    tun_name: &str,
+    transport: TransportKind,
+) -> Result<(), AuthFailure> {
+    match validate_token(app, token, tun_name).await {
+        Ok(()) => Ok(()),
+        Err(failure) => {
+            if let Some(kind) = failure.kind {
+                record_tun_error(app, tun_name, kind, &failure.message, transport).await;
+            }
+            Err(failure)
+        }
+    }
+}
+
+/// The smallest gap between two recorded errors for one tun name.
+///
+/// The tunnel port is usually public: a client that knows a tun's name
+/// can retry with a wrong token as fast as it likes, and every attempt
+/// would otherwise be a database write. A name that is already failing
+/// keeps the error it has.
+const ERROR_WRITE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// When the gateway last wrote an error for a tun name — derived data,
+/// so it lives in the process and not in the database (issue #285).
+static LAST_ERROR_WRITE: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Record on the tun's row why a connection was refused (issue #285).
+///
+/// A side channel in every direction: a throttled write, a missing row
+/// or a database that refuses the write only ever produces a log line —
+/// the handshake and the request path never see it.
+///
+/// An attempt against a name with no row is **not** recorded: there is
+/// nothing to show it on, and the row check is what keeps an unknown
+/// name from costing a write (and the throttle map from growing with
+/// names nobody configured).
+pub(crate) async fn record_tun_error(
+    app: &App,
+    tun_name: &str,
+    kind: TunErrorKind,
+    message: &str,
+    transport: TransportKind,
+) {
+    {
+        let last = LAST_ERROR_WRITE.lock().expect("the error throttle");
+        if let Some(at) = last.get(tun_name)
+            && at.elapsed() < ERROR_WRITE_INTERVAL
+        {
+            debug!("tunnel: the error for {tun_name} is throttled");
+            return;
+        }
+    }
+    let name = tun_name.to_string();
+    let message = message.to_string();
+    let transport = transport.as_str();
+    let written = app
+        .with_db(move |conn| {
+            if !pangolin_core::db::tun_exists(conn, &name)? {
+                return Ok(false);
+            }
+            pangolin_core::db::set_tun_last_error(conn, &name, kind, &message, transport)
+        })
+        .await;
+    match written {
+        Ok(Ok(true)) => {
+            LAST_ERROR_WRITE
+                .lock()
+                .expect("the error throttle")
+                .insert(tun_name.to_string(), Instant::now());
+        }
+        Ok(Ok(false)) => {}
+        Ok(Err(e)) => warn!("tunnel: could not record the error for {tun_name}: {e}"),
+        Err(e) => warn!("tunnel: the error write for {tun_name} panicked: {e}"),
+    }
+}
+
+/// Forget a tun's recorded error when it comes back.
+///
+/// The error describes the *current* failure, so a tun that connects
+/// again has none — and a successful connection is also the only thing
+/// that makes `online` true, so the two travel together (issue #285).
 pub(crate) async fn mark_tun_online(app: &App, tun_name: &str) {
     let tun_name = tun_name.to_string();
     let _ = app
-        .with_db(move |conn| pangolin_core::db::set_tun_online(conn, &tun_name, true))
+        .with_db(move |conn| {
+            pangolin_core::db::clear_tun_last_error(conn, &tun_name)?;
+            pangolin_core::db::set_tun_online(conn, &tun_name, true)
+        })
         .await;
 }
 
 pub(crate) async fn mark_tun_offline(app: &App, tun_name: &str) {
+    // A draining generation is handing its sessions to the incoming
+    // one, which registers them again — writing "offline" here would
+    // overwrite the incoming generation's "online" (issue #285).
+    if crate::runtime::is_draining() {
+        info!("tunnel: {tun_name} disconnected while draining — not marking it offline");
+        return;
+    }
     let tun_name = tun_name.to_string();
     let _ = app
         .with_db(move |conn| pangolin_core::db::set_tun_online(conn, &tun_name, false))
         .await;
+}
+
+/// Mark every tun offline — the state a generation starts from.
+///
+/// `tun.online` is only written when a session registers or ends, so a
+/// gateway that was killed left its tuns "online" for good. Called
+/// before any tunnel listener accepts (issue #285).
+pub(crate) async fn mark_every_tun_offline(app: &App) {
+    match app.with_db(pangolin_core::db::mark_all_tuns_offline).await {
+        Ok(Ok(n)) if n > 0 => info!("tunnel: {n} tun(s) were left online by the previous run"),
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => warn!("tunnel: could not reset the tun online flags: {e}"),
+        Err(e) => warn!("tunnel: the tun online reset panicked: {e}"),
+    }
 }
 
 // ---- Main tunnel server ----
@@ -374,6 +545,14 @@ async fn handle_client(
         .and_then(|(_, v)| v.trim().parse::<u32>().ok());
     if let Err(msg) = check_protocol_version(peer_version) {
         warn!("tunnel {}: {}", tun_name, msg);
+        record_tun_error(
+            &app,
+            &tun_name,
+            TunErrorKind::ProtocolVersion,
+            &msg,
+            TransportKind::Tcp,
+        )
+        .await;
         write_http_error(&mut tcp_stream, 400, &msg).await?;
         return Ok(());
     }
@@ -391,16 +570,19 @@ async fn handle_client(
         }
     };
 
-    match validate_token(&app, &token, &tun_name).await {
+    match authenticate(&app, &token, &tun_name, TransportKind::Tcp).await {
         Ok(()) => {}
-        Err(status) => {
-            warn!("tunnel auth failed for {}: status {}", tun_name, status);
-            let reason = match status {
+        Err(failure) => {
+            warn!(
+                "tunnel auth failed for {}: status {}",
+                tun_name, failure.status
+            );
+            let reason = match failure.status {
                 401 => "Unauthorized",
                 403 => "Forbidden",
                 _ => "Internal Server Error",
             };
-            write_http_error(&mut tcp_stream, status, reason).await?;
+            write_http_error(&mut tcp_stream, failure.status, reason).await?;
             return Ok(());
         }
     }
@@ -434,6 +616,14 @@ async fn handle_client(
     let transport: Arc<dyn TunnelTransport> = Arc::new(tunnel);
     if !app.register_tun(tun_name.clone(), transport.clone()).await {
         warn!("tunnel: duplicate tun_name '{}' rejected", tun_name);
+        record_tun_error(
+            &app,
+            &tun_name,
+            TunErrorKind::DuplicateName,
+            "another session for this tunnel node is already registered",
+            TransportKind::Tcp,
+        )
+        .await;
         return Ok(());
     }
 
@@ -520,5 +710,515 @@ mod tests {
     fn a_missing_protocol_version_is_refused() {
         let err = check_protocol_version(None).unwrap_err();
         assert!(err.contains(TUNNEL_VERSION_HEADER), "{err}");
+    }
+
+    // ──────────────────────────────────────────────────────────────────
+    // The tun row's last connection error (issue #285).
+    //
+    // Every test uses a **name of its own**: the throttle that keeps a
+    // failing tun from being written on every attempt is process-wide
+    // and keyed by name.
+    // ──────────────────────────────────────────────────────────────────
+
+    use pangolin_core::CertManager;
+    use pangolin_core::config::Config;
+    use pangolin_core::types::Tun;
+    use pangolin_tun::{SessionOutcome, TransportSelector, TunSettings, TunnelClient};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A gateway behind a throwaway database.
+    async fn test_app() -> (tempfile::TempDir, Arc<App>) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("test.db");
+        let app = Arc::new(
+            App::new(
+                db_path.to_str().expect("utf8"),
+                Config::default(),
+                CertManager::default(),
+            )
+            .expect("App::new"),
+        );
+        (dir, app)
+    }
+
+    /// An enabled tun row that authenticates with `token`.
+    async fn seed_tun(app: &App, name: &str, token: &str) {
+        let tun = Tun {
+            name: name.into(),
+            token: Some(token.into()),
+            token_hash: None,
+            enabled: true,
+            online: false,
+            registered_at: None,
+            last_seen_at: None,
+            expires_at: None,
+            last_error: None,
+            last_error_kind: None,
+            last_error_at: None,
+            last_error_transport: None,
+        };
+        app.with_db_res(move |db| pangolin_core::db::upsert_tun(db, &tun))
+            .await
+            .expect("seed the tun");
+    }
+
+    /// The row as the database holds it now.
+    async fn read_tun(app: &App, name: &str) -> Tun {
+        let key = name.to_string();
+        app.with_db(move |db| pangolin_core::db::get_tun(db, &key))
+            .await
+            .expect("the read did not panic")
+            .expect("the read succeeded")
+            .expect("the row exists")
+    }
+
+    /// A port nothing listens on yet.
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("local addr").port()
+    }
+
+    /// Wait until `addr` is taken — the tunnel listener bound it.
+    ///
+    /// A plain bind fails with `AddrInUse` once the listener holds the
+    /// port, so this probes readiness without opening a connection the
+    /// gateway would then sit waiting on.
+    async fn wait_until_tcp_bound(addr: &str) {
+        for _ in 0..200 {
+            if std::net::TcpListener::bind(addr).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the tunnel listener never bound {addr}");
+    }
+
+    /// The same wait for the QUIC endpoint's UDP socket.
+    async fn wait_until_udp_bound(addr: &str) {
+        for _ in 0..200 {
+            if std::net::UdpSocket::bind(addr).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the QUIC endpoint never bound {addr}");
+    }
+
+    /// The published tun client, pointed at a local gateway.
+    fn tun_client(
+        dir: &std::path::Path,
+        addr: &str,
+        name: &str,
+        token: &str,
+        tcp: bool,
+    ) -> TunnelClient {
+        TunnelClient::new(TunSettings {
+            server: addr.to_string(),
+            token: token.to_string(),
+            name: name.to_string(),
+            transport: if tcp {
+                TransportSelector::Tcp
+            } else {
+                TransportSelector::Quic
+            },
+            pin_path: dir.join(format!("{name}.pins")),
+            quic_failure_path: dir.join(format!("{name}.quic-fail")),
+        })
+    }
+
+    /// A tun whose token does not match the row is refused with 401, and
+    /// the row says so — over the WebSocket/TCP transport (issue #285, R6).
+    #[tokio::test]
+    async fn tun_auth_failure_records_the_reason_on_the_row() {
+        let (dir, app) = test_app().await;
+        seed_tun(&app, "office-tcp", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = app.clone();
+        let listen = addr.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel_server(server, &listen, stop).await;
+        });
+        wait_until_tcp_bound(&addr).await;
+
+        let outcome = tun_client(dir.path(), &addr, "office-tcp", "the-wrong-token", true)
+            .connect_once()
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                SessionOutcome::NotConnected {
+                    transport: Some(TransportKind::Tcp),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+
+        let row = read_tun(&app, "office-tcp").await;
+        assert_eq!(row.last_error_kind.as_deref(), Some("token_mismatch"));
+        assert_eq!(row.last_error_transport.as_deref(), Some("tcp"));
+        assert!(!row.online);
+        shutdown.cancel();
+    }
+
+    /// The same refusal over QUIC records `quic` — the transport is part
+    /// of the clue (issue #285, R6).
+    #[tokio::test]
+    async fn tun_auth_failure_records_the_reason_on_the_row_over_quic() {
+        let (dir, app) = test_app().await;
+        seed_tun(&app, "office-quic", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let service =
+            quic::QuicService::new(addr.parse().expect("socket addr"), dir.path().join("certs"));
+        let ctx = crate::runtime::ServiceContext::new(app.clone(), shutdown.clone());
+        tokio::spawn(async move {
+            let _ = crate::runtime::Service::run(&service, ctx).await;
+        });
+        wait_until_udp_bound(&addr).await;
+
+        let outcome = tun_client(dir.path(), &addr, "office-quic", "the-wrong-token", false)
+            .connect_once()
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                SessionOutcome::NotConnected {
+                    transport: Some(TransportKind::Quic),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+
+        let row = read_tun(&app, "office-quic").await;
+        assert_eq!(row.last_error_kind.as_deref(), Some("token_mismatch"));
+        assert_eq!(row.last_error_transport.as_deref(), Some("quic"));
+        shutdown.cancel();
+    }
+
+    /// A tun that speaks another protocol version is refused before the
+    /// token is even looked at, and the row says why (issue #285, R4).
+    #[tokio::test]
+    async fn a_protocol_mismatch_is_recorded_on_the_row() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-version", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = app.clone();
+        let listen = addr.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel_server(server, &listen, stop).await;
+        });
+        wait_until_tcp_bound(&addr).await;
+
+        // A raw upgrade request: the published client's version is
+        // compiled in, so only a hand-written one can mismatch.
+        let mut stream = tokio::net::TcpStream::connect(&addr)
+            .await
+            .expect("connect");
+        let request = format!(
+            "GET /tunnel?name=office-version HTTP/1.1\r\nHost: {addr}\r\n\
+             Authorization: Bearer the-right-token\r\n\
+             {TUNNEL_VERSION_HEADER}: {}\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            TUNNEL_PROTOCOL_VERSION + 1
+        );
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+
+        // The write happens on the connection's task, so wait for it.
+        let mut row = read_tun(&app, "office-version").await;
+        for _ in 0..200 {
+            if row.last_error_kind.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            row = read_tun(&app, "office-version").await;
+        }
+        assert_eq!(row.last_error_kind.as_deref(), Some("protocol_version"));
+        assert_eq!(row.last_error_transport.as_deref(), Some("tcp"));
+        shutdown.cancel();
+    }
+
+    /// A second session under a name that is already registered is
+    /// refused, the row says so, and the live session stays online
+    /// (issue #285, R4).
+    #[tokio::test]
+    async fn a_duplicate_name_is_recorded_and_the_live_session_stays_online() {
+        let (dir, app) = test_app().await;
+        seed_tun(&app, "office-dup", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = app.clone();
+        let listen = addr.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel_server(server, &listen, stop).await;
+        });
+        wait_until_tcp_bound(&addr).await;
+
+        let first = tun_client(dir.path(), &addr, "office-dup", "the-right-token", true);
+        let first = tokio::spawn(async move { first.connect_once().await });
+        let mut online = false;
+        for _ in 0..300 {
+            if read_tun(&app, "office-dup").await.online {
+                online = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(online, "the first session never registered");
+
+        // The published client authenticates and is then dropped by the
+        // gateway, so it reports a session that ended — what matters is
+        // that it does end, and what the row says about it.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tun_client(dir.path(), &addr, "office-dup", "the-right-token", true).connect_once(),
+        )
+        .await
+        .expect("the duplicate session ends");
+
+        let row = read_tun(&app, "office-dup").await;
+        assert_eq!(row.last_error_kind.as_deref(), Some("duplicate_name"));
+        assert!(row.online, "the registered session is still the live one");
+        first.abort();
+        shutdown.cancel();
+    }
+
+    /// An expired token is a different operator problem from a wrong
+    /// one, and the row says which (issue #285, R4 and R5).
+    #[tokio::test]
+    async fn an_expired_token_records_expired() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-expired", "the-right-token").await;
+        app.with_db_res(|db| {
+            db.execute(
+                "UPDATE tun SET expires_at = '2000-01-01T00:00:00+00:00' WHERE name = 'office-expired'",
+                [],
+            )
+        })
+        .await
+        .expect("expire the token");
+
+        let failure = authenticate(
+            &app,
+            "the-right-token",
+            "office-expired",
+            TransportKind::Quic,
+        )
+        .await
+        .expect_err("an expired token is refused");
+        assert_eq!(
+            failure.status, 401,
+            "the tun is told what it was told before"
+        );
+
+        let row = read_tun(&app, "office-expired").await;
+        assert_eq!(row.last_error_kind.as_deref(), Some("expired"));
+    }
+
+    /// A disabled tun is refused with 403 and the row says `disabled`
+    /// (issue #285, R4 and R5).
+    #[tokio::test]
+    async fn a_disabled_tun_records_disabled() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-disabled", "the-right-token").await;
+        app.with_db_res(|db| {
+            db.execute(
+                "UPDATE tun SET enabled = 0 WHERE name = 'office-disabled'",
+                [],
+            )
+        })
+        .await
+        .expect("disable the tun");
+
+        let failure = authenticate(
+            &app,
+            "the-right-token",
+            "office-disabled",
+            TransportKind::Tcp,
+        )
+        .await
+        .expect_err("a disabled tun is refused");
+        assert_eq!(failure.status, 403);
+
+        let row = read_tun(&app, "office-disabled").await;
+        assert_eq!(row.last_error_kind.as_deref(), Some("disabled"));
+    }
+
+    /// A name the table does not hold is refused and nothing is written
+    /// — no row appears, and no recorded error is touched (issue #285, R6).
+    #[tokio::test]
+    async fn an_unknown_name_records_nothing() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-known", "the-right-token").await;
+
+        let failure = authenticate(&app, "anything", "ghost", TransportKind::Tcp)
+            .await
+            .expect_err("an unknown name is refused");
+        assert_eq!(failure.status, 401);
+        assert!(failure.kind.is_none(), "there is no row to attribute it to");
+
+        let tuns = app
+            .with_db(pangolin_core::db::list_tuns)
+            .await
+            .expect("the read did not panic")
+            .expect("the read succeeded");
+        assert_eq!(tuns.len(), 1);
+        assert_eq!(tuns[0].name, "office-known");
+        assert_eq!(tuns[0].last_error, None);
+    }
+
+    /// The recorded text never carries the token or its sha256 — neither
+    /// on the row nor in the dashboard's view (issue #285, R7).
+    #[tokio::test]
+    async fn last_error_never_contains_the_token() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-leak", "the-right-token").await;
+        let presented = "s3cr3t-presented-token";
+
+        let failure = authenticate(&app, presented, "office-leak", TransportKind::Quic)
+            .await
+            .expect_err("the token does not match");
+        assert_eq!(failure.status, 401);
+
+        let row = read_tun(&app, "office-leak").await;
+        let text = row.last_error.clone().expect("the reason is recorded");
+        for secret in [
+            presented.to_string(),
+            pangolin_core::db::sha256_hex(presented),
+            pangolin_core::db::sha256_hex("the-right-token"),
+        ] {
+            assert!(!text.contains(&secret), "{text}");
+            let view = serde_json::to_string(&api::dto::views::TunView::of(&row)).expect("json");
+            assert!(!view.contains(&secret), "{view}");
+        }
+    }
+
+    /// A tun that comes back forgets the error it had, and is online
+    /// (issue #285, R9).
+    #[tokio::test]
+    async fn tun_success_clears_the_last_error() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-back", "the-right-token").await;
+        record_tun_error(
+            &app,
+            "office-back",
+            TunErrorKind::TokenMismatch,
+            "the tunnel node presented a token that does not match the stored one",
+            TransportKind::Quic,
+        )
+        .await;
+        assert!(read_tun(&app, "office-back").await.last_error.is_some());
+
+        authenticate(&app, "the-right-token", "office-back", TransportKind::Quic)
+            .await
+            .expect("the tun authenticates");
+        mark_tun_online(&app, "office-back").await;
+
+        let row = read_tun(&app, "office-back").await;
+        assert_eq!(row.last_error, None);
+        assert_eq!(row.last_error_kind, None);
+        assert_eq!(row.last_error_at, None);
+        assert_eq!(row.last_error_transport, None);
+        assert!(row.online);
+    }
+
+    /// A name that fails again within ten seconds keeps the error it has
+    /// — the tunnel port is public, and every attempt must not be a
+    /// write (issue #285, R8).
+    #[tokio::test]
+    async fn tun_error_write_is_throttled_per_name() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-throttled", "the-right-token").await;
+        seed_tun(&app, "office-other", "the-right-token").await;
+
+        record_tun_error(
+            &app,
+            "office-throttled",
+            TunErrorKind::TokenMismatch,
+            "the first reason",
+            TransportKind::Tcp,
+        )
+        .await;
+        let first = read_tun(&app, "office-throttled").await;
+
+        record_tun_error(
+            &app,
+            "office-throttled",
+            TunErrorKind::Expired,
+            "the second reason",
+            TransportKind::Quic,
+        )
+        .await;
+        let second = read_tun(&app, "office-throttled").await;
+
+        assert_eq!(second.last_error, first.last_error);
+        assert_eq!(second.last_error_kind, first.last_error_kind);
+        assert_eq!(second.last_error_at, first.last_error_at);
+        assert_eq!(second.last_error_transport, first.last_error_transport);
+
+        // Another name is not throttled by the first one's failure.
+        record_tun_error(
+            &app,
+            "office-other",
+            TunErrorKind::Expired,
+            "the second reason",
+            TransportKind::Quic,
+        )
+        .await;
+        assert_eq!(
+            read_tun(&app, "office-other")
+                .await
+                .last_error_kind
+                .as_deref(),
+            Some("expired")
+        );
+    }
+
+    /// A generation that starts owns no session, so no tun is left
+    /// "online" by the run before it (issue #285, R10).
+    #[tokio::test]
+    async fn generation_start_marks_every_tun_offline() {
+        let (_dir, app) = test_app().await;
+        for name in ["office-a", "office-b"] {
+            seed_tun(&app, name, "the-right-token").await;
+            let key = name.to_string();
+            app.with_db_res(move |db| pangolin_core::db::set_tun_online(db, &key, true))
+                .await
+                .expect("mark online");
+        }
+
+        mark_every_tun_offline(&app).await;
+
+        for name in ["office-a", "office-b"] {
+            assert!(!read_tun(&app, name).await.online, "{name} is still online");
+        }
+    }
+
+    /// A draining generation hands its sessions to the incoming one, so
+    /// it must not write "offline" over the incoming generation's
+    /// "online" (issue #285, R11).
+    #[tokio::test]
+    async fn draining_generation_does_not_mark_a_tun_offline() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-draining", "the-right-token").await;
+        app.with_db_res(|db| pangolin_core::db::set_tun_online(db, "office-draining", true))
+            .await
+            .expect("mark online");
+
+        crate::runtime::mark_draining();
+        mark_tun_offline(&app, "office-draining").await;
+
+        assert!(read_tun(&app, "office-draining").await.online);
     }
 }

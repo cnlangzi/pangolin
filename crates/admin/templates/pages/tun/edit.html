@@ -13,6 +13,20 @@
     <p class="text-slate-600 dark:text-slate-300 text-sm mt-1">{{ lang.t("tunnels.edit.subtitle") }}</p>
   </div>
 
+  {% if let Some(t) = tun %}
+  {% if let Some(err) = t.last_error %}
+  {# The reason the gateway last refused this tun — the same block the #}
+  {# list page shows, so the operator finds it on either page.          #}
+  <div class="mb-4 rounded-lg border border-red-100 dark:border-red-900/30 bg-red-50/50 dark:bg-red-900/10 p-3 text-xs text-red-700 dark:text-red-300" title="{{ err }}">
+    <span class="font-medium">{{ self.error_kind_label(t) }}</span>
+    <span class="break-all">{{ self.error_text(t) }}</span>
+    {% if let Some(at) = t.last_error_at %}
+    <div class="mt-1 text-slate-500 dark:text-slate-400">{{ at.format("%Y-%m-%d %H:%M") }}</div>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% endif %}
+
   <form method="POST" action="/tun/edit?name={% if let Some(t) = tun %}{{ t.name }}{% endif %}" class="card p-6 space-y-4">
     {% include "components/_csrf.html" %}
     {% include "views/tun/_form_fields.html" %}

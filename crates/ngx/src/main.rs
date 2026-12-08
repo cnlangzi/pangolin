@@ -317,6 +317,12 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
     let quick_in_host = quick_outside.clone();
 
     let host_result = runtime::block_on_host(async move {
+        // `tun.online` is only written when a session registers or
+        // ends, so a gateway that was killed left its tuns "online"
+        // for ever. This generation owns no session yet — say so before
+        // any tunnel listener accepts (issue #285).
+        tunnel::mark_every_tun_offline(&app).await;
+
         // OS signal handlers cancel the shared token.
         {
             let app_for_signal = app.clone();
