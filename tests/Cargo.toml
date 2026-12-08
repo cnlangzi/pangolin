@@ -42,7 +42,7 @@ http-body-util = "0.1"
 bytes = "1"
 httpdate = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
-scraper = "0.20"
+scraper = "0.29"
 # The tunnel's QUIC endpoint type, named by the dependency test that
 # pins the constructor's signature.  `quinn.workspace = true` adds a
 # dependency edge and not a second copy of the crate: the workspace
