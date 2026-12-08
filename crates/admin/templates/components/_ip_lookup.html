@@ -4,10 +4,12 @@
 {# a bot cell and a user-agent cell:                                   #}
 {#                                                                          #}
 {#   {% import "components/_ip_lookup.html" as lookup %}                  #}
-{#   {{ lookup::ip_cell(ip=row.ip) }}                                     #}
-{#   {{ lookup::bot_cell(name=row.bot_name, dash_class="text-slate-400") }} #}
-{#   {{ lookup::badbot_cell(code=row.badbot_code, dash_class="…") }}      #}
-{#   {{ lookup::ua_cell(ua=row.user_agent, dash_class="…") }}              #}
+{#   {% call lookup::ip_cell(ip=row.ip) %}{% endcall %}                   #}
+{#                                                                          #}
+{# The other three are called the same way — `lookup::bot_cell`,          #}
+{# `lookup::badbot_cell` and `lookup::ua_cell`; their arguments are       #}
+{# the ones below. A `{% call %}` is a block, so it is closed with        #}
+{# `{% endcall %}` (see docs/admin/template-guide.md).                    #}
 {#                                                                          #}
 {# Why a macro and not an `{% include %}`: an include takes a path only, #}
 {# so the two tables could not pass their own address and their own     #}

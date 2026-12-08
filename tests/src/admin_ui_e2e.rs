@@ -4945,10 +4945,16 @@ async fn admin_ui_domain_form_dns_link_does_not_swallow_the_challenge_kind() {
         // The hint shows the link text, not a tag.  The page's own
         // closing tags are of course there; what must not be there is
         // an *escaped* one — the artifact a value carried as text.
-        assert!(
-            !body.contains("&lt;/a&gt;"),
-            "the hint must not render a tag as text (chinese={chinese}): {body}"
-        );
+        //
+        // Both spellings of the escape are checked: askama 0.12
+        // wrote the named entity (`&lt;`), askama 0.16 writes the
+        // decimal character reference (`&#60;`).
+        for escaped in ["&lt;/a&gt;", "&#60;/a&#62;"] {
+            assert!(
+                !body.contains(escaped),
+                "the hint must not render a tag as text (chinese={chinese}): {body}"
+            );
+        }
     }
 }
 
