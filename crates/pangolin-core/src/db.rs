@@ -283,7 +283,8 @@ pub fn set_domain_enabled(
 
 pub fn list_tuns(conn: &Connection) -> rusqlite::Result<Vec<Tun>> {
     let mut stmt = conn.prepare(
-        "SELECT name, token, token_hash, enabled, online, registered_at, last_seen_at, expires_at
+        "SELECT name, token, token_hash, enabled, online, registered_at, last_seen_at, expires_at,
+                last_error, last_error_kind, last_error_at, last_error_transport
          FROM tun ORDER BY name",
     )?;
     let rows = stmt.query_map([], row_to_tun)?;
@@ -292,7 +293,8 @@ pub fn list_tuns(conn: &Connection) -> rusqlite::Result<Vec<Tun>> {
 
 pub fn get_tun(conn: &Connection, name: &str) -> rusqlite::Result<Option<Tun>> {
     let mut stmt = conn.prepare(
-        "SELECT name, token, token_hash, enabled, online, registered_at, last_seen_at, expires_at
+        "SELECT name, token, token_hash, enabled, online, registered_at, last_seen_at, expires_at,
+                last_error, last_error_kind, last_error_at, last_error_transport
          FROM tun WHERE name = ?1",
     )?;
     stmt.query_row(params![name], row_to_tun).optional()
@@ -346,6 +348,78 @@ pub fn set_tun_online(conn: &Connection, name: &str, online: bool) -> rusqlite::
     Ok(())
 }
 
+/// Whether the `tun` table holds a row for `name`.
+///
+/// The tunnel path asks before it records a connection error: the
+/// tunnel port is usually public, so a name that has no row must not
+/// cost a write — and an `UPDATE` takes the database's write lock even
+/// when it matches nothing.
+pub fn tun_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tun WHERE name = ?1)",
+        params![name],
+        |r| r.get::<_, i64>(0).map(|n| n != 0),
+    )
+}
+
+/// Record the reason the gateway refused a tunnel node's connection
+/// (V18, issue #285).
+///
+/// The `UPDATE` never inserts: a name the `tun` table does not hold has
+/// no row to show the error on, and the tunnel port is usually public —
+/// an attempt against an unknown name must not add a row. Returns
+/// whether a row was updated.
+///
+/// The caller owns the *message*: it is the gateway's own technical
+/// wording, and it must never carry the presented token or its sha256.
+pub fn set_tun_last_error(
+    conn: &Connection,
+    name: &str,
+    kind: crate::types::TunErrorKind,
+    message: &str,
+    transport: &str,
+) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE tun
+         SET last_error = ?1, last_error_kind = ?2, last_error_at = ?3, last_error_transport = ?4
+         WHERE name = ?5",
+        params![
+            message,
+            kind.as_str(),
+            Utc::now().to_rfc3339(),
+            transport,
+            name
+        ],
+    )?;
+    Ok(n > 0)
+}
+
+/// Forget the recorded connection error — the tun authenticated and its
+/// session was registered, so the error describes the past (V18).
+///
+/// Returns whether a row was updated.
+pub fn clear_tun_last_error(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE tun
+         SET last_error = NULL, last_error_kind = NULL, last_error_at = NULL,
+             last_error_transport = NULL
+         WHERE name = ?1",
+        params![name],
+    )?;
+    Ok(n > 0)
+}
+
+/// Mark every tun offline — the state a generation starts from
+/// (V18, issue #285).
+///
+/// `tun.online` was only ever written when a session registered or
+/// ended, so a gateway that was killed left its tuns "online" for ever.
+/// A generation that comes up owns no session yet, and it says so.
+pub fn mark_all_tuns_offline(conn: &Connection) -> rusqlite::Result<usize> {
+    let n = conn.execute("UPDATE tun SET online = 0 WHERE online != 0", [])?;
+    Ok(n)
+}
+
 /// Look up a tun by both its `name` and `token` in a single query.
 /// Returns the row's enabled flag and expires_at if it matched.
 /// This is the only auth check the WS server needs; there's no
@@ -375,6 +449,73 @@ pub fn auth_tun(
         })
         .optional()?;
     Ok(row)
+}
+
+/// How far a tun's `(name, token)` got (V18, issue #285).
+///
+/// [`auth_tun`] answers "does this pair match an existing row", which
+/// cannot tell the gateway *why* a 401 happened. The tunnel path needs
+/// the reason — a wrong token, an expired one and a disabled row are
+/// three different operator problems — and it gets it here by looking
+/// the row up by name first and comparing the digest afterwards.
+///
+/// The answer the tun receives does **not** change with this: the
+/// caller maps every variant back onto the status code
+/// [`auth_tun`] + the tunnel server already produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunAuthState {
+    /// No row carries this name. Nothing is recorded: there is no row.
+    UnknownName,
+    /// The row exists, but the presented token's sha256 is not the
+    /// stored `token_hash`.
+    TokenMismatch,
+    /// The token matched, but the row is `enabled = 0`.
+    Disabled,
+    /// The token matched, but `expires_at` is not in the future.
+    Expired,
+    /// The tun may connect.
+    Authenticated,
+}
+
+/// Look a tun up by name and say how far the presented token got.
+///
+/// The same decision as [`auth_tun`] plus the caller's expiry check —
+/// see [`TunAuthState`] for why the split is visible here.
+pub fn tun_auth_state(
+    conn: &Connection,
+    name: &str,
+    token: &str,
+) -> rusqlite::Result<TunAuthState> {
+    let mut stmt =
+        conn.prepare("SELECT token_hash, enabled, expires_at FROM tun WHERE name = ?1")?;
+    let row = stmt
+        .query_row(params![name], |r| {
+            let token_hash: Option<String> = r.get(0)?;
+            let enabled: i32 = r.get(1)?;
+            let expires_at: Option<String> = r.get(2)?;
+            Ok((
+                token_hash.unwrap_or_default(),
+                enabled != 0,
+                expires_at.as_deref().and_then(parse_dt_opt),
+            ))
+        })
+        .optional()?;
+    let Some((token_hash, enabled, expires_at)) = row else {
+        return Ok(TunAuthState::UnknownName);
+    };
+    // A row with no digest — the legacy default for a never-provisioned
+    // tun — matches nothing, exactly as `auth_tun`'s `token_hash = ?`
+    // never matches it.
+    if token_hash != sha256_hex(token) {
+        return Ok(TunAuthState::TokenMismatch);
+    }
+    if !enabled {
+        return Ok(TunAuthState::Disabled);
+    }
+    match expires_at {
+        Some(expires_at) if expires_at <= Utc::now() => Ok(TunAuthState::Expired),
+        _ => Ok(TunAuthState::Authenticated),
+    }
 }
 
 /// Backfill `token_hash` for any rows that pre-date V3. Called once
@@ -1724,6 +1865,10 @@ fn row_to_tun(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tun> {
     let registered_at: Option<String> = row.get(5)?;
     let last_seen_at: Option<String> = row.get(6)?;
     let expires_at: Option<String> = row.get(7)?;
+    let last_error: Option<String> = row.get(8)?;
+    let last_error_kind: Option<String> = row.get(9)?;
+    let last_error_at: Option<String> = row.get(10)?;
+    let last_error_transport: Option<String> = row.get(11)?;
     Ok(Tun {
         name,
         token: if token.as_deref().unwrap_or("").is_empty() {
@@ -1737,6 +1882,10 @@ fn row_to_tun(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tun> {
         registered_at: registered_at.as_deref().and_then(parse_dt_opt),
         last_seen_at: last_seen_at.as_deref().and_then(parse_dt_opt),
         expires_at: expires_at.as_deref().and_then(parse_dt_opt),
+        last_error,
+        last_error_kind,
+        last_error_at: last_error_at.as_deref().and_then(parse_dt_opt),
+        last_error_transport,
     })
 }
 
@@ -1907,7 +2056,9 @@ fn parse_dt_opt(s: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{DnsProvider, DnsProviderKind, Domain, HostMode, Site, SystemConfig, Tun};
+    use crate::types::{
+        DnsProvider, DnsProviderKind, Domain, HostMode, Site, SystemConfig, Tun, TunErrorKind,
+    };
 
     fn make_conn() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -2054,15 +2205,16 @@ mod tests {
         // rewrites the per-site bot list for the removed crawlers; V15
         // adds the api_config singleton for issue #185; V16 rewrites it
         // for the outbound dashboard channel of issue #262; V17 adds the
-        // revision counters of the two global singletons for issue #273.)
+        // revision counters of the two global singletons for issue #273;
+        // V18 adds the tun row's last connection error for issue #285.)
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM refinery_schema_history", [], |r| {
                 r.get(0)
             })
             .expect("refinery_schema_history must exist after migrate()");
         assert_eq!(
-            count, 17,
-            "expected V1 + V2 + V3 + V4 + V5 + V6 + V7 + V8 + V9 + V10 + V11 + V12 + V13 + V14 + V15 + V16 + V17 to be applied"
+            count, 18,
+            "expected V1 + V2 + V3 + V4 + V5 + V6 + V7 + V8 + V9 + V10 + V11 + V12 + V13 + V14 + V15 + V16 + V17 + V18 to be applied"
         );
 
         // Verify V2 is recorded.
@@ -2151,6 +2303,10 @@ mod tests {
                 registered_at: None,
                 last_seen_at: None,
                 expires_at: None,
+                last_error: None,
+                last_error_kind: None,
+                last_error_at: None,
+                last_error_transport: None,
             },
         )
         .unwrap();
@@ -2453,6 +2609,10 @@ mod tests {
             registered_at: None,
             last_seen_at: None,
             expires_at: None,
+            last_error: None,
+            last_error_kind: None,
+            last_error_at: None,
+            last_error_transport: None,
         };
         upsert_tun(&conn, &t).unwrap();
         let back = get_tun(&conn, "office").unwrap().unwrap();
@@ -2477,6 +2637,10 @@ mod tests {
             registered_at: None,
             last_seen_at: None,
             expires_at: None,
+            last_error: None,
+            last_error_kind: None,
+            last_error_at: None,
+            last_error_transport: None,
         };
         upsert_tun(&conn, &t).unwrap();
 
@@ -2508,6 +2672,10 @@ mod tests {
                 registered_at: None,
                 last_seen_at: None,
                 expires_at: None,
+                last_error: None,
+                last_error_kind: None,
+                last_error_at: None,
+                last_error_transport: None,
             },
         )
         .unwrap();
@@ -2516,6 +2684,252 @@ mod tests {
         // matching row surfaces enabled=false so the caller can drop it.
         let (enabled, _) = auth_tun(&conn, "office", "dev").unwrap().unwrap();
         assert!(!enabled);
+    }
+
+    // ──────────────────────────────────────────────────────────────────
+    // V18 — the tun row's last connection error (issue #285).
+    // ──────────────────────────────────────────────────────────────────
+
+    /// A tun row with no recorded error, enabled and with `token`.
+    fn tun_row(name: &str, token: &str) -> Tun {
+        Tun {
+            name: name.into(),
+            token: Some(token.into()),
+            token_hash: None,
+            enabled: true,
+            online: false,
+            registered_at: None,
+            last_seen_at: None,
+            expires_at: None,
+            last_error: None,
+            last_error_kind: None,
+            last_error_at: None,
+            last_error_transport: None,
+        }
+    }
+
+    /// The V18 columns are there on a fresh database and read back as
+    /// `None` (issue #285, R1).
+    #[test]
+    fn the_v18_migration_adds_the_last_error_columns() {
+        let conn = make_conn();
+        let mut stmt = conn.prepare("PRAGMA table_info(tun)").unwrap();
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for column in [
+            "last_error",
+            "last_error_kind",
+            "last_error_at",
+            "last_error_transport",
+        ] {
+            assert!(columns.iter().any(|c| c == column), "{column}: {columns:?}");
+        }
+
+        upsert_tun(&conn, &tun_row("office", "dev")).unwrap();
+        let back = get_tun(&conn, "office").unwrap().unwrap();
+        assert_eq!(back.last_error, None);
+        assert_eq!(back.last_error_kind, None);
+        assert_eq!(back.last_error_at, None);
+        assert_eq!(back.last_error_transport, None);
+    }
+
+    /// A database built at V17 upgrades in place: the four columns
+    /// arrive, the row keeps its content, and the error reads as "none"
+    /// (issue #285, R1).
+    #[test]
+    fn the_v18_migration_upgrades_an_existing_row() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::embedded_migrations::run_migrations_up_to(&mut conn, 17).unwrap();
+        conn.execute(
+            "INSERT INTO tun (name, token, token_hash, enabled, online) VALUES ('office', 'dev', ?, 1, 1)",
+            params![sha256_hex("dev")],
+        )
+        .unwrap();
+
+        crate::embedded_migrations::run_migrations_up_to(&mut conn, 18).unwrap();
+
+        let back = get_tun(&conn, "office").unwrap().expect("the row survived");
+        assert_eq!(back.token.as_deref(), Some("dev"));
+        assert!(back.online);
+        assert_eq!(back.last_error, None);
+        assert_eq!(back.last_error_kind, None);
+    }
+
+    /// Rotating a tun's token through the admin's write path leaves the
+    /// recorded error alone (issue #285, R2).
+    ///
+    /// The admin reads the whole row, changes a field and hands it to
+    /// `upsert_tun` — so `upsert_tun` must not write the four columns,
+    /// or every edit would blank the operator's only clue.
+    #[test]
+    fn admin_tun_update_keeps_the_recorded_error() {
+        let conn = make_conn();
+        upsert_tun(&conn, &tun_row("office", "old-token")).unwrap();
+        assert!(
+            set_tun_last_error(
+                &conn,
+                "office",
+                TunErrorKind::TokenMismatch,
+                "the tunnel node presented a token that does not match the stored one",
+                "quic",
+            )
+            .unwrap()
+        );
+        let recorded = get_tun(&conn, "office").unwrap().unwrap();
+
+        // What `routes::tun::mutate::handle_update` does: read the row,
+        // rotate the token, write it back.
+        let mut tun = get_tun(&conn, "office").unwrap().unwrap();
+        tun.token = Some("new-token".into());
+        tun.token_hash = None;
+        upsert_tun(&conn, &tun).unwrap();
+
+        let back = get_tun(&conn, "office").unwrap().unwrap();
+        assert_eq!(
+            back.token_hash.as_deref(),
+            Some(sha256_hex("new-token").as_str())
+        );
+        assert_eq!(back.last_error, recorded.last_error);
+        assert_eq!(back.last_error_kind.as_deref(), Some("token_mismatch"));
+        assert_eq!(back.last_error_at, recorded.last_error_at);
+        assert_eq!(back.last_error_transport.as_deref(), Some("quic"));
+    }
+
+    /// An attempt against a name the table does not hold adds no row
+    /// (issue #285, R3).
+    #[test]
+    fn unknown_tun_name_writes_no_error_row() {
+        let conn = make_conn();
+        upsert_tun(&conn, &tun_row("office", "dev")).unwrap();
+
+        let updated = set_tun_last_error(
+            &conn,
+            "ghost",
+            TunErrorKind::TokenMismatch,
+            "whatever",
+            "tcp",
+        )
+        .unwrap();
+
+        assert!(!updated, "there is no row to update");
+        assert_eq!(list_tuns(&conn).unwrap().len(), 1);
+        assert!(!tun_exists(&conn, "ghost").unwrap());
+    }
+
+    /// The stored kind is the closed set's own spelling, verbatim
+    /// (issue #285, R4).
+    #[test]
+    fn set_tun_last_error_stores_each_kind_verbatim() {
+        let conn = make_conn();
+        upsert_tun(&conn, &tun_row("office", "dev")).unwrap();
+
+        for kind in TunErrorKind::ALL {
+            assert!(
+                set_tun_last_error(&conn, "office", kind, "the reason", "tcp").unwrap(),
+                "{kind} must reach the row"
+            );
+            let back = get_tun(&conn, "office").unwrap().unwrap();
+            assert_eq!(back.last_error_kind.as_deref(), Some(kind.as_str()));
+            assert_eq!(back.last_error.as_deref(), Some("the reason"));
+            assert_eq!(back.last_error_transport.as_deref(), Some("tcp"));
+            assert!(back.last_error_at.is_some(), "{kind} must carry a time");
+        }
+        assert_eq!(TunErrorKind::ALL.len(), 5, "the set is closed");
+    }
+
+    /// Clearing forgets all four columns (issue #285, R9).
+    #[test]
+    fn clear_tun_last_error_forgets_the_four_columns() {
+        let conn = make_conn();
+        upsert_tun(&conn, &tun_row("office", "dev")).unwrap();
+        set_tun_last_error(
+            &conn,
+            "office",
+            TunErrorKind::Expired,
+            "the tunnel node's token has expired",
+            "quic",
+        )
+        .unwrap();
+
+        assert!(clear_tun_last_error(&conn, "office").unwrap());
+
+        let back = get_tun(&conn, "office").unwrap().unwrap();
+        assert_eq!(back.last_error, None);
+        assert_eq!(back.last_error_kind, None);
+        assert_eq!(back.last_error_at, None);
+        assert_eq!(back.last_error_transport, None);
+        // A row that never failed is not an error.
+        assert!(!clear_tun_last_error(&conn, "ghost").unwrap());
+    }
+
+    /// A generation that starts owns no session, so every tun is
+    /// offline (issue #285, R10).
+    #[test]
+    fn mark_all_tuns_offline_resets_every_row() {
+        let conn = make_conn();
+        upsert_tun(&conn, &tun_row("office", "dev")).unwrap();
+        upsert_tun(&conn, &tun_row("branch", "dev")).unwrap();
+        set_tun_online(&conn, "office", true).unwrap();
+        set_tun_online(&conn, "branch", true).unwrap();
+
+        assert_eq!(mark_all_tuns_offline(&conn).unwrap(), 2);
+
+        for tun in list_tuns(&conn).unwrap() {
+            assert!(!tun.online, "{} is still online", tun.name);
+        }
+        // Nothing to reset is not an error.
+        assert_eq!(mark_all_tuns_offline(&conn).unwrap(), 0);
+    }
+
+    /// `tun_auth_state` says *why* a credential was refused, and agrees
+    /// with `auth_tun` on every answer the tun is given (issue #285, R5).
+    #[test]
+    fn tun_auth_state_names_the_reason_and_matches_auth_tun() {
+        let conn = make_conn();
+        let mut tun = tun_row("office", "dev");
+        tun.expires_at = Some(dt("2000-01-01T00:00:00+00:00"));
+        upsert_tun(&conn, &tun).unwrap();
+
+        // Wrong token: `auth_tun` finds nothing, the state says why.
+        assert!(auth_tun(&conn, "office", "wrong").unwrap().is_none());
+        assert_eq!(
+            tun_auth_state(&conn, "office", "wrong").unwrap(),
+            TunAuthState::TokenMismatch
+        );
+
+        // Right token, expired.
+        assert!(auth_tun(&conn, "office", "dev").unwrap().is_some());
+        assert_eq!(
+            tun_auth_state(&conn, "office", "dev").unwrap(),
+            TunAuthState::Expired
+        );
+
+        // A name nobody registered.
+        assert!(auth_tun(&conn, "ghost", "dev").unwrap().is_none());
+        assert_eq!(
+            tun_auth_state(&conn, "ghost", "dev").unwrap(),
+            TunAuthState::UnknownName
+        );
+
+        // Disabled, and not expired any more.
+        let mut tun = tun_row("office", "dev");
+        tun.enabled = false;
+        upsert_tun(&conn, &tun).unwrap();
+        assert_eq!(
+            tun_auth_state(&conn, "office", "dev").unwrap(),
+            TunAuthState::Disabled
+        );
+
+        let mut tun = tun_row("office", "dev");
+        tun.expires_at = Some(dt("2999-01-01T00:00:00+00:00"));
+        upsert_tun(&conn, &tun).unwrap();
+        assert_eq!(
+            tun_auth_state(&conn, "office", "dev").unwrap(),
+            TunAuthState::Authenticated
+        );
     }
 
     #[test]
