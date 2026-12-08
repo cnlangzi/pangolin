@@ -191,6 +191,67 @@ async fn an_answer_that_does_not_fit_is_reported_as_an_error() {
     assert_eq!(json["error"]["code"], "result_too_large");
 }
 
+/// A tun read carries the four `last_error*` keys (issue #285, R14).
+///
+/// They are always there — `null` for a tun the gateway never refused
+/// — and the token still never is.
+#[tokio::test]
+async fn a_tun_read_carries_the_last_error_keys() {
+    let dashboard = MockDashboard::start(TOKEN).await;
+    let node = start_node(dashboard.base_url(), TOKEN).await;
+    {
+        let db = node.app.db.lock().await;
+        pangolin_core::db::upsert_tun(
+            &db,
+            &pangolin_core::types::Tun {
+                name: "office".into(),
+                token: Some("the-tun-token".into()),
+                token_hash: None,
+                enabled: true,
+                online: false,
+                registered_at: None,
+                last_seen_at: None,
+                expires_at: None,
+                last_error: None,
+                last_error_kind: None,
+                last_error_at: None,
+                last_error_transport: None,
+            },
+        )
+        .expect("seed the tun");
+        assert!(
+            pangolin_core::db::set_tun_last_error(
+                &db,
+                "office",
+                pangolin_core::types::TunErrorKind::TokenMismatch,
+                "the tunnel node presented a token that does not match the stored one",
+                "quic",
+            )
+            .expect("record the error")
+        );
+    }
+
+    dashboard.send_get("c-14", "/api/v1/tun/office").await;
+    let report = dashboard
+        .wait_for_report(REPORT_TIMEOUT)
+        .await
+        .expect("the node reports the result");
+
+    assert_eq!(report["id"], "c-14");
+    assert_eq!(report["status"], 200, "{report}");
+    let body = decode_body(&report);
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("the body is json");
+    assert_eq!(json["last_error_kind"], "token_mismatch", "{json}");
+    assert_eq!(
+        json["last_error"],
+        "the tunnel node presented a token that does not match the stored one"
+    );
+    assert_eq!(json["last_error_transport"], "quic");
+    assert!(json["last_error_at"].is_string(), "{json}");
+    let body = String::from_utf8_lossy(&body);
+    assert!(!body.contains("the-tun-token"), "{body}");
+}
+
 /// The node subscribes and executes the command the dashboard sends.
 #[tokio::test]
 async fn the_node_executes_a_command_the_dashboard_sends() {
