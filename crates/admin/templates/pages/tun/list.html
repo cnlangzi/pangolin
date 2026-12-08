@@ -46,11 +46,24 @@
             {% if tun.enabled %}
               {% if tun.online %}
               <span class="inline-flex items-center text-xs font-medium px-2 py-0.5 rounded-full bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-300">{{ lang.t("common.online") }}</span>
+              {% else if tun.last_error.is_some() %}
+              <span class="inline-flex items-center text-xs font-medium px-2 py-0.5 rounded-full bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-300">{{ lang.t("tunnels.status.error") }}</span>
               {% else %}
               <span class="inline-flex items-center text-xs font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-400 dark:text-slate-500">{{ lang.t("common.offline") }}</span>
               {% endif %}
             {% else %}
               <span class="inline-flex items-center text-xs font-medium px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300">{{ lang.t("common.disabled") }}</span>
+            {% endif %}
+            {% if let Some(err) = tun.last_error %}
+            {# The gateway's own wording, cut for the row; the whole #}
+            {# text is the tooltip.                                    #}
+            <div class="mt-1 text-xs text-red-600 dark:text-red-400" title="{{ err }}">
+              <span class="font-medium">{{ self.error_kind_label(tun) }}</span>
+              <span class="break-all">{{ self.error_text(tun) }}</span>
+              {% if let Some(at) = tun.last_error_at %}
+              <span class="text-slate-500 dark:text-slate-400">{{ at.format("%Y-%m-%d %H:%M") }}</span>
+              {% endif %}
+            </div>
             {% endif %}
           </td>
           <td class="px-4 py-3 text-sm font-mono text-slate-500 dark:text-slate-400">
@@ -97,12 +110,23 @@
           </div>
           {% if tun.online %}
           <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-300">{{ lang.t("common.online") }}</span>
-          {% else if tun.enabled %}
-          <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-400 dark:text-slate-500">{{ lang.t("common.offline") }}</span>
-          {% else %}
+          {% else if !tun.enabled %}
           <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300">{{ lang.t("common.disabled") }}</span>
+          {% else if tun.last_error.is_some() %}
+          <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-red-100 dark:bg-red-900/30 text-red-700 dark:text-red-300">{{ lang.t("tunnels.status.error") }}</span>
+          {% else %}
+          <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-400 dark:text-slate-500">{{ lang.t("common.offline") }}</span>
           {% endif %}
         </div>
+        {% if let Some(err) = tun.last_error %}
+        <div class="mt-2 text-xs text-red-600 dark:text-red-400" title="{{ err }}">
+          <span class="font-medium">{{ self.error_kind_label(tun) }}</span>
+          <span class="break-all">{{ self.error_text(tun) }}</span>
+          {% if let Some(at) = tun.last_error_at %}
+          <span class="text-slate-500 dark:text-slate-400">{{ at.format("%Y-%m-%d %H:%M") }}</span>
+          {% endif %}
+        </div>
+        {% endif %}
         <div class="mt-2 text-xs text-slate-500 dark:text-slate-400 space-y-0.5">
           <div>{{ lang.t("tunnels.table.token_label") }} {% if let Some(t) = tun.token %}<code class="font-mono">{{ t }}</code>{% else %}—{% endif %}</div>
           <div>{{ lang.t("tunnels.table.expires_label") }} {% if let Some(e) = tun.expires_at %}{{ e.format("%Y-%m-%d %H:%M") }}{% else %}<span class="text-slate-400 dark:text-slate-500">{{ lang.t("common.never") }}</span>{% endif %}</div>

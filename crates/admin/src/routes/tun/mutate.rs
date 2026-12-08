@@ -139,6 +139,10 @@ pub async fn handle_create(
         registered_at: None,
         last_seen_at: None,
         expires_at: parsed.expires_at,
+        last_error: None,
+        last_error_kind: None,
+        last_error_at: None,
+        last_error_transport: None,
     };
 
     // The write runs on the blocking pool (issue #254).
