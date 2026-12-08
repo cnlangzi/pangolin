@@ -3299,9 +3299,10 @@ mod tests {
             .expect("render_bots_history should succeed");
         let html = response_html(resp).await;
         assert!(
-            html.contains(&format!(
-                "href=\"/logs/bots/history?date={today}&amp;bot=Googlebot&amp;host=x.com&amp;page=1\""
-            )),
+            has_href(
+                &html,
+                &format!("/logs/bots/history?date={today}&bot=Googlebot&host=x.com&page=1")
+            ),
             "date link must carry bot and host: {html}"
         );
         assert!(
@@ -3334,9 +3335,18 @@ mod tests {
             .to_bytes();
         let html = String::from_utf8(body.to_vec()).expect("utf-8");
 
+        // The Prev link lives in the pagination block. The date
+        // sidebar links to the same URL (page 1 of the same day), so
+        // the block is searched on its own — otherwise the sidebar
+        // would satisfy the assertion even if Prev pointed
+        // somewhere else.
+        let pagination = pagination_block(&html);
         assert!(
-            html.contains("href=\"/logs/bots/history?date=") && html.contains("&amp;page=1\""),
-            "Prev href must reload /logs/bots/history with page=1: {html}"
+            has_href(
+                pagination,
+                &format!("/logs/bots/history?date={today}&page=1")
+            ),
+            "Prev href must reload /logs/bots/history with page=1: {pagination}"
         );
         assert!(
             !html.contains("/api/bots/history"),
@@ -3498,9 +3508,7 @@ mod tests {
             "stats view must not render the detail table: {html}"
         );
         assert!(
-            html.contains(&format!(
-                "href=\"/logs/bots/stats?date={today}&amp;host=a.com\""
-            )),
+            has_href(&html, &format!("/logs/bots/stats?date={today}&host=a.com")),
             "stats date link must keep the selected host: {html}"
         );
         assert!(
@@ -3558,15 +3566,17 @@ mod tests {
             "repeat crawls of one path should merge under that bot: {html}"
         );
         assert!(
-            html.contains(&format!(
-                "href=\"/logs/bots/stats?date={today}&amp;host=a.com&amp;bot=googlebot\""
-            )),
+            has_href(
+                &html,
+                &format!("/logs/bots/stats?date={today}&host=a.com&bot=googlebot")
+            ),
             "a bot row should open that bot's paths: {html}"
         );
         assert!(
-            html.contains(&format!(
-                "href=\"/logs/bots/stats?date={today}&amp;host=a.com&amp;path=%2Fx\""
-            )),
+            has_href(
+                &html,
+                &format!("/logs/bots/stats?date={today}&host=a.com&path=%2Fx")
+            ),
             "a path row should open the bots on that path: {html}"
         );
         assert!(
@@ -3597,9 +3607,10 @@ mod tests {
         );
         assert!(
             filtered_html.contains("Back to a.com")
-                && filtered_html.contains(&format!(
-                    "href=\"/logs/bots/stats?date={today}&amp;host=a.com\""
-                )),
+                && has_href(
+                    &filtered_html,
+                    &format!("/logs/bots/stats?date={today}&host=a.com")
+                ),
             "a bot drill should link back to the host summary: {filtered_html}"
         );
         assert!(
@@ -3614,9 +3625,10 @@ mod tests {
         let nested_html = response_html(nested_page).await;
         assert!(
             nested_html.contains("Back to googlebot")
-                && nested_html.contains(&format!(
-                    "href=\"/logs/bots/stats?date={today}&amp;host=a.com&amp;bot=googlebot\""
-                )),
+                && has_href(
+                    &nested_html,
+                    &format!("/logs/bots/stats?date={today}&host=a.com&bot=googlebot")
+                ),
             "Back from a nested path should return to that bot: {nested_html}"
         );
         assert!(
@@ -3644,9 +3656,10 @@ mod tests {
             "path drill should not keep the path summary or other paths: {path_html}"
         );
         assert!(
-            path_html.contains(&format!(
-                "href=\"/logs/bots/stats?date={today}&amp;host=a.com&amp;bot=googlebot&amp;from=%2Fx\""
-            )),
+            has_href(
+                &path_html,
+                &format!("/logs/bots/stats?date={today}&host=a.com&bot=googlebot&from=%2Fx")
+            ),
             "a bot in the path drill should open that bot's paths and remember the path: {path_html}"
         );
     }
@@ -3746,14 +3759,11 @@ mod tests {
 
         // Step 2: follow the URL. History must show only the
         // exact (a.com, /) row, not the four other matching rows.
-        // The rendered HTML uses the `&` entity for query-string
-        // `&`; the browser decodes it before sending, so we do
-        // the same before handing the string to the route.
-        let query = entries_url
-            .split_once('?')
-            .map(|(_, q)| q)
-            .unwrap_or("")
-            .replace("&amp;", "&");
+        // The rendered HTML uses an entity for the query-string `&`;
+        // the browser decodes it before sending, so we do the same
+        // before handing the string to the route.
+        let query = entries_url.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let query = decode_amp(query);
         let resp = render_bots_history(&app, "csrf-token", query.as_bytes(), Lang::En)
             .await
             .expect("history render");
@@ -3805,6 +3815,58 @@ mod tests {
             .expect("collect body")
             .to_bytes();
         String::from_utf8(body.to_vec()).expect("utf-8")
+    }
+
+    /// Whether the fragment carries `url` as an `href`.
+    ///
+    /// The `&` between the query parameters is escaped by the
+    /// template engine, and askama changed the spelling of that
+    /// escape — askama 0.12 wrote the named entity (`&amp;`), askama
+    /// 0.16 writes the decimal character reference (`&#38;`). Both
+    /// spell the same character, so either is accepted; a URL that is
+    /// not escaped at all matches neither.
+    fn has_href(html: &str, url: &str) -> bool {
+        escaped_amp_spellings(url)
+            .iter()
+            .any(|spelling| html.contains(&format!("href=\"{spelling}\"")))
+    }
+
+    /// The two spellings askama writes an escaped `&` in.
+    ///
+    /// The one place in this module that knows about the spelling:
+    /// a query string is decoded with [`decode_amp`] and an `href` is
+    /// matched with [`has_href`], and both go through here.
+    const AMP_SPELLINGS: [&str; 2] = ["&amp;", "&#38;"];
+
+    /// The URL with its `&` written the way askama escapes it — once
+    /// per spelling.
+    fn escaped_amp_spellings(url: &str) -> Vec<String> {
+        AMP_SPELLINGS
+            .iter()
+            .map(|amp| url.replace('&', amp))
+            .collect()
+    }
+
+    /// The query string with the escaped `&` decoded, the way the
+    /// browser decodes it before it sends the form.
+    fn decode_amp(query: &str) -> String {
+        AMP_SPELLINGS
+            .iter()
+            .fold(query.to_string(), |acc, amp| acc.replace(amp, "&"))
+    }
+
+    /// The pagination block of the page — the part that carries the
+    /// Prev/Next links.
+    ///
+    /// The date sidebar links to the same URL the pagination does
+    /// (page 1 of the same day), so an assertion over the whole page
+    /// cannot tell the two apart; the block is cut out by its
+    /// `data-pagination` hook.
+    fn pagination_block(html: &str) -> &str {
+        let at = html
+            .find("data-pagination")
+            .expect("the page has a pagination block");
+        &html[at..]
     }
 
     // ---- Referer log page tests ----

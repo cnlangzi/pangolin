@@ -1266,9 +1266,22 @@ mod tests {
         assert!(cell.contains("title=\"scraper/1.0\""), "{cell}");
     }
 
+    /// The escape askama 0.16 writes for the HTML-special characters:
+    /// the decimal character references, where askama 0.12 wrote the
+    /// named entities (`&quot;`, `&amp;`).
+    ///
+    /// The one place in this module that knows the spelling, so the
+    /// next escaper change is a one-line edit.
+    const ESCAPED_QUOTE: &str = "&#34;";
+    const ESCAPED_AMPERSAND: &str = "&#38;";
+
     /// A user agent with characters that need HTML escaping is
     /// escaped — the header is client-controlled, so a quote in it
     /// must not break the markup (issue #149).
+    ///
+    /// The spelling is askama 0.16's — see [`ESCAPED_QUOTE`]. The pin
+    /// moves with the escaper, so this assertion fails on the askama
+    /// 0.12 tree.
     #[tokio::test]
     async fn a_user_agent_with_html_characters_is_escaped() {
         let (_dir, app) = make_test_app();
@@ -1281,8 +1294,8 @@ mod tests {
 
         let html = html_of(api_sites(&app, Lang::En).await.expect("api_sites")).await;
         let row = row_with(&html, "data-ip=\"198.51.100.75\"");
-        assert!(row.contains("&quot;"), "{row}");
-        assert!(row.contains("&amp;"), "{row}");
+        assert!(row.contains(ESCAPED_QUOTE), "{row}");
+        assert!(row.contains(ESCAPED_AMPERSAND), "{row}");
         assert!(!row.contains("<script>"), "{row}");
     }
 
@@ -1317,6 +1330,65 @@ mod tests {
         );
         // The magnifier button is kept (R16).
         assert!(cell.contains("data-asn-trigger"), "{cell}");
+    }
+
+    /// The dashboard's blocked-client row renders the four cells that
+    /// the shared macros produce — and renders them as **markup**.
+    ///
+    /// The fragment calls the macros as block calls; askama 0.15
+    /// turned `{% call %}` into a block call, so a call site that
+    /// lost its `{% endcall %}` does not compile at all. What these
+    /// assertions pin is the other half: the macro's own markup
+    /// reaches the row, cell by cell. A cell that came out escaped
+    /// would not be a `<td>` at all — the cell list would shift, and
+    /// the first cell would be the site's.
+    ///
+    /// The user agent is client-controlled, so the cell has to escape
+    /// it. The spelling is askama 0.16's (`&#34;`); the askama 0.12
+    /// tree wrote `&quot;`, so this assertion fails there — it is the
+    /// pin that moves with the escaper.
+    #[tokio::test]
+    async fn the_dashboard_blocked_row_renders_the_macro_cells() {
+        let (_dir, app) = make_test_app();
+        seed_bot_limited_site(&app).await;
+        let client: std::net::IpAddr = "198.51.100.76".parse().unwrap();
+        throttle_as_bot(&app, client, "googlebot").await;
+        app.rate_limiter
+            .record_user_agent("a", client, Some(r#"scraper/"1.0""#));
+        app.rate_limiter.record_badbot_verdict(
+            "a",
+            client,
+            pangolin_core::BadbotVerdict::BadAddress,
+        );
+        wait_for_published(&app, &client.to_string(), 1).await;
+
+        let html = html_of(api_blocked(&app, Lang::En).await.expect("api_blocked")).await;
+        let row = row_with(&html, "data-ip=\"198.51.100.76\"");
+        // Client IP, User-Agent, Bot, Bad Bots, Site, 403, 429, Last
+        // seen — the four leading cells come from the shared macros.
+        let cells = cells_of(row);
+        assert_eq!(cells.len(), 8, "{row}");
+        // The client-IP cell carries the address and the button that
+        // opens the IP-lookup menu.
+        assert!(cells[0].contains("data-asn-ip=\"198.51.100.76\""), "{row}");
+        assert!(
+            cells[0].contains("data-ip-menu-toggle"),
+            "the IP cell must carry the menu button: {row}"
+        );
+        // The user-agent cell carries the agent the client sent, and
+        // escapes it — a raw quote would end the attribute.
+        assert!(
+            cells[1].contains(&format!("scraper/{ESCAPED_QUOTE}1.0{ESCAPED_QUOTE}")),
+            "{row}"
+        );
+        assert!(!row.contains(r#"scraper/"1.0""#), "{row}");
+        // The bot cell carries the name of the verified known bot.
+        assert!(cells[2].contains(">googlebot</span>"), "{row}");
+        // The reputation cell carries the verdict of the library.
+        assert!(
+            cells[3].contains("data-badbot=\"bad_address\""),
+            "the verdict must be on the cell: {row}"
+        );
     }
 
     /// The menu offers the four IP-intelligence sites (issue #149,

@@ -29,10 +29,10 @@
         {# The `data-bot` attribute carries the raw value, so a test can #}
         {# assert on it without scraping the rendered cell.             #}
         <tr data-bot="{% if let Some(b) = row.bot_name %}{{ b }}{% endif %}" data-badbot="{% if let Some(c) = row.badbot_code %}{{ c }}{% endif %}" data-ua="{% if let Some(u) = row.user_agent %}{{ u }}{% endif %}">
-          {% call lookup::ip_cell(ip=row.ip.as_str()) %}
-          {% call lookup::ua_cell(ua=row.user_agent.as_deref(), dash_class="text-slate-300 dark:text-slate-600") %}
-          {% call lookup::bot_cell(name=row.bot_name.as_deref(), dash_class="text-slate-300 dark:text-slate-600") %}
-          {% call lookup::badbot_cell(code=row.badbot_code.clone(), dash_class="text-slate-300 dark:text-slate-600") %}
+          {% call lookup::ip_cell(ip=row.ip.as_str()) %}{% endcall %}
+          {% call lookup::ua_cell(ua=row.user_agent.as_deref(), dash_class="text-slate-300 dark:text-slate-600") %}{% endcall %}
+          {% call lookup::bot_cell(name=row.bot_name.as_deref(), dash_class="text-slate-300 dark:text-slate-600") %}{% endcall %}
+          {% call lookup::badbot_cell(code=row.badbot_code.clone(), dash_class="text-slate-300 dark:text-slate-600") %}{% endcall %}
           <td class="px-4 py-2 font-mono text-xs">{{ row.site }}</td>
           <td class="px-4 py-2 tabular-nums text-xs text-right">{% if row.rule_blocks > 0 %}{{ row.rule_blocks }}{% else %}<span class="text-slate-300 dark:text-slate-600">—</span>{% endif %}</td>
           <td class="px-4 py-2 tabular-nums text-xs text-right">{% if row.throttled > 0 %}{{ row.throttled }}{% else %}<span class="text-slate-300 dark:text-slate-600">—</span>{% endif %}</td>

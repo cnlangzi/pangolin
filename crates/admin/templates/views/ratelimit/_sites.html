@@ -86,10 +86,10 @@
         {# assert on them without scraping the rendered cells.         #}
         <tr data-ip="{{ row.ip }}" data-country="{% if let Some(c) = row.country %}{{ c }}{% endif %}" data-region="{% if let Some(r) = row.region %}{{ r }}{% endif %}" data-bot="{% if let Some(b) = row.bot_name %}{{ b }}{% endif %}" data-badbot="{% if let Some(c) = row.badbot_code %}{{ c }}{% endif %}" data-ua="{% if let Some(u) = row.user_agent %}{{ u }}{% endif %}" data-rejections="{{ row.rejections }}">
           <td class="px-4 py-2 font-mono text-xs">{{ row.site }}</td>
-          {% call lookup::ip_cell(ip=row.ip.as_str()) %}
-          {% call lookup::ua_cell(ua=row.user_agent.as_deref(), dash_class="text-slate-400") %}
-          {% call lookup::bot_cell(name=row.bot_name.as_deref(), dash_class="text-slate-400") %}
-          {% call lookup::badbot_cell(code=row.badbot_code.clone(), dash_class="text-slate-400") %}
+          {% call lookup::ip_cell(ip=row.ip.as_str()) %}{% endcall %}
+          {% call lookup::ua_cell(ua=row.user_agent.as_deref(), dash_class="text-slate-400") %}{% endcall %}
+          {% call lookup::bot_cell(name=row.bot_name.as_deref(), dash_class="text-slate-400") %}{% endcall %}
+          {% call lookup::badbot_cell(code=row.badbot_code.clone(), dash_class="text-slate-400") %}{% endcall %}
           <td class="px-4 py-2 text-xs">{% if let Some(c) = row.country %}{{ c }}{% else %}<span class="text-slate-400">—</span>{% endif %}</td>
           <td class="px-4 py-2 text-xs">{% if let Some(r) = row.region %}{{ r }}{% else %}<span class="text-slate-400">—</span>{% endif %}</td>
           <td class="px-4 py-2 text-xs">

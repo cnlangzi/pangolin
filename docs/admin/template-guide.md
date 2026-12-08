@@ -6,7 +6,7 @@ copying them keeps the UI consistent.
 
 ## Layout
 
-Templates live under `crates/admin/templates/` and use [askama 0.12](https://docs.rs/askama/0.12):
+Templates live under `crates/admin/templates/` and use [askama 0.16](https://docs.rs/askama/0.16):
 
 - `layouts/base.html` — outer chrome (nav, footer, htmx script). All
   full pages extend this.
@@ -20,6 +20,30 @@ Templates render to a single HTML string and are served by
 `admin::handle`. The response is post-processed by
 `render_with_assets_and_csrf` (`lib.rs`), which substitutes the
 `__CSRF__`, `__CSS_HASH__`, `__JS_FILE__`, and `__JS_HASH__` placeholders.
+
+### Askama
+
+Two things about askama 0.16 that the templates rely on:
+
+- **A `{% call %}` is a block.** `{% call name(args) %}` has to
+  be closed with `{% endcall %}` — the body between the two is the
+  `caller` block the macro may invoke. The tree uses the block form
+  with an empty body: none of the macros calls `caller()`, so the
+  macro renders exactly its own markup.
+
+  ```html
+  {% call lookup::ip_cell(ip=row.ip.as_str()) %}{% endcall %}
+  ```
+
+  A macro that takes no body can also be called in expression
+  position — `{{ lookup::ip_cell(ip=row.ip.as_str()) }}` — which
+  askama renders unescaped too; the block form is what this tree
+  uses.
+
+- **`{{ }}` escapes with decimal character references.** A quote in a
+  value becomes `&#34;`, not `&quot;`; both spell the same character,
+  but a test that looks for the escaped form has to look for the one
+  askama writes.
 
 ## Mutations
 
