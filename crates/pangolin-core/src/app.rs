@@ -27,6 +27,7 @@ use crate::referer_stats::RefererStats;
 use crate::reputation::build_library;
 use crate::supervisor::{SupervisedTask, SupervisorConfig, WriterHealth};
 use crate::traffic::TrafficHub;
+use crate::tun_log::{TunLogBuffer, TunLogEntry};
 use crate::tunnel_session::SessionRegistry;
 use crate::{
     AccessLogBuffer, AccessLogEntry, CertLinkCache, EventBuffer, EventType, Indexes,
@@ -576,6 +577,28 @@ pub struct App {
     /// Always present, like the bot writer's: the referer log is
     /// always on, so there is always a writer to supervise.
     referer_writer_state: Arc<SupervisedTask>,
+    /// Tun log side-channel (issue #293).
+    ///
+    /// The tun log answers "what did the tunnel do?" — the requests
+    /// that went through a tun, the tunnel-layer failures with their
+    /// machine-readable classification, and the tunnel nodes coming
+    /// and going.
+    ///
+    /// [`Self::push_tun_log`] fans a row out to:
+    ///
+    ///   - [`Self::tun_log_recent`] — in-memory ring buffer for the
+    ///     admin UI's `/logs/tun` late-join replay and for the
+    ///     dashboard's `GET /api/v1/logs/tun` snapshot.
+    ///   - [`Self::tun_log_tx`] — the dedicated SSE channel
+    ///     (`/api/logs/tun/stream`).
+    ///
+    /// Memory only: no file is written, and the rows are gone on
+    /// restart. The write is synchronous (no `await`) and can never
+    /// fail a request — a side channel does not take part in the
+    /// forwarding decision (AGENTS.md invariant 5).
+    pub tun_log_tx: broadcast::Sender<Arc<TunLogEntry>>,
+    /// In-memory ring buffer for tun entries (default 200).
+    pub tun_log_recent: Arc<TunLogBuffer>,
     /// In-memory traffic stats (no persistence). Hot path is
     /// `on_start` / `on_finish` (`try_send` only); aggregation
     /// lives on a dedicated OS thread. See `docs/design/traffic.md`.
@@ -813,6 +836,18 @@ impl App {
         let referer_writer = Some(RefererLogWriter::new(referer_cfg.dir.clone()));
         let referer_writer_state = SupervisedTask::new();
 
+        // Tun log side-channel (issue #293). Memory only — there is no
+        // writer and no directory: the rows live in the ring buffer
+        // and on the channel, and they are gone on restart.
+        //
+        // `max(1)` for the same reason the access log uses it: a
+        // `capacity: 0` would make `broadcast::channel` panic at
+        // startup, and a typo in the configuration must not take the
+        // gateway down.
+        let tun_cfg = &config.log.tun;
+        let (tun_log_tx, _initial_tun_rx) = broadcast::channel(tun_cfg.capacity.max(1));
+        let tun_log_recent = Arc::new(TunLogBuffer::new(tun_cfg.recent));
+
         let traffic_enabled = config.log.traffic.enabled;
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
@@ -845,6 +880,8 @@ impl App {
             referer_writer,
             referer_writer_task: parking_lot::Mutex::new(None),
             referer_writer_state,
+            tun_log_tx,
+            tun_log_recent,
             cert_links,
             traffic: TrafficHub::new(traffic_enabled),
             rate_limiter,
@@ -1429,6 +1466,33 @@ impl App {
     /// entries on connect. Empty Vec when `referer.recent: 0`.
     pub fn recent_referer_log(&self) -> Vec<RefererLogEntry> {
         self.referer_log_recent.snapshot()
+    }
+
+    /// Fan one row out to the tun log (issue #293).
+    ///
+    /// The row goes into the ring buffer (the replay source and the
+    /// dashboard's snapshot) and onto the live channel (the admin
+    /// page's SSE tail).
+    ///
+    /// The whole fan-out is synchronous — no `await` on the request
+    /// hot path — and it cannot fail: the broadcast's `Err` only
+    /// means "nobody is listening", which is the normal case for a
+    /// gateway whose operator has no page open.
+    pub fn push_tun_log(&self, entry: TunLogEntry) {
+        let entry = Arc::new(entry);
+        self.tun_log_recent.push(entry.clone());
+        let _ = self.tun_log_tx.send(entry);
+    }
+
+    /// Snapshot the tun log ring buffer in chronological order (oldest
+    /// first). Used by `/api/logs/tun/stream` to replay rows on
+    /// connect, and by `GET /api/v1/logs/tun` for the dashboard.
+    /// Empty Vec when `tun.recent: 0`.
+    ///
+    /// The rows are `Arc`s: the caller shares the very same
+    /// allocation the ring buffer holds.
+    pub fn recent_tun_log(&self) -> Vec<Arc<TunLogEntry>> {
+        self.tun_log_recent.snapshot()
     }
 
     /// The best `n` per-(referer_host, host) rows by hit count, plus
@@ -2428,6 +2492,7 @@ mod tests {
                 // defaults are the operator-visible knobs.
                 bot: crate::BotLogConfig::default(),
                 referer: crate::RefererLogConfig::default(),
+                tun: crate::TunLogConfig::default(),
                 traffic: crate::TrafficConfig::default(),
             },
             ..Config::default()

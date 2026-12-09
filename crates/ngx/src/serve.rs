@@ -17,8 +17,8 @@
 //! 2. `GET /healthz` — 200 (or 503 while draining),
 //!    `application/json`.
 //! 3. `GET /api/logs/stream`, `GET /api/logs/bots/stream`,
-//!    `GET /api/logs/referers/stream` — the three SSE streams (see
-//!    [`crate::sse`]).
+//!    `GET /api/logs/referers/stream`, `GET /api/logs/tun/stream` — the
+//!    four SSE streams (see [`crate::sse`]).
 //! 4. Everything else — `admin::handle()`, which owns the routes,
 //!    the HTML, the static assets, the session cookie, the CSRF
 //!    rules and the i18n.
@@ -48,7 +48,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::App;
 use crate::runtime::{Service, ServiceContext};
-use crate::sse::{handle_access_log_stream, handle_bot_log_stream, handle_referer_log_stream};
+use crate::sse::{
+    handle_access_log_stream, handle_bot_log_stream, handle_referer_log_stream,
+    handle_tun_log_stream,
+};
 
 /// The largest request body the admin accepts, in bytes.
 ///
@@ -428,7 +431,7 @@ async fn handle_request(
         return json_response(status, body);
     }
 
-    // 2) The three SSE streams — the only paths that stream;
+    // 2) The four SSE streams — the only paths that stream;
     //    everything else goes through the admin::handle() one-shot
     //    path.
     if method == "GET" && path == "/api/logs/stream" {
@@ -439,6 +442,9 @@ async fn handle_request(
     }
     if method == "GET" && path == "/api/logs/referers/stream" {
         return handle_referer_log_stream(app, sessions, cookie.as_deref(), shutdown).await;
+    }
+    if method == "GET" && path == "/api/logs/tun/stream" {
+        return handle_tun_log_stream(app, sessions, cookie.as_deref(), shutdown).await;
     }
 
     // 3) Everything else: the admin UI itself.

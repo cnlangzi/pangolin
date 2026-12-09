@@ -362,6 +362,8 @@ Shape of the `config` JSON per kind:
 | `referer.recent`         | `usize`  | `200`   | no       | Capacity of the in-memory ring buffer for `/logs/referers` late-join replay. Set to `0` to disable replay (the live SSE + JSONL still work). |
 | `referer.capacity`       | `usize`  | `1000`  | no       | Capacity of the dedicated `tokio::sync::broadcast` channel for referral rows. A lagged subscriber sees `: lagged N events` on `/api/logs/referers/stream`. |
 | `referer.dir`            | `path`   | `./logs/referers` | no | Output directory for `referer-YYYY-MM-DD.jsonl`. Created lazily on first write. Rotation is **daily at UTC 00:00**; no size-based rotation in v1 (the operator can `logrotate` / `find -mtime` for retention). |
+| `tun.recent`              | `usize`  | `200`   | no       | Capacity of the in-memory ring buffer for `/logs/tun` late-join replay. Set to `0` to disable replay (the live SSE still works). Issue #293. |
+| `tun.capacity`            | `usize`  | `1000`  | no       | Capacity of the dedicated `tokio::sync::broadcast` channel for tun rows. A lagged subscriber sees `: lagged N events` on `/api/logs/tun/stream`. Issue #293. |
 | `traffic.enabled`      | `bool`   | `true`  | no       | Master switch for the in-memory traffic side-channel. When `false` the aggregator thread is not spawned and the proxy hot path skips `try_send`. See [design/traffic.md](design/traffic.md). |
 
 > **In-memory access log + `/logs` admin page (issue #73).** Every
@@ -415,6 +417,17 @@ Shape of the `config` JSON per kind:
 > resolved at query time from the live index, so re-pointing a
 > domain re-groups its history. See
 > [design/referer-log.md](design/referer-log.md).
+
+> **Tun log side-channel (issue #293).** What the **tunnel** did: the
+> requests that went through a tun (answered or not), the tunnel-layer
+> failures with their machine-readable classification (`not_online`,
+> `connect_timeout`, `stream_open_failed`, `backend_refused`,
+> `stream_broken`, `unsupported_backend`, `upstream_error`), and the
+> tunnel nodes coming and going. Memory only — there is no `dir` key
+> and no file is written; a restart clears the rows. The admin UI's
+> `/logs/tun` page tails `GET /api/logs/tun/stream`, and the dashboard
+> reads the same snapshot through `GET /api/v1/logs/tun`. See
+> [design/tun-log.md](design/tun-log.md).
 
 ### `[tls]` — TLS listener tuning
 

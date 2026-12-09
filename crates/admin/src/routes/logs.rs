@@ -63,7 +63,7 @@ use crate::templates::logs::{
 use crate::templates::{
     BotLogsHistoryTemplate, BotLogsStatsTemplate, BotLogsSummaryView, BotLogsTemplate,
     LogsTemplate, RefererLogsHistoryTemplate, RefererLogsStatsTemplate, RefererLogsSummaryView,
-    RefererLogsTemplate,
+    RefererLogsTemplate, TunLogsTemplate,
 };
 use pangolin_core::bot_log::list_dates;
 
@@ -102,6 +102,44 @@ pub async fn render(app: &Arc<App>, csrf: &str, lang: Lang) -> http::Result<Resp
             // dev / operator sees the real error in the proxy log;
             // the user sees a working "waiting for events…" page.
             log::error!("logs template error: {e}");
+            String::new()
+        }
+    };
+
+    ok_html_with_csrf(html, csrf)
+}
+
+/// Build the `/logs/tun` HTML page (issue #293).
+///
+/// The tun log's live view: the requests that went through a tun, the
+/// tunnel-layer failures with their machine-readable classification,
+/// and the tunnel nodes coming and going.
+///
+/// The page has no server-side state — the rows are pushed by the
+/// browser's `EventSource('/api/logs/tun/stream')` connection — so
+/// the template only needs the standard `csrf_token` +
+/// `active_nav` slots.
+pub async fn render_tun(
+    app: &Arc<App>,
+    csrf: &str,
+    lang: Lang,
+) -> http::Result<Response<Full<Bytes>>> {
+    // `app` is unused on the page itself: the live rows come from the
+    // SSE stream, not from a server-side snapshot. It is threaded
+    // through for symmetry with the other page handlers.
+    let _ = app;
+
+    let tmpl = TunLogsTemplate {
+        csrf_token: csrf.to_string(),
+        active_nav: "logs-tun",
+        lang,
+    };
+    let html = match tmpl.render() {
+        Ok(s) => s,
+        Err(e) => {
+            // Same fallback as `render`: log server-side, serve an
+            // empty 200 — the browser's EventSource fills the table.
+            log::error!("tun logs template error: {e}");
             String::new()
         }
     };
@@ -2514,6 +2552,22 @@ mod tests {
         };
         let html = tmpl.render().expect("LogsTemplate render");
         assert!(html.contains("Access Logs"));
+        assert!(html.contains("EventSource"));
+    }
+
+    /// The tun log's page renders and points at its own stream
+    /// (issue #293). The page is a static shell — the rows come from
+    /// the SSE connection the browser opens.
+    #[test]
+    fn tun_logs_template_renders_minimal_shell() {
+        let tmpl = TunLogsTemplate {
+            csrf_token: "csrf".into(),
+            active_nav: "logs-tun",
+            lang: Lang::En,
+        };
+        let html = tmpl.render().expect("TunLogsTemplate render");
+        assert!(html.contains("Tun Logs"));
+        assert!(html.contains("/api/logs/tun/stream"));
         assert!(html.contains("EventSource"));
     }
 

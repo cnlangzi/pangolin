@@ -33,6 +33,7 @@
       <a href="/logs" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "logs" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.logs") }}</a>
       <a href="/logs/bots" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "logs-bots" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.bots") }}</a>
       <a href="/logs/referers" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "logs-referers" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.referers") }}</a>
+      <a href="/logs/tun" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "logs-tun" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.logs_tun") }}</a>
       <a href="/settings" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "settings" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.settings") }}</a>
     </nav>
     <div class="flex items-center gap-2">
@@ -62,6 +63,7 @@
     <a href="/logs" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "logs" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.logs") }}</a>
     <a href="/logs/bots" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "logs-bots" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.bots") }}</a>
     <a href="/logs/referers" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "logs-referers" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.referers") }}</a>
+    <a href="/logs/tun" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "logs-tun" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.logs_tun") }}</a>
     <a href="/settings" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "settings" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.settings") }}</a>
     <form method="POST" action="/logout" class="pt-2 border-t border-slate-700 mt-2">
       {% include "components/_csrf.html" %}

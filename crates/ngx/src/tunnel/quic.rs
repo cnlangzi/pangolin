@@ -337,6 +337,7 @@ async fn handle_quic_client(app: Arc<App>, connection: quinn::Connection) -> any
     app.add_event(pangolin_core::EventType::TunConnected {
         name: tun_name.clone(),
     });
+    crate::tunnel::record_tun_event(&app, &tun_name, "connected", TransportKind::Quic);
 
     // The session ends when the QUIC connection closes. The removal
     // is **by id**: a tun that reconnected on the other transport must
@@ -344,6 +345,9 @@ async fn handle_quic_client(app: Arc<App>, connection: quinn::Connection) -> any
     // takes over when the Active session is the one that died
     // (issue #291, R5, R6).
     connection.closed().await;
+    // The removal is by id, and the tun log's "disconnected" row is
+    // written by `forget_session` — next to the admin's own
+    // `TunDisconnected` event, so the two feeds cannot disagree.
     crate::tunnel::forget_session(&app, &tun_name, registration.id).await;
     Ok(())
 }

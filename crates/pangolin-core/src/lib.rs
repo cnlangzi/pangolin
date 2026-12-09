@@ -50,6 +50,7 @@ pub mod supervisor;
 // not a piece of the crate's surface.
 mod topn;
 pub mod traffic;
+pub mod tun_log;
 pub mod tunnel_session;
 pub mod types;
 
@@ -64,7 +65,7 @@ pub use cert_link::CertLinkCache;
 pub use cidr::CidrSet;
 pub use config::{
     BotLogConfig, Config, LogConfig, PidConfig, RefererLogConfig, ReloadConfig, TrafficConfig,
-    init_logger, load_config_and_init_logger,
+    TunLogConfig, init_logger, load_config_and_init_logger,
 };
 pub use credential::{DashApiError, is_valid_token, validate_dash_api};
 pub use dashboard::DashboardStatus;
@@ -104,6 +105,7 @@ pub use traffic::{
     TrafficHub, TrafficKind, TrafficMethod, TrafficRoute, TrafficSample, TrafficSnapshot,
     classify_route, normalize_path,
 };
+pub use tun_log::{MAX_TUN_LOG_BUFFER, TunLogBuffer, TunLogEntry, TunLogKind};
 pub use tunnel_session::{
     NodeSnapshot, Registration, Removal, SessionCloser, SessionError, SessionRegistry, TunSession,
     log_session_disconnected, log_session_failover, log_session_registered, log_session_selected,

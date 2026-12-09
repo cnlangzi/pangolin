@@ -216,7 +216,7 @@ impl Lang {
     /// The keys are the catalog keys, spelled out one by one so the
     /// catalog gate test sees them referenced.
     pub fn js_dict(self) -> String {
-        let entries: [(&str, Cow<'static, str>); 9] = [
+        let entries: [(&str, Cow<'static, str>); 12] = [
             ("js.credentials_verified", self.t("js.credentials_verified")),
             ("js.request_failed", self.t("js.request_failed")),
             ("js.empty", self.t("js.empty")),
@@ -226,6 +226,15 @@ impl Lang {
             ("js.status.live", self.t("js.status.live")),
             ("js.status.disconnected", self.t("js.status.disconnected")),
             ("js.logs.backend", self.t("js.logs.backend")),
+            // The tun log's kind badges (issue #293). The page builds
+            // the rows in the browser, so the labels have to travel
+            // with the page.
+            (
+                "js.logs_tun.kind_request",
+                self.t("js.logs_tun.kind_request"),
+            ),
+            ("js.logs_tun.kind_error", self.t("js.logs_tun.kind_error")),
+            ("js.logs_tun.kind_event", self.t("js.logs_tun.kind_event")),
         ];
         let mut out = String::from("{");
         for (index, (key, value)) in entries.iter().enumerate() {

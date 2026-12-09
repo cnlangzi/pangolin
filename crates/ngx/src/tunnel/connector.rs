@@ -60,6 +60,8 @@ use pingora::protocols::l4::stream::Stream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use pangolin_core::tun_log::error_kind;
+use pangolin_core::{TunLogEntry, TunLogKind};
 use pangolin_tun::{
     TunnelStream, TunnelTransport, decode_connect_reply, encode_connect, read_crlf_line,
 };
@@ -114,8 +116,8 @@ impl L4Connect for TunnelConnector {
         // requests go through (issue #291, R11).
         let transport = self.app.tun_sessions.active_transport(&self.tun_name);
         let Some(transport) = transport else {
-            return Err(Error::explain(
-                ErrorType::ConnectError,
+            return Err(tun_error(
+                error_kind::NOT_ONLINE,
                 format!("tun {} is not online", self.tun_name),
             ));
         };
@@ -134,8 +136,8 @@ impl L4Connect for TunnelConnector {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => return Err(e),
             Err(_) => {
-                return Err(Error::explain(
-                    ErrorType::ConnectError,
+                return Err(tun_error(
+                    error_kind::CONNECT_TIMEOUT,
                     format!(
                         "tun {}: the CONNECT exchange with {}:{} did not finish within {}s",
                         self.tun_name,
@@ -158,19 +160,65 @@ impl L4Connect for TunnelConnector {
         // Hand pingora a socket it can identify by its file
         // descriptor, and bridge the tunnel stream onto it.
         let (socket, bridge_end) = mint_loopback_pair().await.map_err(|e| {
-            Error::explain(
-                ErrorType::ConnectError,
+            tun_error(
+                error_kind::STREAM_OPEN_FAILED,
                 format!("tun {}: loopback socket: {e}", self.tun_name),
             )
         })?;
+        // Hand the bridge what it needs to write a tun-level row when
+        // the stream breaks (issue #293) — the values are copied out
+        // of `self` because the spawned task outlives the call.
+        let bridge_ctx = BridgeContext {
+            app: self.app.clone(),
+            tun_name: self.tun_name.clone(),
+            target: format!("{}:{}", self.host, self.port),
+            transport: transport.kind().as_str().to_string(),
+        };
         tokio::spawn(async move {
             // The guard counts the stream as open for as long as it
             // carries bytes: the drain waits for the count to reach
             // zero before it closes the tunnel sessions.
             let _guard = crate::tunnel::StreamGuard::new();
-            bridge_tunnel_to_socket(stream, bridge_end).await;
+            bridge_tunnel_to_socket(stream, bridge_end, bridge_ctx).await;
         });
         Ok(Stream::from(socket))
+    }
+}
+
+/// Build a tunnel error that carries its machine-readable
+/// classification (issue #293).
+///
+/// The classification rides in the error **type**: `new_code` takes a
+/// `&'static str`, so it costs no allocation, and the `logging` hook
+/// reads it back with `e.etype().as_str()`. The reason text rides in
+/// the error's **context**, which `pingora_error::Error` exposes as a
+/// public field — so the operator's reason is the text the connector
+/// wrote, not a line parsed back out of a message.
+///
+/// The client's status code does not change: `CustomCode` is not
+/// `HTTPStatus`, so pingora's `fail_to_proxy` falls through to the
+/// error's source — and a connection failure is an upstream error, so
+/// the client still sees the 502 it saw before (issue #293).
+fn tun_error(kind: &'static str, reason: String) -> pingora::BError {
+    Error::explain(ErrorType::new_code(kind, 0), reason)
+}
+
+/// The tunnel classification of a pingora error type.
+///
+/// The connector builds its errors with [`tun_error`], so the
+/// classification is the error type's own name. Every other error
+/// that ends a tun request is an `upstream_error`: the gateway could
+/// not classify it any further, and saying so is better than
+/// inventing a category.
+pub fn tun_error_kind(etype: &str) -> &'static str {
+    match etype {
+        error_kind::NOT_ONLINE => error_kind::NOT_ONLINE,
+        error_kind::CONNECT_TIMEOUT => error_kind::CONNECT_TIMEOUT,
+        error_kind::STREAM_OPEN_FAILED => error_kind::STREAM_OPEN_FAILED,
+        error_kind::BACKEND_REFUSED => error_kind::BACKEND_REFUSED,
+        error_kind::STREAM_BROKEN => error_kind::STREAM_BROKEN,
+        error_kind::UNSUPPORTED_BACKEND => error_kind::UNSUPPORTED_BACKEND,
+        _ => error_kind::UPSTREAM_ERROR,
     }
 }
 
@@ -200,6 +248,9 @@ const COPY_BUFFER_LEN: usize = 64 * 1024;
 ///
 /// The tun answers `OK` or `ERR <reason>` before any request byte
 /// travels; `ERR` becomes a 502 for the client.
+///
+/// Every failure carries its classification with it — see
+/// [`tun_error`].
 async fn connect_exchange(
     transport: &dyn TunnelTransport,
     host: &str,
@@ -208,7 +259,7 @@ async fn connect_exchange(
     let mut stream = transport
         .open_stream()
         .await
-        .map_err(|e| Error::explain(ErrorType::ConnectError, format!("open stream: {e}")))?;
+        .map_err(|e| tun_error(error_kind::STREAM_OPEN_FAILED, format!("open stream: {e}")))?;
 
     // The connection instruction: the target by **name**, so the tun
     // resolves it in its own network.
@@ -218,34 +269,40 @@ async fn connect_exchange(
     // backend URL is admin-controlled, so this is a defence in depth
     // — but a clear error beats a malformed instruction.
     if host.contains(['\r', '\n', '\0']) {
-        return Err(Error::explain(
-            ErrorType::ConnectError,
-            "the backend host contains an illegal character",
+        return Err(tun_error(
+            error_kind::UNSUPPORTED_BACKEND,
+            "the backend host contains an illegal character".to_string(),
         ));
     }
     stream
         .write_all(&encode_connect(host, port))
         .await
-        .map_err(|e| Error::explain(ErrorType::ConnectError, format!("write CONNECT: {e}")))?;
+        .map_err(|e| tun_error(error_kind::STREAM_BROKEN, format!("write CONNECT: {e}")))?;
     stream
         .flush()
         .await
-        .map_err(|e| Error::explain(ErrorType::ConnectError, format!("flush CONNECT: {e}")))?;
+        .map_err(|e| tun_error(error_kind::STREAM_BROKEN, format!("flush CONNECT: {e}")))?;
 
     // The crate bounds the line length itself (4096 bytes), so a peer
     // that never sends a newline cannot make us allocate without
     // limit.
-    let reply = read_crlf_line(&mut stream)
-        .await
-        .map_err(|e| Error::explain(ErrorType::ConnectError, format!("read CONNECT reply: {e}")))?;
+    let reply = read_crlf_line(&mut stream).await.map_err(|e| {
+        tun_error(
+            error_kind::STREAM_BROKEN,
+            format!("read CONNECT reply: {e}"),
+        )
+    })?;
     match decode_connect_reply(reply.as_bytes())
-        .map_err(|e| Error::explain(ErrorType::ConnectError, format!("bad CONNECT reply: {e}")))?
+        .map_err(|e| tun_error(error_kind::STREAM_BROKEN, format!("bad CONNECT reply: {e}")))?
     {
         Ok(()) => Ok(stream),
         Err(reason) => {
             warn!("tunnel: the backend refused the connection: {reason}");
-            Err(Error::explain(
-                ErrorType::ConnectError,
+            // The reason the **tun** gave is the reason the operator
+            // needs — it is the tun's own words about the backend it
+            // could not reach.
+            Err(tun_error(
+                error_kind::BACKEND_REFUSED,
                 format!("the backend refused the connection: {reason}"),
             ))
         }
@@ -304,6 +361,22 @@ async fn mint_loopback_pair() -> std::io::Result<(TcpStream, TcpStream)> {
     Ok((client, server))
 }
 
+/// What the bridge needs to write a tun-level row when the stream
+/// breaks (issue #293).
+///
+/// The bridge knows the tun, the backend it was dialled for and the
+/// transport the session came in on — and **not** the request: pingora
+/// pools the tunnel stream per `(tun, host, port, scheme)`, so one
+/// stream can serve several requests. Attributing the break to a
+/// request would be a guess, so the row carries no request fields.
+#[derive(Clone)]
+struct BridgeContext {
+    app: Arc<App>,
+    tun_name: String,
+    target: String,
+    transport: String,
+}
+
 /// Bridge the tunnel stream onto the loopback socket pingora writes
 /// into.
 ///
@@ -316,13 +389,33 @@ async fn mint_loopback_pair() -> std::io::Result<(TcpStream, TcpStream)> {
 /// When pingora closes its side of the socket, the tunnel stream is
 /// finished with: dropping it resets the yamux/QUIC stream, which
 /// makes the tun close its backend connection.
-async fn bridge_tunnel_to_socket(tunnel: TunnelStream, socket: TcpStream) {
+async fn bridge_tunnel_to_socket(tunnel: TunnelStream, socket: TcpStream, ctx: BridgeContext) {
     let (tunnel_read, tunnel_write) = tokio::io::split(tunnel);
     let (socket_read, socket_write) = tokio::io::split(socket);
 
-    // The response direction: the tun → pingora.
-    let response = tokio::spawn(async move {
-        if let Err(e) = copy_half(tunnel_read, socket_write).await {
+    // The two directions are polled by **one** task, not two.
+    //
+    // The reason is the row (issue #293): the response direction's
+    // failure is the operator's only trace of a stream that died under
+    // a request, and it has to be written by the task that *observes*
+    // the failure. A separate task could be cancelled between the
+    // failed read and the row — the cancellation lands at the task's
+    // next await, and the read that failed is exactly such an await —
+    // and the row would be lost.
+    let mut response = Box::pin(copy_half(tunnel_read, socket_write));
+    let mut request = Box::pin(copy_half(socket_read, tunnel_write));
+
+    // `biased`: the response direction is polled first, so a stream
+    // that is already broken is reported even when the request
+    // direction is ready at the same moment.
+    let response_outcome = tokio::select! {
+        biased;
+        outcome = &mut response => Some(outcome),
+        _ = &mut request => None,
+    };
+
+    match response_outcome {
+        Some(Err(e)) => {
             // The tunnel died under the request.  A clean end-of-file
             // would say "the tun finished sending", and the response
             // would be relayed as if it were whole; the crate reports
@@ -336,13 +429,31 @@ async fn bridge_tunnel_to_socket(tunnel: TunnelStream, socket: TcpStream) {
             // event the operator has to see, and one that reads as
             // "the tun finished sending" is not one.
             warn!("tunnel: the tunnel stream failed: {e}");
+            ctx.app.push_tun_log(TunLogEntry {
+                target: Some(ctx.target),
+                transport: Some(ctx.transport),
+                error_kind: Some(error_kind::STREAM_BROKEN.to_string()),
+                error: Some(e.to_string()),
+                ..TunLogEntry::new(TunLogKind::Error, ctx.tun_name)
+            });
+            // The tun finished sending. The request direction may
+            // still have bytes to deliver — a backend that answers
+            // before the body is fully sent — so it keeps running
+            // until pingora closes its side.
+            let _ = request.await;
         }
-    });
-    // The request direction: pingora → the tun.  Its failure is
-    // pingora's own (the client is gone), so it is dropped.
-    let _ = copy_half(socket_read, tunnel_write).await;
-    // pingora closed its side — the tunnel stream is done with.
-    response.abort();
+        Some(Ok(())) => {
+            // The tun finished sending cleanly. Same as above: the
+            // request direction may still have bytes to deliver.
+            let _ = request.await;
+        }
+        None => {
+            // pingora closed its side — the tunnel stream is done
+            // with. Dropping the response direction releases the
+            // tunnel stream, which resets the yamux/QUIC stream and
+            // makes the tun close its backend connection.
+        }
+    }
 }
 
 /// Copy one direction until end-of-file, then half-close the writer.
@@ -380,6 +491,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::App;
+    use pangolin_core::CertManager;
+    use pangolin_core::config::Config;
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -398,6 +512,70 @@ mod tests {
         ) -> Poll<io::Result<()>> {
             self.seen = buf.remaining();
             Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A stream whose reads always fail — the tunnel died under the
+    /// request.
+    struct BrokenStream;
+
+    impl AsyncRead for BrokenStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the session died",
+            )))
+        }
+    }
+
+    impl AsyncWrite for BrokenStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the session died",
+            )))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A gateway with an empty database, for the tun log assertions.
+    async fn test_app() -> (tempfile::TempDir, Arc<App>) {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("test.db");
+        let app = Arc::new(
+            App::new(
+                db_path.to_str().expect("utf8"),
+                Config::default(),
+                CertManager::default(),
+            )
+            .expect("App::new"),
+        );
+        (dir, app)
+    }
+
+    /// A bridge context for a gateway that is only there to collect
+    /// the rows.
+    fn bridge_context(app: Arc<App>) -> BridgeContext {
+        BridgeContext {
+            app,
+            tun_name: "office".into(),
+            target: "10.0.0.7:8080".into(),
+            transport: "quic".into(),
         }
     }
 
@@ -492,10 +670,15 @@ mod tests {
     /// response bytes back — the splice itself.
     #[tokio::test]
     async fn bridge_carries_bytes_in_both_directions() {
+        let (_dir, app) = test_app().await;
         let (tunnel_side, mut peer_side) = tokio::io::duplex(1024);
         let tunnel: TunnelStream = Box::new(tunnel_side);
         let (mut socket, bridge_end) = mint_loopback_pair().await.unwrap();
-        tokio::spawn(bridge_tunnel_to_socket(tunnel, bridge_end));
+        tokio::spawn(bridge_tunnel_to_socket(
+            tunnel,
+            bridge_end,
+            bridge_context(app),
+        ));
 
         // pingora → tun
         let request = b"GET / HTTP/1.1\r\n\r\n";
@@ -517,5 +700,176 @@ mod tests {
             got.extend_from_slice(&chunk[..n]);
         }
         assert_eq!(&got[..19], b"HTTP/1.1 200 OK\r\n\r\n");
+    }
+
+    /// A tunnel stream that dies under the request leaves a trace in
+    /// the tun log — a **tun-level** row, with no request fields
+    /// (issue #293).
+    ///
+    /// The row carries no request fields because pingora pools the
+    /// tunnel stream per `(tun, host, port, scheme)`: one stream can
+    /// serve several requests, and attributing the break to one of
+    /// them would be a guess.
+    #[tokio::test]
+    async fn a_broken_tunnel_stream_leaves_a_tun_level_row() {
+        let (_dir, app) = test_app().await;
+        let tunnel: TunnelStream = Box::new(BrokenStream);
+        let (socket, bridge_end) = mint_loopback_pair().await.unwrap();
+        // The peer end is closed, so the request direction ends at
+        // once — the response direction is the one that fails.
+        drop(socket);
+        bridge_tunnel_to_socket(tunnel, bridge_end, bridge_context(app.clone())).await;
+
+        let rows = app.recent_tun_log();
+        assert_eq!(rows.len(), 1, "the break must leave exactly one row");
+        let row = &rows[0];
+        assert_eq!(row.kind, pangolin_core::TunLogKind::Error);
+        assert_eq!(row.tun, "office");
+        assert_eq!(row.target.as_deref(), Some("10.0.0.7:8080"));
+        assert_eq!(row.transport.as_deref(), Some("quic"));
+        assert_eq!(
+            row.error_kind.as_deref(),
+            Some(error_kind::STREAM_BROKEN),
+            "the row must name the failure"
+        );
+        assert!(row.error.is_some(), "the row must carry the reason");
+        assert!(
+            row.method.is_none() && row.path.is_none() && row.status.is_none(),
+            "a tun-level row carries no request fields"
+        );
+    }
+
+    /// Every tunnel failure carries its own classification, and the
+    /// classification is the error type's own name (issue #293).
+    #[test]
+    fn a_tunnel_failure_carries_its_classification() {
+        let e = tun_error(
+            error_kind::NOT_ONLINE,
+            "tun office is not online".to_string(),
+        );
+        assert_eq!(e.etype().as_str(), error_kind::NOT_ONLINE);
+        assert_eq!(
+            e.context.as_ref().map(|c| c.as_str()),
+            Some("tun office is not online"),
+            "the reason travels in the error's context"
+        );
+    }
+
+    /// The classification reaches the `logging` hook unchanged, and an
+    /// error the gateway cannot classify is an `upstream_error`.
+    #[test]
+    fn the_classification_survives_the_trip_to_the_logging_hook() {
+        assert_eq!(
+            tun_error_kind(error_kind::BACKEND_REFUSED),
+            error_kind::BACKEND_REFUSED
+        );
+        assert_eq!(
+            tun_error_kind(error_kind::CONNECT_TIMEOUT),
+            error_kind::CONNECT_TIMEOUT
+        );
+        assert_eq!(
+            tun_error_kind(error_kind::STREAM_OPEN_FAILED),
+            error_kind::STREAM_OPEN_FAILED
+        );
+        assert_eq!(
+            tun_error_kind(error_kind::STREAM_BROKEN),
+            error_kind::STREAM_BROKEN
+        );
+        assert_eq!(
+            tun_error_kind(error_kind::UNSUPPORTED_BACKEND),
+            error_kind::UNSUPPORTED_BACKEND
+        );
+        assert_eq!(
+            tun_error_kind("ConnectError"),
+            error_kind::UPSTREAM_ERROR,
+            "an error the gateway cannot classify is an upstream error"
+        );
+    }
+
+    /// A backend the tunnel cannot carry is refused before anything is
+    /// dialled, and the refusal says so (issue #293).
+    ///
+    /// The transport has to be able to open a stream: the host is
+    /// checked **after** the stream is opened, so a transport that
+    /// cannot open one fails with `stream_open_failed` first.
+    #[tokio::test]
+    async fn a_host_with_an_illegal_character_is_an_unsupported_backend() {
+        let e = match connect_exchange(&Refuses, "evil\r\nCONNECT", 80).await {
+            Err(e) => e,
+            Ok(_) => panic!("the host must be refused"),
+        };
+        assert_eq!(e.etype().as_str(), error_kind::UNSUPPORTED_BACKEND);
+    }
+
+    /// A tunnel that cannot open a stream is a `stream_open_failed`.
+    #[tokio::test]
+    async fn a_tunnel_that_cannot_open_a_stream_is_a_stream_open_failure() {
+        let e = match connect_exchange(&NeverOpens, "10.0.0.7", 8080).await {
+            Err(e) => e,
+            Ok(_) => panic!("the stream cannot be opened"),
+        };
+        assert_eq!(e.etype().as_str(), error_kind::STREAM_OPEN_FAILED);
+    }
+
+    /// A tunnel that refuses the backend carries the tun's own reason.
+    #[tokio::test]
+    async fn a_tunnel_that_refuses_the_backend_is_a_backend_refused() {
+        let e = match connect_exchange(&Refuses, "10.0.0.7", 8080).await {
+            Err(e) => e,
+            Ok(_) => panic!("the backend must be refused"),
+        };
+        assert_eq!(e.etype().as_str(), error_kind::BACKEND_REFUSED);
+        assert!(
+            e.context
+                .as_ref()
+                .map(|c| c.as_str())
+                .unwrap_or_default()
+                .contains("connection refused"),
+            "the reason the tun gave must survive: {:?}",
+            e.context
+        );
+    }
+
+    /// A transport whose streams never open.
+    struct NeverOpens;
+
+    #[async_trait]
+    impl TunnelTransport for NeverOpens {
+        async fn open_stream(&self) -> pangolin_tun::Result<TunnelStream> {
+            Err(pangolin_tun::Error::Invalid("the session is gone".into()))
+        }
+
+        async fn accept_stream(&self) -> Option<pangolin_tun::Result<TunnelStream>> {
+            None
+        }
+
+        fn kind(&self) -> pangolin_tun::TransportKind {
+            pangolin_tun::TransportKind::Quic
+        }
+    }
+
+    /// A transport that opens a stream and then refuses the backend.
+    struct Refuses;
+
+    #[async_trait]
+    impl TunnelTransport for Refuses {
+        async fn open_stream(&self) -> pangolin_tun::Result<TunnelStream> {
+            let (ours, mut theirs) = tokio::io::duplex(1024);
+            // The tun answers `ERR <reason>` before the gateway reads
+            // it — the peer half stays alive so the read succeeds.
+            tokio::spawn(async move {
+                let _ = theirs.write_all(b"ERR connection refused\r\n").await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            });
+            Ok(Box::new(ours))
+        }
+
+        async fn accept_stream(&self) -> Option<pangolin_tun::Result<TunnelStream>> {
+            None
+        }
+
+        fn kind(&self) -> pangolin_tun::TransportKind {
+            pangolin_tun::TransportKind::Tcp
+        }
     }
 }

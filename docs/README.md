@@ -40,6 +40,7 @@ New to Pangolin? Start here:
 - [Crawler log](design/bot-log.md) — the `bot-YYYY-MM-DD.jsonl` side-channel, its wire format, the `/logs/bots` pages and its failure modes
 - [Known bots](design/knownbots.md) — the crawler verification model, the address lists a bot has to match, and the registry contract
 - [Referer log side-channel](design/referer-log.md) — inbound external referrals: the document-navigation + site-boundary detection rules, the `referer-YYYY-MM-DD.jsonl` wire format, the `/logs/referers` pages, failure modes
+- [Tun log](design/tun-log.md) — what the tunnels carried: the requests they relayed, the tunnel-layer failures with their machine-readable classification, the `/logs/tun` page and the `error_kind` set (issue #293)
 - [Traffic statistics](design/traffic.md) — the in-memory counters behind the `/traffic` panel and how they are fed
 - [The edge cache](design/cache.md) — the two-tier response cache for static assets: the cache key, the hotness threshold, the freshness rules, the size policy and the "the answer is the same for every visitor" contract it rests on (issue #259)
 - [Rate limiting](design/rate-limit.md) — the rate limiter's data structures, its evaluation order and its failure behaviour

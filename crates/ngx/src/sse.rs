@@ -1,6 +1,7 @@
-//! SSE streaming handlers for the three admin log streams:
-//! `/api/logs/stream` (access), `/api/logs/bots/stream` (bot) and
-//! `/api/logs/referers/stream` (referer).
+//! SSE streaming handlers for the four admin log streams:
+//! `/api/logs/stream` (access), `/api/logs/bots/stream` (bot),
+//! `/api/logs/referers/stream` (referer) and `/api/logs/tun/stream`
+//! (tun).
 //!
 //! Lives in the `ngx` crate (not `admin`) because:
 //!   - The SSE writer owns the transport's response body and has to
@@ -13,14 +14,14 @@
 //!
 //! ## Design
 //!
-//! The three streams differ in exactly four places: the broadcast
+//! The four streams differ in exactly four places: the broadcast
 //! channel they subscribe to, the ring-buffer snapshot they replay,
 //! the encoder that turns an entry into a `data:` frame, and the
 //! topic word that names the stream in the 401 body and in the log
 //! lines. Everything else (auth, the SSE prelude, the
 //! replay-then-tail loop, the lag / closed / shutdown handling and
 //! the end of the stream) is identical, so it is implemented **once**
-//! in `handle_stream`; the three public handlers are thin wrappers
+//! in `handle_stream`; the four public handlers are thin wrappers
 //! over it.
 //!
 //! 1. Authenticate: parse the session cookie and call
@@ -63,6 +64,7 @@ use log::{info, warn};
 use pangolin_core::AccessLogEntry;
 use pangolin_core::BotLogEntry;
 use pangolin_core::RefererLogEntry;
+use pangolin_core::TunLogEntry;
 use serde_json::json;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
@@ -71,7 +73,7 @@ use tokio_util::sync::CancellationToken;
 use crate::App;
 use crate::serve::AdminBody;
 
-/// The one implementation behind the three admin log SSE streams.
+/// The one implementation behind the four admin log SSE streams.
 ///
 /// The stream-specific bits arrive as parameters: `subscribe` picks
 /// the broadcast channel, `replay` picks the ring-buffer snapshot
@@ -84,7 +86,7 @@ use crate::serve::AdminBody;
 /// hands the entry out by value. `T: Send` is one too: the stream is
 /// held by the connection task, which the host runtime spawns.
 ///
-/// The parameter list is long because the three streams pass their
+/// The parameter list is long because the four streams pass their
 /// own channel, snapshot and encoder; grouping them into a struct
 /// would only move the same values one level down.
 #[allow(clippy::too_many_arguments)]
@@ -353,6 +355,38 @@ pub async fn handle_referer_log_stream(
     .await
 }
 
+/// Handle the `/api/logs/tun/stream` SSE request.
+///
+/// The tun log's own stream (issue #293): the requests that went
+/// through a tun, the tunnel-layer failures with their
+/// machine-readable classification, and the tunnel nodes coming and
+/// going. It is **not** the access log — a request that failed in
+/// the tunnel layer never reaches `response_filter`, so it has no
+/// access-log row at all.
+///
+/// The auth / prelude / replay / live-loop / shutdown handling is
+/// shared with the other three streams — see `handle_stream`.
+pub async fn handle_tun_log_stream(
+    app: Arc<App>,
+    sessions: Arc<::admin::state::SessionStore>,
+    cookie: Option<&str>,
+    shutdown: CancellationToken,
+) -> hyper::Response<AdminBody> {
+    handle_stream(
+        app,
+        sessions,
+        cookie,
+        shutdown,
+        "tun logs",
+        |app| app.tun_log_tx.subscribe(),
+        |app| app.recent_tun_log(),
+        // The tun entry travels as an `Arc` — one allocation, shared
+        // by the ring buffer, the channel and every subscriber.
+        |entry: &Arc<TunLogEntry>| frame_tun_data(entry),
+    )
+    .await
+}
+
 /// Build an SSE `data:` frame for one access log entry.
 ///
 /// Returns owned `Bytes` (not `Vec<u8>`) so the caller can hand it
@@ -395,6 +429,21 @@ fn frame_bot_data(entry: &BotLogEntry) -> Bytes {
 /// per-stream (a future field addition to `RefererLogEntry` won't
 /// accidentally leak into the other streams' frames).
 fn frame_referer_data(entry: &RefererLogEntry) -> Bytes {
+    let json = serde_json::to_string(entry).unwrap_or_else(|_| "{}".to_string());
+    let mut buf = Vec::with_capacity(json.len() + 8);
+    buf.extend_from_slice(b"data: ");
+    buf.extend_from_slice(json.as_bytes());
+    buf.extend_from_slice(b"\n\n");
+    Bytes::from(buf)
+}
+
+/// Build an SSE `data:` frame for one tun log entry.
+///
+/// Identical to [`frame_data`] but typed against [`TunLogEntry`].
+/// Kept as a separate helper so the wire format is locked down
+/// per-stream (a future field addition to `TunLogEntry` won't
+/// accidentally leak into the other streams' frames).
+fn frame_tun_data(entry: &TunLogEntry) -> Bytes {
     let json = serde_json::to_string(entry).unwrap_or_else(|_| "{}".to_string());
     let mut buf = Vec::with_capacity(json.len() + 8);
     buf.extend_from_slice(b"data: ");
