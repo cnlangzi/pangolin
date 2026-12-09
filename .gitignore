@@ -89,3 +89,4 @@ Cargo.lock.bak
 Thumbs.db
 .nightme/
 .codegraph/
+/tun.pins
