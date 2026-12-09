@@ -16,10 +16,17 @@
 # token directly in inventory (or use Ansible Vault if you prefer
 # to keep it out of plain text) — neither is required, the config
 # loader does not enforce any particular secret-storage strategy.
+#
+# `lock_dir` is where the single-instance lock file lives — the lock
+# that keeps a second tun with the same `name` off this machine. It
+# is named explicitly because the default falls back to `/tmp` for a
+# system service (no `XDG_RUNTIME_DIR`), and `/tmp` is shared with
+# every other user on the machine.
 
 server: {{ tun_server | default('ngx.example.com:8080') }}
 token: "{{ tun_token | default('') }}"
 name: {{ tun_name | default('default') }}
+lock_dir: /usr/local/pangolin/lock
 
 log:
   level: {{ tun_log_level | default('info') }}

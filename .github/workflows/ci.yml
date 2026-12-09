@@ -398,6 +398,60 @@ jobs:
         run: cargo test --workspace
 
   # ----------------------------------------------------------------
+  # The tun's unit tests on Windows.
+  #
+  # The `smoke-cross` job above only *compiles* the Windows target —
+  # it proves that the code builds, not that it behaves. The tun's
+  # single-instance lock (issue #290) is the one piece of the client
+  # whose Windows half (`LockFileEx`) cannot be checked from Linux:
+  # the mutual exclusion, the release of a killed holder and the
+  # recovery after a crash are all properties of the kernel's lock, so
+  # they have to be exercised on the platform that implements it.
+  #
+  # The holder's *pid* is the one part the job cannot check: a
+  # Windows byte-range lock denies the contender read access to the
+  # locked range, so the refusal there names no pid at all. That is
+  # why the pid assertions are Unix-only — see
+  # `instance_lock::tests::the_refusal_names_the_holder_pid`.
+  # ----------------------------------------------------------------
+  test-windows:
+    name: Unit tests (Windows)
+    runs-on: windows-latest
+    # A hung test must not sit on a Windows runner for the six-hour
+    # default: the lock tests wait for a child process.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-win-unit-1.96-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
+          # The `smoke-cross` job compiles `-p tun` natively on this
+          # same runner image, so its snapshot carries the native
+          # dependencies and this job does not build them a second
+          # time.
+          #
+          # The note is a YAML comment and not a line inside
+          # `restore-keys`: every line of that block is a cache key,
+          # and a key may not contain a comma.
+          restore-keys: |
+            ${{ runner.os }}-cargo-win-unit-1.96-
+            ${{ runner.os }}-windows-latest--cargo-smoke-1.96-
+
+      - name: Run the tun's unit tests
+        run: cargo test -p tun
+
+  # ----------------------------------------------------------------
   # E2E tests — requires Pebble ACME server
   #
   # Issue #54 regression check strategy:
