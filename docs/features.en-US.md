@@ -10,9 +10,9 @@ for each of them live. The installation and go-live checklist is in
 comparison with nginx and Cloudflare is in
 [comparison.en-US.md](./comparison.en-US.md).
 
-## Three independent record channels
+## Four independent record channels
 
-The gateway records three independent streams. They answer three different
+The gateway records four independent streams. They answer four different
 questions, so they are stored and read separately:
 
 | Channel | What it answers | Where it lands | Admin UI |
@@ -20,6 +20,7 @@ questions, so they are stored and read separately:
 | Access log | What is hitting the gateway right now | In-memory ring buffer, **lost on restart** | `/logs` |
 | Crawler log | Which crawlers fetched what, with which User-Agent | `bot-YYYY-MM-DD.jsonl`, rotated daily at UTC | `/logs/bots` |
 | Referral log | Which external sites send traffic here, and how much | `referer-YYYY-MM-DD.jsonl`, rotated daily at UTC | `/logs/referers` |
+| Tun log | What the tunnel side did: which requests it relayed, where it failed | In-memory ring buffer, **lost on restart** | `/logs/tun` |
 
 The crawler log is the only one of the three that contains **verified crawlers
 only**. The verification rule is in

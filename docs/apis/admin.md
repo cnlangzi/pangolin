@@ -63,7 +63,7 @@ redirect.
 
 ## Server-Sent Events
 
-The three live feeds of the log pages. Each is a chunked
+The four live feeds of the log pages. Each is a chunked
 `text/event-stream`: the body replays the ring buffer first and then
 carries every entry that arrives.
 
@@ -72,6 +72,7 @@ carries every entry that arrives.
 | `GET` | `/api/logs/stream` | `text/event-stream` | the access log |
 | `GET` | `/api/logs/bots/stream` | `text/event-stream` | the crawler log |
 | `GET` | `/api/logs/referers/stream` | `text/event-stream` | the referer log |
+| `GET` | `/api/logs/tun/stream` | `text/event-stream` | the tun log — what the tunnels carried (issue #293) |
 
 ## What is not here
 

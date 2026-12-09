@@ -401,6 +401,24 @@ log:
     recent: 200
     capacity: 1000
     dir: ./logs/referers
+  # ── Tun log side-channel (issue #293) ───────────────────────────
+  # What the *tunnel* did: the requests that went through a tun
+  # (answered or not), the tunnel-layer failures with their
+  # machine-readable classification, and the tunnel nodes coming and
+  # going.
+  #
+  # Memory only — there is no `dir` key and no file is ever written.
+  # The rows live in a ring buffer and on a broadcast channel; a
+  # restart clears them.
+  #
+  #   * `recent`    in-memory ring buffer for `/logs/tun` late-join
+  #                 replay. 0 disables replay; the live SSE stream
+  #                 still works. Default 200.
+  #   * `capacity`  tokio broadcast channel capacity for the tun-only
+  #                 SSE fan-out. Default 1000.
+  tun:
+    recent: 200
+    capacity: 1000
   # ── Traffic side-channel (in-memory, no persistence) ──────────────
   # The gateway counts requests per host / path / status in memory and
   # feeds the `/traffic` admin page.

@@ -808,12 +808,21 @@ dashboard.
 | `GET` | `/api/v1/logs/referer/dates` | the same, for the referer log |
 | `GET` | `/api/v1/logs/referer/raw?date=YYYY-MM-DD` | the raw `referer-YYYY-MM-DD.jsonl` |
 | `GET` | `/api/v1/logs/access` | the in-memory access log, one JSON object per entry |
+| `GET` | `/api/v1/logs/tun` | the in-memory tun log, one JSON object per row, oldest first |
 
 Each object of `/api/v1/logs/access` carries an optional `referer` key — the
 `Referer` header the client sent, verbatim. The key is absent for a request
 that carried no `Referer` header (issue #228). The value is the raw header,
 so it may carry userinfo or query tokens: the payload is secret-bearing
 material, like the rest of the access log.
+
+Each object of `/api/v1/logs/tun` is one row of the tun log (issue #293): a
+request that went through a tunnel, a tunnel-layer failure, or a tunnel node
+coming or going. `kind` is `request`, `error` or `event`; `error_kind` is the
+machine-readable classification of a failure, and `error` is its reason. The
+optional keys are **absent** when they do not apply — a lifecycle event
+carries no request fields. The rows are volatile: a restart of the gateway
+clears them. See [design/tun-log.md](../design/tun-log.md).
 
 A `date` that is not `YYYY-MM-DD` is a `422 date_invalid`; a file
 that does not exist is a `404 bot_log_not_found` (or
