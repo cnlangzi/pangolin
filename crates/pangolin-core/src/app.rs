@@ -27,6 +27,7 @@ use crate::referer_stats::RefererStats;
 use crate::reputation::build_library;
 use crate::supervisor::{SupervisedTask, SupervisorConfig, WriterHealth};
 use crate::traffic::TrafficHub;
+use crate::tunnel_session::SessionRegistry;
 use crate::{
     AccessLogBuffer, AccessLogEntry, CertLinkCache, EventBuffer, EventType, Indexes,
     config::Config,
@@ -372,30 +373,22 @@ pub struct App {
     pub dashboard_status: Arc<parking_lot::RwLock<DashboardStatus>>,
     /// WebSocket path for tunnel registration (e.g. "/tunnel")
     pub ws_path: String,
-    /// Active tunnel sessions: tun_name → transport handle.
-    /// Holds the per-tun control plane used to open new byte streams
-    /// from ngx to that tun. The transport is either QUIC or the
-    /// WebSocket/TCP fallback (issue #153) — both implement
-    /// [`TunnelTransport`], so the proxy path does not care which one
-    /// a tun is on.
-    pub tun_sessions: Arc<RwLock<std::collections::HashMap<String, Arc<dyn TunnelTransport>>>>,
-    /// The transport every live tunnel session runs on: tun name →
-    /// [`TransportKind`].
+    /// The live tunnel sessions, by node (issue #291).
     ///
-    /// The TLS ALPN callback needs it to decide whether a
-    /// tunnel-backed vhost may negotiate h2: a QUIC session can, a
-    /// WebSocket/yamux session cannot (issue #210).
+    /// A **node** is the logical tunnel (the `tun` row) and a
+    /// **session** is one live connection to it. A node can hold
+    /// several sessions at once; exactly one of them is the **Active**
+    /// session and carries the traffic, the others are **Standby**.
     ///
-    /// It is written where a session enters and leaves
-    /// [`App::tun_sessions`] — [`App::register_tun`] and
-    /// [`App::unregister_tun_if`] — so the two views can never
-    /// disagree about which transport a tun is on.
+    /// The registry lives here rather than in the gateway crate
+    /// because the admin UI and the gateway are the same process and
+    /// share one `Arc<App>` — the `/tun` page has to show the
+    /// sessions, and the operator has to be able to pick the Active
+    /// one and disconnect a session.
     ///
-    /// The lock is **sync** (`parking_lot`): the ALPN callback runs
-    /// inside the OpenSSL handshake, in a sync C context, and cannot
-    /// await. The map is small (one entry per connected tun) and is
-    /// read on the handshake path only.
-    pub tun_kinds: Arc<parking_lot::RwLock<std::collections::HashMap<String, TransportKind>>>,
+    /// The state is in memory only: a session is a runtime fact, not
+    /// a configuration.
+    pub tun_sessions: Arc<SessionRegistry>,
     /// Per-tun last-seen timestamp (Unix seconds), used by the
     /// admin UI's tun list. Updated by the tunnel accept loop
     /// on each new request.
@@ -829,8 +822,7 @@ impl App {
             system_config,
             config,
             dashboard_status: Arc::new(parking_lot::RwLock::new(DashboardStatus::default())),
-            tun_sessions: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            tun_kinds: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
+            tun_sessions: Arc::new(crate::SessionRegistry::new()),
             tun_last_seen: Arc::new(RwLock::new(std::collections::HashMap::new())),
             cert_manager,
             events: Arc::new(EventBuffer::new()),
@@ -1191,17 +1183,21 @@ impl App {
         }
     }
 
-    /// The transport a tun's live session runs on.
+    /// The transport a tun's Active session runs on.
     ///
     /// `None` when the tun has no session — it is offline, or it never
     /// connected. The ALPN callback treats that as "unknown transport"
     /// and keeps the vhost on HTTP/1.1, because a tun that comes back
     /// on the WebSocket fallback must not be offered h2 (issue #210).
     ///
+    /// The answer follows the **Active** session: a node may hold
+    /// several sessions, and the transport the vhost may negotiate
+    /// with is the one that carries the traffic (issue #291, R11).
+    ///
     /// Sync on purpose: the ALPN callback runs inside the OpenSSL
     /// handshake and cannot await.
     pub fn tun_kind(&self, name: &str) -> Option<TransportKind> {
-        self.tun_kinds.read().get(name).copied()
+        self.tun_sessions.active_kind(name)
     }
 
     /// Register a live tunnel session. Called when a tun node connects
@@ -1209,52 +1205,46 @@ impl App {
     ///
     /// The transport is recorded here, next to the session itself, so
     /// the two can never disagree: the ALPN callback asks
-    /// [`App::tun_kind`] which transport a tun is on, and this is the
-    /// only place a session enters the registry (issue #210).
+    /// [`App::tun_kind`] which transport the Active session runs on,
+    /// and this is the only place a session enters the registry
+    /// (issue #210).
     ///
-    /// Returns `false` when a session for that name is already
-    /// registered: two tuns must not fight for the same routing slot,
-    /// so the second one is rejected.
-    pub async fn register_tun(&self, name: String, tunnel: Arc<dyn TunnelTransport>) -> bool {
-        let mut sessions = self.tun_sessions.write().await;
-        if sessions.contains_key(&name) {
-            return false;
-        }
-        let kind = tunnel.kind();
-        sessions.insert(name.clone(), tunnel);
-        // The sync lock is taken and released in this statement, so its
-        // guard is never held across an `.await`.
-        self.tun_kinds.write().insert(name, kind);
-        true
+    /// The **first** session of a node becomes its Active one; every
+    /// later one is a Standby (issue #291, R4).
+    pub fn register_tun_session(
+        &self,
+        session: crate::TunSession,
+        closer: Option<crate::SessionCloser>,
+    ) -> crate::Registration {
+        self.tun_sessions.register(session, closer)
     }
 
-    /// Unregister a tunnel session **only if it is still the same
-    /// one**.
+    /// Publish the parts of a session that the handshake produced
+    /// after the registration (issue #291, R8).
     ///
-    /// A tun can reconnect — on the same transport or on the other
-    /// one — while the previous session's cleanup is still running.
-    /// Removing the entry blindly would drop the *new* session and
-    /// leave the proxy with no route to a tun that is online.
-    ///
-    /// The recorded transport is dropped with the session, so a tun
-    /// that is offline has no transport and the ALPN callback falls
-    /// back to HTTP/1.1 (issue #210).
-    ///
-    /// Returns whether the entry was removed.
-    pub async fn unregister_tun_if(
+    /// The WebSocket/TCP transport can only be built once the upgrade
+    /// response was written, and the session is registered **before**
+    /// that response goes out — so the transport and the closer are
+    /// published here, right after they exist.
+    pub fn attach_tun_session(
         &self,
-        name: &str,
-        transport: &Arc<dyn TunnelTransport>,
+        id: u64,
+        transport: Option<Arc<dyn TunnelTransport>>,
+        closer: Option<crate::SessionCloser>,
     ) -> bool {
-        let mut sessions = self.tun_sessions.write().await;
-        let matches = sessions
-            .get(name)
-            .is_some_and(|current| Arc::ptr_eq(current, transport));
-        if matches {
-            sessions.remove(name);
-            self.tun_kinds.write().remove(name);
-        }
-        matches
+        self.tun_sessions.attach(id, transport, closer)
+    }
+
+    /// Remove a tunnel session **by its id**.
+    ///
+    /// The removal is by id because a tun can reconnect — on the same
+    /// transport or on the other one — while the previous session's
+    /// cleanup is still running. Removing the *new* session would
+    /// leave the proxy with no route to a tun that is online, and it
+    /// would undo a takeover that already happened
+    /// (issue #291, R6).
+    pub fn remove_tun_session(&self, id: u64) -> Option<crate::Removal> {
+        self.tun_sessions.remove(id)
     }
 
     /// Add an event to the dashboard activity feed.
@@ -1950,35 +1940,69 @@ mod tests {
     /// to live exactly as long as the session. It is written where the
     /// session is registered, not at the two call sites, so neither
     /// transport can be forgotten.
+    ///
+    /// A second session for the same name is **not** rejected any more
+    /// (issue #291, R2): it becomes a Standby, and the Active
+    /// session's transport is the one the ALPN callback reads.
     #[tokio::test]
-    async fn register_tun_records_the_transport_and_unregister_drops_it() {
+    async fn register_tun_records_the_transport_and_the_removal_drops_it() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("pangolin.db");
         let cfg = make_log_config(50, 16);
         let app = App::new(&db_path, cfg, CertManager::default()).unwrap();
 
-        let quic: Arc<dyn TunnelTransport> = Arc::new(FakeTransport(TransportKind::Quic));
-        assert!(app.register_tun("office".to_string(), quic.clone()).await);
+        let quic = crate::TunSession::new(
+            "office",
+            TransportKind::Quic,
+            "127.0.0.1:4000".parse().unwrap(),
+            None,
+            None,
+        )
+        .with_transport(Arc::new(FakeTransport(TransportKind::Quic)));
+        let first = app.register_tun_session(quic, Some(Box::new(|| {})));
+        assert!(first.is_active);
         assert_eq!(
             app.tun_kind("office"),
             Some(TransportKind::Quic),
             "the transport of a live session must be readable"
         );
 
-        // A second session for the same name is rejected — and must not
+        // A second session for the same name is a Standby — it must not
         // overwrite the recorded transport.
-        let tcp: Arc<dyn TunnelTransport> = Arc::new(FakeTransport(TransportKind::Tcp));
-        assert!(!app.register_tun("office".to_string(), tcp.clone()).await);
+        let tcp = crate::TunSession::new(
+            "office",
+            TransportKind::Tcp,
+            "127.0.0.1:4001".parse().unwrap(),
+            None,
+            None,
+        )
+        .with_transport(Arc::new(FakeTransport(TransportKind::Tcp)));
+        let second = app.register_tun_session(tcp, Some(Box::new(|| {})));
+        assert!(!second.is_active);
         assert_eq!(app.tun_kind("office"), Some(TransportKind::Quic));
 
-        // Unregistering a session that is not the registered one leaves
-        // the record alone.
-        assert!(!app.unregister_tun_if("office", &tcp).await);
+        // Removing a session that is not registered leaves the record
+        // alone.
+        assert!(app.remove_tun_session(second.id + 100).is_none());
         assert_eq!(app.tun_kind("office"), Some(TransportKind::Quic));
 
-        // The session that ends takes its transport with it: an offline
-        // tun has no transport, and the ALPN callback answers h1.
-        assert!(app.unregister_tun_if("office", &quic).await);
+        // The session that ends takes its transport with it — unless a
+        // standby took over.
+        let removal = app
+            .remove_tun_session(first.id)
+            .expect("the session is removed");
+        assert_eq!(
+            removal.promoted.as_ref().map(|session| session.id),
+            Some(second.id)
+        );
+        assert_eq!(app.tun_kind("office"), Some(TransportKind::Tcp));
+
+        // The last session ends: the tun is offline, has no transport,
+        // and the ALPN callback answers h1.
+        let removal = app
+            .remove_tun_session(second.id)
+            .expect("the session is removed");
+        assert!(removal.node_offline);
         assert_eq!(app.tun_kind("office"), None);
     }
 

@@ -173,7 +173,7 @@ If the database has fewer rows than files, those migrations are pending and will
 | V15     | `add_api_config` | #185 | The `api_config` singleton — the runtime state of the dashboard-facing management API: the instance id, the bearer token's SHA-256 hash, the dashboard's address and the enabled switch |
 | V16     | `api_config_outbound_channel` | #262 | Rewrites `api_config` for the outbound dashboard channel: `token_hash` becomes the plaintext `token` (the node signs its requests with it), `dash_api` replaces the dashboard's learned address, and `enabled`, `dashboard_port` and `dashboard_ip` are dropped. **The old token cannot be recovered** — it was a one-way hash — so an upgraded node needs a new token before it dials the dashboard |
 | V17     | `config_revisions` | #273 | Adds the two version counters (`revision`, `synced_revision`) to the two global singletons (`system_config`, `badbots_config`). The seeded rows read `revision = 1` and `synced_revision = 0` — "never synchronised" — so the dashboard pushes its desired state once after the upgrade |
-| V18     | `tun_last_error` | #285 | Adds the four columns of a tunnel node's last refused connection to `tun`: `last_error`, `last_error_kind` (`token_mismatch` / `expired` / `disabled` / `protocol_version` / `duplicate_name`), `last_error_at` (RFC-3339) and `last_error_transport` (`quic` / `tcp`). All four are nullable and read NULL on an upgraded database — "no error". The tunnel path owns them: `db::upsert_tun` does not write them, so an admin or dashboard write cannot blank a recorded error. See [tunnel design](design/tunnel.md) |
+| V18     | `tun_last_error` | #285 | Adds the four columns of a tunnel node's last refused connection to `tun`: `last_error`, `last_error_kind` (`token_mismatch` / `expired` / `disabled` / `protocol_version`), `last_error_at` (RFC-3339) and `last_error_transport` (`quic` / `tcp`). All four are nullable and read NULL on an upgraded database — "no error". The tunnel path owns them: `db::upsert_tun` does not write them, so an admin or dashboard write cannot blank a recorded error. See [tunnel design](design/tunnel.md) |
 
 ## Troubleshooting
 
@@ -204,6 +204,19 @@ on every start. Skipping already-applied migrations is fast (a `SELECT`
 per migration, typically <10 ms total for a few migrations). If you
 see actual SQL execution on every start, the migrations are not being
 recorded — check that `db::migrate()` completes without error.
+
+## What is not in the database
+
+The **tunnel sessions** are not in the database. A session is a live
+connection, not a fact about the node: the gateway keeps the live
+sessions of every node in memory (issue #291), and the `tun` row
+carries only the node's own state — whether it is online, which
+means "at least one session is live".
+
+So there is no migration for them, and there is nothing to migrate
+when the gateway restarts: the tun reconnects and its sessions come
+back. See [the tunnel design](design/tunnel.md) for the registry and
+its failover rules.
 
 ## Database location
 

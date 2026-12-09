@@ -1409,6 +1409,170 @@ async fn real_e2e_tunnel_full() {
     );
 }
 
+/// Two sessions of the **same** tunnel node coexist: the first one
+/// carries the traffic, the second one is a Standby, and the `/tun`
+/// page shows both (issue #291, R2, R14).
+///
+/// Before issue #291 the gateway refused the second connection under
+/// the same name — and it refused it *after* it had already answered
+/// the tun, so the tun believed it was connected while the gateway
+/// had dropped it.
+#[tokio::test]
+async fn real_e2e_two_sessions_of_one_tunnel_node_coexist() {
+    let ngx = NgxProcess::start(|db_path| {
+        init_pangolin_db(db_path);
+        let conn = Connection::open(db_path).expect("open db");
+        seed_tun(&conn, "office", true);
+    })
+    .await;
+
+    // Two real tun processes, one name, one token.
+    let first = TunProcess::start(&ngx, "office", "test-token").await;
+    let second = TunProcess::start(&ngx, "office", "test-token").await;
+    assert!(
+        first.log_string().contains("connected to ngx"),
+        "the first tun did not connect"
+    );
+    assert!(
+        second.log_string().contains("connected to ngx"),
+        "the second tun did not connect"
+    );
+
+    let admin = crate::admin_harness::AdminClient::new(&ngx);
+    admin.login("admin", "admin").await.expect("login");
+
+    // The fragment the page polls lists both sessions: one Active and
+    // one Standby.
+    let body = admin
+        .get("/api/tun/sessions")
+        .await
+        .expect("GET /api/tun/sessions")
+        .text()
+        .await
+        .expect("read body");
+    assert!(
+        body.contains("Active"),
+        "the sessions fragment must show the active session: {body}"
+    );
+    assert!(
+        body.contains("Standby"),
+        "the sessions fragment must show the standby session: {body}"
+    );
+    // Two sessions of the one node.
+    assert!(
+        body.contains("2 live session(s)"),
+        "the node holds two sessions: {body}"
+    );
+    // The tunnel node is online — it holds a live session.
+    let page = admin
+        .get("/tun")
+        .await
+        .expect("GET /tun")
+        .text()
+        .await
+        .expect("read body");
+    assert!(page.contains("office"), "the page lists the node: {page}");
+    assert!(page.contains("online"), "the node is online: {page}");
+
+    // The gateway did not record a failure for the second connection:
+    // a second session under the same name is not an error any more.
+    let log = ngx.log_string();
+    assert!(
+        !log.contains("duplicate name"),
+        "the gateway must not refuse a second session: {log}"
+    );
+}
+
+/// The operator picks the Active session, and the tunnel's traffic
+/// follows it (issue #291, R11, R15).
+///
+/// The test drives the **admin** endpoint: the server decides, not the
+/// page — the request names the node and the session, and the gateway
+/// checks that both exist.
+#[tokio::test]
+async fn real_e2e_the_operator_can_select_the_active_session() {
+    let ngx = NgxProcess::start(|db_path| {
+        init_pangolin_db(db_path);
+        let conn = Connection::open(db_path).expect("open db");
+        seed_tun(&conn, "office", true);
+    })
+    .await;
+
+    let _first = TunProcess::start(&ngx, "office", "test-token").await;
+    let _second = TunProcess::start(&ngx, "office", "test-token").await;
+
+    let admin = crate::admin_harness::AdminClient::new(&ngx);
+    admin.login("admin", "admin").await.expect("login");
+
+    let body = admin
+        .get("/api/tun/sessions")
+        .await
+        .expect("GET /api/tun/sessions")
+        .text()
+        .await
+        .expect("read body");
+
+    // The Standby is the one the page offers: the fragment names the
+    // session it belongs to. The session id is the number right
+    // before the "/activate" of its button.
+    let at = body
+        .find("/activate")
+        .expect("the fragment offers a session");
+    let before = &body[..at];
+    let id_start = before.rfind('/').expect("the session id is after a slash") + 1;
+    let standby = body[id_start..at].to_string();
+    assert!(
+        standby.chars().all(|c| c.is_ascii_digit()),
+        "the session id is a number: {standby}"
+    );
+    assert!(
+        body.contains(&format!("/api/tun/office/sessions/{standby}/activate")),
+        "the fragment offers the session for activation: {body}"
+    );
+
+    // Select it. The answer is the refreshed fragment.
+    let page = admin
+        .get("/tun")
+        .await
+        .expect("GET /tun")
+        .text()
+        .await
+        .expect("read body");
+    let csrf = admin
+        .csrf_token(&page)
+        .expect("the page carries a csrf token");
+    let resp = admin
+        .post_form(
+            &format!("/api/tun/office/sessions/{standby}/activate"),
+            &[("_csrf", &csrf)],
+        )
+        .await
+        .expect("POST activate");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "the activation failed: {}",
+        ngx.log_string()
+    );
+    let body = resp.text().await.expect("read body");
+    assert!(body.contains("Active"), "{body}");
+    assert!(body.contains("Standby"), "{body}");
+
+    // An action for a session that is gone is an error — not a panic.
+    let resp = admin
+        .post_form(
+            "/api/tun/office/sessions/999999/activate",
+            &[("_csrf", &csrf)],
+        )
+        .await
+        .expect("POST activate");
+    assert_eq!(
+        resp.status().as_u16(),
+        400,
+        "a session that is gone must be refused"
+    );
+}
+
 /// Auth rejection: `pangolin-tun` connecting with an expired token.
 /// The gateway refuses the session: it never logs the "tun office
 /// connected" line (the server-side log line emitted only after

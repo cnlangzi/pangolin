@@ -29,6 +29,8 @@ pub async fn render(app: &Arc<App>, csrf: &str, lang: Lang) -> http::Result<Resp
         .await;
     let html = TunnelsListTemplate {
         tuns,
+        // The live sessions, grouped by node (issue #291).
+        nodes: super::helpers::session_nodes(app),
         active_nav: "tun",
         lang,
     }

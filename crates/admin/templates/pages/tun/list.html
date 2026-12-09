@@ -23,6 +23,7 @@
         <tr>
           <th class="text-left text-xs font-semibold text-slate-600 dark:text-slate-200 uppercase tracking-wider px-4 py-3">{{ lang.t("common.name") }}</th>
           <th class="text-left text-xs font-semibold text-slate-600 dark:text-slate-200 uppercase tracking-wider px-4 py-3">{{ lang.t("common.status") }}</th>
+          <th class="text-left text-xs font-semibold text-slate-600 dark:text-slate-200 uppercase tracking-wider px-4 py-3">{{ lang.t("tunnels.sessions.column.count") }}</th>
           <th class="text-left text-xs font-semibold text-slate-600 dark:text-slate-200 uppercase tracking-wider px-4 py-3">{{ lang.t("common.token") }}</th>
           <th class="text-left text-xs font-semibold text-slate-600 dark:text-slate-200 uppercase tracking-wider px-4 py-3">{{ lang.t("common.expires") }}</th>
           <th class="text-left text-xs font-semibold text-slate-600 dark:text-slate-200 uppercase tracking-wider px-4 py-3">{{ lang.t("common.last_seen") }}</th>
@@ -66,6 +67,7 @@
             </div>
             {% endif %}
           </td>
+          <td class="px-4 py-3 text-sm text-slate-500 dark:text-slate-400">{{ self.session_count(tun.name) }}</td>
           <td class="px-4 py-3 text-sm font-mono text-slate-500 dark:text-slate-400">
             {% if let Some(t) = tun.token %}<code>{{ t }}</code>{% else %}<span class="text-slate-400 dark:text-slate-500">—</span>{% endif %}
           </td>
@@ -91,7 +93,7 @@
           </td>
         </tr>
         {% else %}
-        <tr><td colspan="6" class="px-4 py-8 text-center text-slate-500 dark:text-slate-400 text-sm">{{ lang.t("tunnels.table.empty_before") }} <a href="/tun/new" class="text-accent-500 hover:underline">{{ lang.t("tunnels.table.empty_link") }}</a> {{ lang.t("tunnels.table.empty_after") }}</td></tr>
+        <tr><td colspan="7" class="px-4 py-8 text-center text-slate-500 dark:text-slate-400 text-sm">{{ lang.t("tunnels.table.empty_before") }} <a href="/tun/new" class="text-accent-500 hover:underline">{{ lang.t("tunnels.table.empty_link") }}</a> {{ lang.t("tunnels.table.empty_after") }}</td></tr>
         {% endfor %}
       </tbody>
     </table>
@@ -128,6 +130,7 @@
         </div>
         {% endif %}
         <div class="mt-2 text-xs text-slate-500 dark:text-slate-400 space-y-0.5">
+          <div>{{ lang.t("tunnels.table.sessions_label") }} {{ self.session_count(tun.name) }}</div>
           <div>{{ lang.t("tunnels.table.token_label") }} {% if let Some(t) = tun.token %}<code class="font-mono">{{ t }}</code>{% else %}—{% endif %}</div>
           <div>{{ lang.t("tunnels.table.expires_label") }} {% if let Some(e) = tun.expires_at %}{{ e.format("%Y-%m-%d %H:%M") }}{% else %}<span class="text-slate-400 dark:text-slate-500">{{ lang.t("common.never") }}</span>{% endif %}</div>
           <div>{{ lang.t("tunnels.table.last_seen_label") }} {% if let Some(t) = tun.last_seen_at %}{{ t.format("%Y-%m-%d %H:%M") }}{% else %}—{% endif %}</div>
@@ -146,6 +149,20 @@
       {% else %}
       <div class="p-8 text-center text-slate-500 dark:text-slate-400 text-sm">{{ lang.t("tunnels.table.empty_before") }} <a href="/tun/new" class="text-accent-500 hover:underline">{{ lang.t("tunnels.table.empty_link") }}</a> {{ lang.t("tunnels.table.empty_after") }}</div>
       {% endfor %}
+    </div>
+  </div>
+
+  {# The live sessions, grouped by node (issue #291). The region is #}
+  {# polled so a session that comes or goes shows up without a full #}
+  {# page reload.                                                 #}
+  <div class="mt-6">
+    <h2 class="text-lg font-semibold text-slate-900 dark:text-white mb-2">{{ lang.t("tunnels.sessions.title") }}</h2>
+    <div id="tun-sessions"
+      hx-get="/api/tun/sessions"
+      hx-trigger="every 2s"
+      hx-swap="innerHTML"
+      class="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm">
+      {% include "views/tun/_sessions.html" %}
     </div>
   </div>
 </main>

@@ -257,3 +257,257 @@ pub async fn api_handle_delete(
         .body(Full::new(Bytes::new()))
         .unwrap())
 }
+
+// ---------------------------------------------------------------------------
+// The operator's session actions (issue #291)
+// ---------------------------------------------------------------------------
+
+/// `POST /api/tun/{name}/sessions/{id}/activate` — make a session the
+/// node's **Active** session.
+///
+/// The server decides, not the page: the request carries the node and
+/// the session, and the registry checks that both exist and that the
+/// session is usable. A session that has ended in the meantime is an
+/// error, not a panic (issue #291, R15).
+///
+/// The switch only affects the streams opened **after** it: a stream
+/// that is already open keeps the session it was opened on.
+pub async fn api_activate_session(
+    app: &Arc<App>,
+    name: String,
+    id: u64,
+    csrf: &str,
+    lang: Lang,
+) -> http::Result<Resp> {
+    match app.tun_sessions.set_active(&name, id) {
+        Ok(()) => {
+            log::info!(
+                "tunnel: the operator made session {id} of the tunnel node '{name}' the active one"
+            );
+            if let Some(session) = app.tun_sessions.active_session(&name) {
+                pangolin_core::log_session_selected(&session);
+            }
+            Ok(super::views::session_fragment(app, csrf, lang))
+        }
+        Err(e) => {
+            log::warn!(
+                "tunnel: the operator could not make session {id} of the tunnel node '{name}' the active one: {e}"
+            );
+            Ok(session_error(&session_error_message(lang, &e)))
+        }
+    }
+}
+
+/// The operator-facing wording of a refused session action.
+///
+/// The registry's own wording is technical and English; the operator
+/// reads the page in their own language (issue #291, R15).
+fn session_error_message(lang: Lang, error: &pangolin_core::SessionError) -> String {
+    match error {
+        pangolin_core::SessionError::SessionClosing { .. } => {
+            lang.t("tunnels.error.session_closing").into_owned()
+        }
+        _ => lang.t("tunnels.error.session_not_found").into_owned(),
+    }
+}
+
+/// `POST /api/tun/{name}/sessions/{id}/disconnect` — close a session.
+///
+/// The closer is taken out of the registry **before** it is called:
+/// closing a transport waits for the peer, and the registry must not
+/// be parked while it waits (issue #291, R7).
+///
+/// The session's own end runs the removal, so disconnecting the
+/// **Active** session goes through the very same failover a natural
+/// disconnect does: a Standby takes over (issue #291, R5, R15).
+pub async fn api_disconnect_session(
+    app: &Arc<App>,
+    name: String,
+    id: u64,
+    csrf: &str,
+    lang: Lang,
+) -> http::Result<Resp> {
+    // The session has to exist — a session that has ended in the
+    // meantime is an error, not a panic.
+    let known = app
+        .tun_sessions
+        .sessions(&name)
+        .into_iter()
+        .any(|session| session.id == id);
+    if !known {
+        return Ok(session_error(&lang.t("tunnels.error.session_not_found")));
+    }
+    let Some(closer) = app.tun_sessions.take_closer(id) else {
+        return Ok(session_error(&lang.t("tunnels.error.session_not_found")));
+    };
+    log::info!("tunnel: the operator disconnected session {id} of the tunnel node '{name}'");
+    closer();
+    Ok(super::views::session_fragment(app, csrf, lang))
+}
+
+/// The answer to an action that could not be carried out.
+///
+/// The operator clicked a button for a session that is gone — the page
+/// was open when the session ended. The answer says so, in the
+/// operator's language, and leaves the region alone (issue #291, R15).
+fn session_error(message: &str) -> Resp {
+    let body = format!(
+        r#"<div class="px-4 py-3 text-sm text-red-600 dark:text-red-400">{}</div>"#,
+        message
+    );
+    Response::builder()
+        .status(400)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use http_body_util::BodyExt;
+    use pangolin_core::CertManager;
+    use pangolin_core::config::Config;
+    use tempfile::TempDir;
+
+    /// A gateway behind a throwaway database.
+    fn make_test_app() -> (TempDir, Arc<App>) {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("test.db");
+        let app = Arc::new(
+            App::new(
+                db_path.to_str().expect("utf8"),
+                Config::default(),
+                CertManager::default(),
+            )
+            .expect("App::new"),
+        );
+        (dir, app)
+    }
+
+    /// A session record for `name`.
+    fn session(name: &str) -> pangolin_core::TunSession {
+        pangolin_core::TunSession::new(
+            name,
+            pangolin_core::tunnel_session::TransportKind::Quic,
+            "203.0.113.7:41234".parse().expect("socket addr"),
+            Some(4242),
+            Some("office.example.com".to_string()),
+        )
+    }
+
+    /// The body of a response.
+    async fn body(resp: Resp) -> String {
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("the body")
+            .to_bytes();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// The operator can make a Standby the Active session (issue #291,
+    /// R15).
+    #[tokio::test]
+    async fn the_operator_can_select_the_active_session() {
+        let (_dir, app) = make_test_app();
+        let first = app
+            .register_tun_session(session("office"), Some(Box::new(|| {})))
+            .id;
+        let second = app
+            .register_tun_session(session("office"), Some(Box::new(|| {})))
+            .id;
+
+        let resp = api_activate_session(&app, "office".into(), second, "csrf", Lang::En)
+            .await
+            .expect("the action answers");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            app.tun_sessions.active_session("office").map(|s| s.id),
+            Some(second),
+            "the selected session carries the traffic"
+        );
+        assert_ne!(first, second);
+    }
+
+    /// A session that has ended in the meantime is an error — not a
+    /// panic, and not a change to the Active session (issue #291,
+    /// R15).
+    #[tokio::test]
+    async fn selecting_a_session_that_is_gone_is_an_error() {
+        let (_dir, app) = make_test_app();
+        let first = app
+            .register_tun_session(session("office"), Some(Box::new(|| {})))
+            .id;
+
+        let resp = api_activate_session(&app, "office".into(), first + 100, "csrf", Lang::En)
+            .await
+            .expect("the action answers");
+        assert_eq!(resp.status(), 400);
+        assert!(body(resp).await.contains("The tunnel session is gone."));
+        assert_eq!(
+            app.tun_sessions.active_session("office").map(|s| s.id),
+            Some(first),
+            "the active session is untouched"
+        );
+    }
+
+    /// A node that has no session at all is an error too.
+    #[tokio::test]
+    async fn selecting_a_session_of_a_node_that_is_gone_is_an_error() {
+        let (_dir, app) = make_test_app();
+        let resp = api_activate_session(&app, "ghost".into(), 1, "csrf", Lang::En)
+            .await
+            .expect("the action answers");
+        assert_eq!(resp.status(), 400);
+        assert!(body(resp).await.contains("The tunnel session is gone."));
+    }
+
+    /// Disconnecting a session closes its transport — and the closer
+    /// runs **outside** the registry's lock, so the registry stays
+    /// usable while it does (issue #291, R7, R15).
+    #[tokio::test]
+    async fn the_operator_can_disconnect_a_session() {
+        let (_dir, app) = make_test_app();
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = closed.clone();
+        let id = app
+            .register_tun_session(
+                session("office"),
+                Some(Box::new(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+            .id;
+
+        let resp = api_disconnect_session(&app, "office".into(), id, "csrf", Lang::En)
+            .await
+            .expect("the action answers");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            closed.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the transport was closed"
+        );
+        // The session is closing: it must not be picked as the Active
+        // one any more.
+        assert!(
+            app.tun_sessions.active_session("office").is_none(),
+            "the closing session is not the active one any more"
+        );
+    }
+
+    /// Disconnecting a session that has ended in the meantime is an
+    /// error — not a panic (issue #291, R15).
+    #[tokio::test]
+    async fn disconnecting_a_session_that_is_gone_is_an_error() {
+        let (_dir, app) = make_test_app();
+        let resp = api_disconnect_session(&app, "office".into(), 7, "csrf", Lang::En)
+            .await
+            .expect("the action answers");
+        assert_eq!(resp.status(), 400);
+        assert!(body(resp).await.contains("The tunnel session is gone."));
+    }
+}

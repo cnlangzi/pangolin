@@ -2837,7 +2837,7 @@ mod tests {
             assert_eq!(back.last_error_transport.as_deref(), Some("tcp"));
             assert!(back.last_error_at.is_some(), "{kind} must carry a time");
         }
-        assert_eq!(TunErrorKind::ALL.len(), 5, "the set is closed");
+        assert_eq!(TunErrorKind::ALL.len(), 4, "the set is closed");
     }
 
     /// Clearing forgets all four columns (issue #285, R9).
