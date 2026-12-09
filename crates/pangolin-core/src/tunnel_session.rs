@@ -230,6 +230,21 @@ pub enum SessionError {
     /// The session is on its way out and cannot carry the traffic.
     #[error("the session {id} of the tunnel node '{name}' is closing")]
     SessionClosing { name: String, id: u64 },
+    /// The session has no transport yet — the handshake has not
+    /// finished publishing it.
+    #[error("the session {id} of the tunnel node '{name}' has no transport yet")]
+    SessionNotReady { name: String, id: u64 },
+}
+
+/// A node's sessions and the id of its Active one.
+#[derive(Debug, Clone)]
+pub struct NodeSnapshot {
+    /// The node's name.
+    pub name: String,
+    /// The id of the node's Active session.
+    pub active: Option<u64>,
+    /// The node's live sessions.
+    pub sessions: Vec<TunSession>,
 }
 
 /// The registry's private record of one session.
@@ -355,6 +370,14 @@ impl SessionRegistry {
         let mut state = self.state.write();
         for node in state.nodes.values_mut() {
             if let Some(entry) = node.sessions.get_mut(&id) {
+                // A session that is **closing** gets nothing: the
+                // drain (or the operator) already took its closer
+                // out, and a closer published now would never be
+                // called — the session would stay bound to a
+                // generation that is going away (issue #291, R12).
+                if entry.closing {
+                    return false;
+                }
                 if entry.session.transport_handle.is_none()
                     && let Some(transport) = transport
                 {
@@ -435,6 +458,15 @@ impl SessionRegistry {
                 id,
             });
         }
+        // A session without a transport cannot carry the traffic, and
+        // making it the Active one would blackhole the node until
+        // the handshake publishes the transport (issue #291, R15).
+        if entry.session.transport_handle.is_none() {
+            return Err(SessionError::SessionNotReady {
+                name: name.to_string(),
+                id,
+            });
+        }
         node.active = Some(id);
         Ok(())
     }
@@ -454,8 +486,28 @@ impl SessionRegistry {
         let mut state = self.state.write();
         for node in state.nodes.values_mut() {
             if let Some(entry) = node.sessions.get_mut(&id) {
+                // The session is closing from now on, whether or not
+                // it had a closer yet: a session whose closer is not
+                // published must not be picked as the Active one
+                // either (issue #291, R15).
                 entry.closing = true;
                 return entry.closer.take();
+            }
+        }
+        None
+    }
+
+    /// Whether the session is closing — `None` when there is no such
+    /// session.
+    ///
+    /// The operator's two actions need the difference: a session that
+    /// is **gone** and a session that is **closing** are two
+    /// different answers (issue #291, R15).
+    pub fn is_closing(&self, id: u64) -> Option<bool> {
+        let state = self.state.read();
+        for node in state.nodes.values() {
+            if let Some(entry) = node.sessions.get(&id) {
+                return Some(entry.closing);
             }
         }
         None
@@ -510,6 +562,27 @@ impl SessionRegistry {
         let node = state.nodes.get(name)?;
         let entry = active_entry(node)?;
         Some(entry.session.transport)
+    }
+
+    /// A node's sessions and the id of its Active one — in **one**
+    /// read.
+    ///
+    /// The admin page reads the two together: taking them separately
+    /// could show a list and an "Active" mark that disagree with
+    /// each other after a failover (issue #291, R14).
+    pub fn node_snapshot(&self, name: &str) -> Option<NodeSnapshot> {
+        let state = self.state.read();
+        let node = state.nodes.get(name)?;
+        let sessions: Vec<TunSession> = node
+            .sessions
+            .values()
+            .map(|entry| entry.session.clone())
+            .collect();
+        Some(NodeSnapshot {
+            name: name.to_string(),
+            active: node.active,
+            sessions,
+        })
     }
 
     /// Every session of a node, the Active one first.

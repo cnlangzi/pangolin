@@ -141,6 +141,11 @@ A mismatch is refused during the handshake with a message naming
 gateway accepts **only** version 3 — there is no transition period
 that speaks two versions at once.
 
+The **protocol** version is the compatibility contract, not the crate
+version: the gateway's dependency is a caret on the crate's `0.4`
+line, so a later `0.4.x` is admitted — and such a release must not
+change the wire format. A release that did would ship as `0.5.0`.
+
 ### The diagnostics the tun reports
 
 Version 3 adds two optional fields to the handshake: the tun's
@@ -275,6 +280,16 @@ The closer is taken out of the registry **before** it is called:
 closing a transport waits for the peer, and a lock held across that
 wait would park every other session of the node.
 
+The WebSocket closer has to **wake the waiter** as well. Aborting the
+bridge task skips the end-of-session notification that task would
+have fired itself — it is the last statement of the task — so the
+closer notifies the waiter's channel itself. The notification stores a
+permit, so it cannot be lost when it arrives before the waiter waits;
+the waiter is enabled before the gateway's first await for the same
+reason. Without both, a disconnected session would stay registered
+forever: the node would have no Active session, every request through
+it would fail, and no Standby would ever be promoted.
+
 ### What the operator sees
 
 The `/tun` page lists the live sessions grouped by node: the session
@@ -290,7 +305,9 @@ the operator act on it:
 The server decides, not the page: the request carries the node and the
 session, and the registry checks that both exist and that the session
 is usable. A session that has ended in the meantime is an error, not
-a panic.
+a panic — and the error is **visible**: htmx swaps only a successful
+response, so a refused action answers `200` with the message in the
+fragment instead of a `4xx` that the browser would drop.
 
 Disconnecting the **Active** session goes through the very same
 failover a natural disconnect does. The client reconnects on its own

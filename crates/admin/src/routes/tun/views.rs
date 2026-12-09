@@ -47,7 +47,13 @@ pub(super) fn session_fragment(app: &Arc<App>, csrf: &str, lang: Lang) -> Resp {
         lang,
     }
     .render()
-    .unwrap_or_default();
+    .unwrap_or_else(|e| {
+        // A template that does not render is a bug, and the page's
+        // poll would replace the panel with nothing on every tick —
+        // the operator would see an empty panel and no clue.
+        log::error!("tunnel: the sessions fragment does not render: {e}");
+        String::new()
+    });
     let mut resp = Response::builder()
         .status(200)
         .header("Content-Type", "text/html; charset=utf-8")

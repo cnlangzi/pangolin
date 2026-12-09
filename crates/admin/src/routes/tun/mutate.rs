@@ -307,6 +307,9 @@ fn session_error_message(lang: Lang, error: &pangolin_core::SessionError) -> Str
         pangolin_core::SessionError::SessionClosing { .. } => {
             lang.t("tunnels.error.session_closing").into_owned()
         }
+        pangolin_core::SessionError::SessionNotReady { .. } => {
+            lang.t("tunnels.error.session_not_ready").into_owned()
+        }
         _ => lang.t("tunnels.error.session_not_found").into_owned(),
     }
 }
@@ -328,17 +331,17 @@ pub async fn api_disconnect_session(
     lang: Lang,
 ) -> http::Result<Resp> {
     // The session has to exist — a session that has ended in the
-    // meantime is an error, not a panic.
-    let known = app
-        .tun_sessions
-        .sessions(&name)
-        .into_iter()
-        .any(|session| session.id == id);
-    if !known {
-        return Ok(session_error(&lang.t("tunnels.error.session_not_found")));
-    }
+    // meantime is an error, not a panic. `take_closer` is the check:
+    // it hands out the closer and marks the session as closing.
     let Some(closer) = app.tun_sessions.take_closer(id) else {
-        return Ok(session_error(&lang.t("tunnels.error.session_not_found")));
+        // No closer: either the session is gone, or it is closing
+        // without one — the handshake has not published it yet, or
+        // it was already disconnected. The two are different
+        // answers (issue #291, R15).
+        return Ok(match app.tun_sessions.is_closing(id) {
+            Some(true) => session_error(&lang.t("tunnels.error.session_closing")),
+            _ => session_error(&lang.t("tunnels.error.session_not_found")),
+        });
     };
     log::info!("tunnel: the operator disconnected session {id} of the tunnel node '{name}'");
     closer();
@@ -349,14 +352,20 @@ pub async fn api_disconnect_session(
 ///
 /// The operator clicked a button for a session that is gone — the page
 /// was open when the session ended. The answer says so, in the
-/// operator's language, and leaves the region alone (issue #291, R15).
+/// operator's language (issue #291, R15).
+///
+/// The answer is a **200**, not a 4xx: htmx swaps only a successful
+/// response, so a 4xx would leave the operator with no feedback at
+/// all — the button would simply do nothing. The message is what
+/// tells them what happened, and the page's next poll replaces it
+/// with the live state.
 fn session_error(message: &str) -> Resp {
     let body = format!(
         r#"<div class="px-4 py-3 text-sm text-red-600 dark:text-red-400">{}</div>"#,
         message
     );
     Response::builder()
-        .status(400)
+        .status(200)
         .header("Content-Type", "text/html; charset=utf-8")
         .body(Full::new(Bytes::from(body)))
         .unwrap()
@@ -386,15 +395,36 @@ mod tests {
         (dir, app)
     }
 
+    /// A transport that carries no bytes — the tests only need a
+    /// session the gateway can route traffic to.
+    struct FakeTransport(pangolin_core::tunnel_session::TransportKind);
+
+    #[async_trait::async_trait]
+    impl pangolin_tun::TunnelTransport for FakeTransport {
+        async fn open_stream(&self) -> pangolin_tun::Result<pangolin_tun::TunnelStream> {
+            Err(pangolin_tun::Error::Invalid(
+                "the fake transport opens no stream".into(),
+            ))
+        }
+        async fn accept_stream(&self) -> Option<pangolin_tun::Result<pangolin_tun::TunnelStream>> {
+            None
+        }
+        fn kind(&self) -> pangolin_core::tunnel_session::TransportKind {
+            self.0
+        }
+    }
+
     /// A session record for `name`.
     fn session(name: &str) -> pangolin_core::TunSession {
+        let kind = pangolin_core::tunnel_session::TransportKind::Quic;
         pangolin_core::TunSession::new(
             name,
-            pangolin_core::tunnel_session::TransportKind::Quic,
+            kind,
             "203.0.113.7:41234".parse().expect("socket addr"),
             Some(4242),
             Some("office.example.com".to_string()),
         )
+        .with_transport(Arc::new(FakeTransport(kind)))
     }
 
     /// The body of a response.
@@ -445,7 +475,7 @@ mod tests {
         let resp = api_activate_session(&app, "office".into(), first + 100, "csrf", Lang::En)
             .await
             .expect("the action answers");
-        assert_eq!(resp.status(), 400);
+        assert_eq!(resp.status(), 200);
         assert!(body(resp).await.contains("The tunnel session is gone."));
         assert_eq!(
             app.tun_sessions.active_session("office").map(|s| s.id),
@@ -461,7 +491,7 @@ mod tests {
         let resp = api_activate_session(&app, "ghost".into(), 1, "csrf", Lang::En)
             .await
             .expect("the action answers");
-        assert_eq!(resp.status(), 400);
+        assert_eq!(resp.status(), 200);
         assert!(body(resp).await.contains("The tunnel session is gone."));
     }
 
@@ -499,6 +529,29 @@ mod tests {
         );
     }
 
+    /// A session that is **closing** is not a session that is gone:
+    /// the two get two different answers (issue #291, R15).
+    #[tokio::test]
+    async fn disconnecting_a_session_that_is_closing_says_so() {
+        let (_dir, app) = make_test_app();
+        let id = app
+            .register_tun_session(session("office"), Some(Box::new(|| {})))
+            .id;
+        // The operator disconnected it already.
+        app.tun_sessions
+            .take_closer(id)
+            .expect("the closer is there")();
+
+        let resp = api_disconnect_session(&app, "office".into(), id, "csrf", Lang::En)
+            .await
+            .expect("the action answers");
+        assert_eq!(resp.status(), 200);
+        assert!(
+            body(resp).await.contains("The tunnel session is closing."),
+            "a closing session is not a gone session"
+        );
+    }
+
     /// Disconnecting a session that has ended in the meantime is an
     /// error — not a panic (issue #291, R15).
     #[tokio::test]
@@ -507,7 +560,7 @@ mod tests {
         let resp = api_disconnect_session(&app, "office".into(), 7, "csrf", Lang::En)
             .await
             .expect("the action answers");
-        assert_eq!(resp.status(), 400);
+        assert_eq!(resp.status(), 200);
         assert!(body(resp).await.contains("The tunnel session is gone."));
     }
 }

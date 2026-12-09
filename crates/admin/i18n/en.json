@@ -763,6 +763,7 @@
   "tunnels.error.not_found": "Tunnel not found",
   "tunnels.error.session_closing": "The tunnel session is closing.",
   "tunnels.error.session_not_found": "The tunnel session is gone.",
+  "tunnels.error.session_not_ready": "The tunnel session is not ready yet.",
   "tunnels.error_kind.disabled": "tunnel disabled",
   "tunnels.error_kind.expired": "token expired",
   "tunnels.error_kind.protocol_version": "protocol version mismatch",

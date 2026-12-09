@@ -34,3 +34,8 @@ sha2.workspace = true
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# The tunnel's transport trait, for the admin's session tests: a
+# session that the gateway can route traffic to needs a transport, and
+# the trait is the published crate's (issue #159).
+pangolin-tun.workspace = true
+async-trait.workspace = true

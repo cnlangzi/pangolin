@@ -1559,6 +1559,9 @@ async fn real_e2e_the_operator_can_select_the_active_session() {
     assert!(body.contains("Standby"), "{body}");
 
     // An action for a session that is gone is an error — not a panic.
+    // The answer is a 200 with the message in the fragment: htmx
+    // swaps only a successful response, so a 4xx would leave the
+    // operator with no feedback at all.
     let resp = admin
         .post_form(
             "/api/tun/office/sessions/999999/activate",
@@ -1568,8 +1571,129 @@ async fn real_e2e_the_operator_can_select_the_active_session() {
         .expect("POST activate");
     assert_eq!(
         resp.status().as_u16(),
-        400,
+        200,
         "a session that is gone must be refused"
+    );
+    let body = resp.text().await.expect("read body");
+    assert!(
+        body.contains("The tunnel session is gone."),
+        "the operator is told what happened: {body}"
+    );
+}
+
+/// The operator disconnects the **Active** session: the session
+/// leaves the registry and the Standby takes the traffic over
+/// (issue #291, R5, R15).
+///
+/// The regression this pins: the closer aborts the tunnel's bridge
+/// task, and the abort skips the end-of-session notification that
+/// task would have fired itself — so the session used to stay
+/// registered forever, the node was blackholed, and no Standby was
+/// ever promoted.
+#[tokio::test]
+async fn real_e2e_the_operator_can_disconnect_the_active_session() {
+    let ngx = NgxProcess::start(|db_path| {
+        init_pangolin_db(db_path);
+        let conn = Connection::open(db_path).expect("open db");
+        seed_tun(&conn, "office", true);
+    })
+    .await;
+
+    // The **WebSocket/TCP** transport on purpose: its closer aborts
+    // the tunnel's bridge task, and the abort skips the end-of-session
+    // notification that task would have fired itself. The QUIC
+    // closer closes the connection, and the connection's own end
+    // resolves the wait — the bug this test pins was on the TCP path
+    // only.
+    let _first = TunProcess::start_with_transport(&ngx, "office", "test-token", "tcp").await;
+    let _second = TunProcess::start_with_transport(&ngx, "office", "test-token", "tcp").await;
+
+    let admin = crate::admin_harness::AdminClient::new(&ngx);
+    admin.login("admin", "admin").await.expect("login");
+
+    let body = admin
+        .get("/api/tun/sessions")
+        .await
+        .expect("GET /api/tun/sessions")
+        .text()
+        .await
+        .expect("read body");
+    assert!(
+        body.contains("Active"),
+        "the node has an active session: {body}"
+    );
+    assert!(
+        body.contains("Standby"),
+        "the node has a standby session: {body}"
+    );
+
+    // The Active session is the first one the fragment names.
+    let marker = "/api/tun/office/sessions/";
+    let at = body.find(marker).expect("the fragment names a session");
+    let id: String = body[at + marker.len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    assert!(!id.is_empty(), "the session id is a number: {body}");
+
+    let page = admin
+        .get("/tun")
+        .await
+        .expect("GET /tun")
+        .text()
+        .await
+        .expect("read body");
+    let csrf = admin
+        .csrf_token(&page)
+        .expect("the page carries a csrf token");
+    let resp = admin
+        .post_form(
+            &format!("/api/tun/office/sessions/{id}/disconnect"),
+            &[("_csrf", &csrf)],
+        )
+        .await
+        .expect("POST disconnect");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "the disconnect failed: {}",
+        ngx.log_string()
+    );
+
+    // The session leaves the registry — the node keeps the other one,
+    // which becomes the Active session.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let body = admin
+            .get("/api/tun/sessions")
+            .await
+            .expect("GET /api/tun/sessions")
+            .text()
+            .await
+            .expect("read body");
+        if !body.contains(&format!("/api/tun/office/sessions/{id}/")) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the disconnected session is still registered: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let body = admin
+        .get("/api/tun/sessions")
+        .await
+        .expect("GET /api/tun/sessions")
+        .text()
+        .await
+        .expect("read body");
+    assert!(
+        body.contains("1 live session(s)"),
+        "the node keeps its other session: {body}"
+    );
+    assert!(
+        body.contains("Active"),
+        "the remaining session took the traffic over: {body}"
     );
 }
 

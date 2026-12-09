@@ -43,12 +43,14 @@ pub(super) fn session_nodes(app: &Arc<App>) -> Vec<TunNodeView> {
     registry
         .node_names()
         .into_iter()
-        .map(|name| {
-            // The Active session is looked up once: the registry is
-            // the only place that knows which one it is.
-            let active = registry.active_session(&name).map(|session| session.id);
-            let sessions = registry
-                .sessions(&name)
+        .filter_map(|name| {
+            // One read: the sessions and the Active one come from the
+            // same snapshot, so a failover between two reads cannot
+            // make the list and the "Active" mark disagree
+            // (issue #291, R14).
+            let snapshot = registry.node_snapshot(&name)?;
+            let sessions = snapshot
+                .sessions
                 .into_iter()
                 .map(|session| TunSessionView {
                     id: session.id,
@@ -57,10 +59,13 @@ pub(super) fn session_nodes(app: &Arc<App>) -> Vec<TunNodeView> {
                     client_hostname: session.client_hostname,
                     transport: session.transport.as_str().to_string(),
                     connected_at: session.connected_at,
-                    is_active: active == Some(session.id),
+                    is_active: snapshot.active == Some(session.id),
                 })
                 .collect();
-            TunNodeView { name, sessions }
+            Some(TunNodeView {
+                name: snapshot.name,
+                sessions,
+            })
         })
         .collect()
 }

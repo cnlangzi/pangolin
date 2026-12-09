@@ -344,18 +344,6 @@ async fn handle_quic_client(app: Arc<App>, connection: quinn::Connection) -> any
     // takes over when the Active session is the one that died
     // (issue #291, R5, R6).
     connection.closed().await;
-    if let Some(removal) = app.remove_tun_session(registration.id) {
-        pangolin_core::log_session_disconnected(&removal.session);
-        if let Some(promoted) = removal.promoted.as_ref() {
-            pangolin_core::log_session_failover(&removal.session, promoted);
-            pangolin_core::log_session_selected(promoted);
-        }
-        if removal.node_offline {
-            crate::tunnel::mark_tun_offline(&app, &tun_name).await;
-            app.add_event(pangolin_core::EventType::TunDisconnected {
-                name: tun_name.clone(),
-            });
-        }
-    }
+    crate::tunnel::forget_session(&app, &tun_name, registration.id).await;
     Ok(())
 }

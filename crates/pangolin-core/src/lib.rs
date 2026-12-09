@@ -105,7 +105,7 @@ pub use traffic::{
     classify_route, normalize_path,
 };
 pub use tunnel_session::{
-    Registration, Removal, SessionCloser, SessionError, SessionRegistry, TunSession,
+    NodeSnapshot, Registration, Removal, SessionCloser, SessionError, SessionRegistry, TunSession,
     log_session_disconnected, log_session_failover, log_session_registered, log_session_selected,
 };
 pub use types::{

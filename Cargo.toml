@@ -175,7 +175,16 @@ badbots = { version = "0.1.4", features = ["full"] }
 # The requirement is a caret on the 0.4 line (issue #291). 0.2.0 was
 # already published under issue #211, and crates.io does not let a
 # version be published twice, so the constructor could not ship on the
-# 0.2 line: the release that carries it is 0.3.0.
+# 0.2 line: it shipped on 0.3.0.
+#
+# 0.2.0 (issue #211) is the release that binds the session-end signal
+# to the streams of the WebSocket/TCP transport: a dying tunnel
+# session now reads as an error instead of as a clean end-of-file, so
+# the tun closes the backend socket with an error instead of handing
+# it a truncated request. The change is a **Rust API** change —
+# `open_stream()` and `accept_stream()` return the crate's own stream
+# wrapper instead of `yamux::StreamHandle` — and it stays behind the
+# `TunnelTransport` trait, so no source file here had to change.
 #
 # 0.3.0 is the release that adds `bind_endpoint_with_socket`: the QUIC
 # endpoint can be built on a socket the caller bound itself, so the
@@ -193,14 +202,11 @@ badbots = { version = "0.1.4", features = ["full"] }
 # of misreading each other's handshake — the tun and the gateway ship
 # together.
 #
-# 0.2.0 (issue #211) is the release that binds the session-end signal
-# to the streams of the WebSocket/TCP transport: a dying tunnel
-# session now reads as an error instead of as a clean end-of-file, so
-# the tun closes the backend socket with an error instead of handing
-# it a truncated request. The change is a **Rust API** change —
-# `open_stream()` and `accept_stream()` return the crate's own stream
-# wrapper instead of `yamux::StreamHandle` — and it stays behind the
-# `TunnelTransport` trait, so no source file here had to change.
+# The caret admits a later 0.4.x, and a 0.4.x must **not** bump
+# `TUNNEL_PROTOCOL_VERSION`: the protocol version is the
+# compatibility contract, not the crate version. A release that
+# changed the wire format ships as 0.5.0, and the gateway refuses a
+# tun that speaks a version it does not know.
 #
 # The crate pins `thiserror 2` while this workspace asks for
 # `thiserror 1`, so the tree carries two copies of it. The

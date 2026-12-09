@@ -334,6 +334,10 @@ pub(crate) async fn record_tun_error(
 /// again has none — and a successful connection is also the only thing
 /// that makes `online` true, so the two travel together (issue #285).
 pub(crate) async fn mark_tun_online(app: &App, tun_name: &str) {
+    // The write is serialised with the "offline" write of the same
+    // node, so the two cannot land in the wrong order (see
+    // `mark_tun_offline`).
+    let _guard = ONLINE_WRITE.lock().await;
     let tun_name = tun_name.to_string();
     let _ = app
         .with_db(move |conn| {
@@ -351,11 +355,32 @@ pub(crate) async fn mark_tun_offline(app: &App, tun_name: &str) {
         info!("tunnel: {tun_name} disconnected while draining — not marking it offline");
         return;
     }
+    // The write is serialised with the "online" write of the same
+    // node: a tun that reconnects while its last session ends would
+    // otherwise see the two writes land in the wrong order, and the
+    // row would say "offline" while the node carries traffic
+    // (issue #291, R13).
+    let _guard = ONLINE_WRITE.lock().await;
+    // The node may have gained a session while this one was ending —
+    // the registry is the truth about whether it is online, and the
+    // row has to agree with it.
+    if !app.tun_sessions.sessions(tun_name).is_empty() {
+        debug!("tunnel: {tun_name} has a live session again — not marking it offline");
+        return;
+    }
     let tun_name = tun_name.to_string();
     let _ = app
         .with_db(move |conn| pangolin_core::db::set_tun_online(conn, &tun_name, false))
         .await;
 }
+
+/// The lock that serialises the `tun.online` writes.
+///
+/// The flag follows the node's live sessions, and a session that
+/// registers while another one ends would otherwise write "online"
+/// and "offline" in the wrong order — the row would say "offline"
+/// while the node carries traffic (issue #291, R13).
+static ONLINE_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Mark every tun offline — the state a generation starts from.
 ///
@@ -581,7 +606,21 @@ async fn handle_client(
     // use fastwebsockets' accept_hdr_async (callback is
     // sync; we already validated the token above so we
     // don't need a second auth step).
-    write_ws_accept_response(&mut tcp_stream, &sec_key).await?;
+    //
+    // From here on the session is registered, so every early return
+    // has to take it out again: a session without a transport would
+    // hold the node's Active slot and blackhole it — every request
+    // through that node would fail until the process restarts
+    // (issue #291).
+    //
+    // The write fails when the client is already gone. It is a
+    // narrow window — a small write to a socket whose peer vanished
+    // usually still succeeds — but the session must not outlive the
+    // handshake either way.
+    if let Err(e) = write_ws_accept_response(&mut tcp_stream, &sec_key).await {
+        forget_session(&app, &tun_name, registration.id).await;
+        return Err(e.into());
+    }
 
     // Wrap the TCP stream as a WebSocket and hand it to a
     // YamuxTunnel. The TCP stream is the underlying byte
@@ -590,20 +629,53 @@ async fn handle_client(
     let ws = WebSocket::after_handshake(tcp_stream, WsRole::Server);
     let tunnel = tunnel_over_websocket(ws, TunnelRole::Server);
 
+    // The waiter for the bridge's end-of-session notification.
+    //
+    // It is **enabled** right away, before the first await: the
+    // crate's end notification is a `notify_waiters()`, which stores
+    // no permit — a signal that arrives before the waiter waits
+    // would be lost, and the session would stay registered forever
+    // (issue #291).
+    let session_end = tunnel.session_end.clone();
+    let session_ended = session_end.notified();
+    tokio::pin!(session_ended);
+    session_ended.as_mut().enable();
+
     // The closer the drain uses to shut this session down. The
     // bridge task owns the WebSocket, and aborting it drops the
     // socket — the tun sees the end of the connection and
     // reconnects.
+    //
+    // The abort skips the bridge task's own end notification (it is
+    // the last statement of the task), so the closer has to wake the
+    // waiter itself. `notify_one` stores a permit when nobody waits
+    // yet, so the notification cannot be lost.
+    let abort = tunnel.bridge_abort.clone();
+    let session_end = tunnel.session_end.clone();
     let closer: SessionCloser = Box::new({
-        let abort = tunnel.bridge_abort.clone();
-        move || abort.abort()
+        let abort = abort.clone();
+        let session_end = session_end.clone();
+        move || {
+            abort.abort();
+            session_end.notify_one();
+        }
     });
 
-    let session_end = tunnel.session_end.clone();
     let transport: Arc<dyn TunnelTransport> = Arc::new(tunnel);
     // The transport and the closer exist now: they are published
     // into the session the handshake registered a moment ago.
-    app.attach_tun_session(registration.id, Some(transport), Some(closer));
+    //
+    // A session that is closing — the drain took its closer out
+    // while the handshake was running — gets neither: the drain has
+    // already gone, and a closer published now would never be
+    // called (issue #291, R12). The transport is closed right away
+    // instead, so the tun reconnects to the incoming generation.
+    if !app.attach_tun_session(registration.id, Some(transport), Some(closer)) {
+        abort.abort();
+        session_end.notify_one();
+        forget_session(&app, &tun_name, registration.id).await;
+        return Ok(());
+    }
 
     mark_tun_online(&app, &tun_name).await;
     log_session_registered(&registration.session, registration.is_active);
@@ -622,26 +694,10 @@ async fn handle_client(
     // tun dropped the connection). Until then, this
     // per-conn task stays alive and the registry entry
     // is reachable from the proxy hot path.
-    session_end.notified().await;
+    session_ended.await;
 
-    // The session ends. The removal is **by id**: a tun that
-    // reconnected (possibly on the other transport) must not be
-    // unregistered by the old session's cleanup, and a Standby takes
-    // over when the Active session is the one that died
-    // (issue #291, R5, R6).
-    if let Some(removal) = app.remove_tun_session(registration.id) {
-        log_session_disconnected(&removal.session);
-        if let Some(promoted) = removal.promoted.as_ref() {
-            log_session_failover(&removal.session, promoted);
-            log_session_selected(promoted);
-        }
-        if removal.node_offline {
-            mark_tun_offline(&app, &tun_name).await;
-            app.add_event(pangolin_core::EventType::TunDisconnected {
-                name: tun_name.clone(),
-            });
-        }
-    }
+    // The session ends.
+    forget_session(&app, &tun_name, registration.id).await;
     Ok(())
 }
 
@@ -673,6 +729,33 @@ pub(crate) fn client_metadata(
         .filter(|raw| !raw.is_empty())
         .and_then(pangolin_tun::sanitize_hostname);
     (pid, hostname)
+}
+
+/// Take a session out of the registry and report what it meant for
+/// the node.
+///
+/// The removal is **by id**: a tun that reconnected (possibly on the
+/// other transport) must not be unregistered by the old session's
+/// cleanup, and a Standby takes over when the Active session is the
+/// one that died (issue #291, R5, R6).
+pub(crate) async fn forget_session(
+    app: &Arc<App>,
+    tun_name: &str,
+    id: u64,
+) -> Option<pangolin_core::Removal> {
+    let removal = app.remove_tun_session(id)?;
+    log_session_disconnected(&removal.session);
+    if let Some(promoted) = removal.promoted.as_ref() {
+        log_session_failover(&removal.session, promoted);
+        log_session_selected(promoted);
+    }
+    if removal.node_offline {
+        mark_tun_offline(app, tun_name).await;
+        app.add_event(pangolin_core::EventType::TunDisconnected {
+            name: tun_name.to_string(),
+        });
+    }
+    Some(removal)
 }
 
 /// Check the tun's protocol version against the gateway's.
@@ -1113,6 +1196,45 @@ mod tests {
         }
     }
 
+    /// Send an upgrade request and then reset the connection.
+    ///
+    /// A reset (rather than a close) makes the gateway's write of the
+    /// upgrade response fail — the path a client that vanishes
+    /// mid-handshake takes.
+    async fn reset_after_upgrade_request(addr: &str, name: &str, token: &str) {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to the tunnel listener");
+        let request = format!(
+            "GET /tunnel?name={name} HTTP/1.1\r\nHost: {addr}\r\n\
+             Authorization: Bearer {token}\r\n\
+             {TUNNEL_VERSION_HEADER}: {TUNNEL_PROTOCOL_VERSION}\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write the request");
+        // `SO_LINGER` with a zero timeout turns the close into a
+        // reset.
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        let rc = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&stream),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&linger as *const libc::linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "SO_LINGER");
+        drop(stream);
+    }
+
     /// Wait until the node holds exactly `count` sessions.
     ///
     /// The registry is process-local and the handshake is
@@ -1186,6 +1308,82 @@ mod tests {
         assert!(row.online);
         drop(first);
         drop(second);
+        shutdown.cancel();
+    }
+
+    /// Closing a WebSocket session takes it out of the registry.
+    ///
+    /// The closer aborts the tunnel's bridge task, and the abort
+    /// skips the end-of-session notification that task would have
+    /// fired itself — so the closer has to wake the waiter. Without
+    /// that, the session stayed registered forever: the operator's
+    /// "disconnect" left a session that could no longer carry
+    /// traffic, and the node was blackholed (issue #291).
+    #[tokio::test]
+    async fn closing_a_websocket_session_takes_it_out_of_the_registry() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-close", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = app.clone();
+        let listen = addr.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel_server(server, &listen, stop).await;
+        });
+        wait_until_tcp_bound(&addr).await;
+
+        let client =
+            RawTunnelClient::connect(&addr, "office-close", "the-right-token", None, None).await;
+        let ids = wait_for_session_count(&app, "office-close", 1).await;
+        let id = ids[0];
+
+        // The operator disconnects the session.
+        let closer = app
+            .tun_sessions
+            .take_closer(id)
+            .expect("the closer is there");
+        closer();
+
+        // The session leaves the registry — the node is free again.
+        wait_for_session_count(&app, "office-close", 0).await;
+        assert!(app.tun_sessions.active_session("office-close").is_none());
+
+        drop(client);
+        shutdown.cancel();
+    }
+
+    /// A client that vanishes mid-handshake leaves no session behind
+    /// (issue #291).
+    ///
+    /// The session is registered **before** the upgrade response is
+    /// written, so the handshake has to take it out again when it
+    /// does not get that far — a session with no transport and no
+    /// closer would hold the node's Active slot and blackhole it
+    /// until the process restarts.
+    #[tokio::test]
+    async fn a_client_that_vanishes_mid_handshake_leaves_no_session_behind() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-reset", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = app.clone();
+        let listen = addr.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel_server(server, &listen, stop).await;
+        });
+        wait_until_tcp_bound(&addr).await;
+
+        // The client sends the upgrade request and then resets the
+        // connection: the gateway's write of the upgrade response
+        // fails, which is the path this test needs.
+        reset_after_upgrade_request(&addr, "office-reset", "the-right-token").await;
+
+        // No session is left behind.
+        wait_for_session_count(&app, "office-reset", 0).await;
+        assert!(app.tun_sessions.active_session("office-reset").is_none());
+
         shutdown.cancel();
     }
 
