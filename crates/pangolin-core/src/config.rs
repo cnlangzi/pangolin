@@ -606,6 +606,12 @@ pub struct LogConfig {
     /// stream for the admin UI's `/logs/referers` page.
     #[serde(default)]
     pub referer: RefererLogConfig,
+    /// Tun log side-channel (issue #293). **Memory only** — no file is
+    /// ever written. An in-memory ring buffer + a dedicated SSE stream
+    /// for the admin UI's `/logs/tun` page, plus the snapshot the
+    /// dashboard reads through `GET /api/v1/logs/tun`.
+    #[serde(default)]
+    pub tun: TunLogConfig,
     /// In-memory traffic stats (no persistence). When `false` the
     /// aggregator thread is not spawned and `on_start`/`on_finish`
     /// are no-ops. Default `true`.
@@ -652,6 +658,38 @@ fn default_referer_capacity() -> usize {
 
 fn default_referer_dir() -> PathBuf {
     PathBuf::from("./logs/referers")
+}
+
+/// The tun log's capacity knobs (issue #293).
+///
+/// The tun log is **memory only**: it has no `dir` key and writes no
+/// file — the operator's question ("what did the tunnel do?") is
+/// answered by the live stream and by the dashboard's snapshot, both
+/// of which are gone on restart.
+///
+/// There is no `enabled` key either: the tun log is always on. It
+/// costs a ring buffer and a channel, and a tunnel problem with no
+/// trace is the problem this log exists for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TunLogConfig {
+    /// Capacity of the in-memory ring buffer used by `/logs/tun`
+    /// late-join replay. Default 200. Set to 0 to disable replay (the
+    /// live SSE stream still works).
+    #[serde(default = "default_tun_recent")]
+    pub recent: usize,
+    /// Capacity of the dedicated `tokio::sync::broadcast` channel for
+    /// tun entries. Default 1000 — same rationale as
+    /// `access_log_capacity`.
+    #[serde(default = "default_tun_capacity")]
+    pub capacity: usize,
+}
+
+fn default_tun_recent() -> usize {
+    200
+}
+
+fn default_tun_capacity() -> usize {
+    1000
 }
 
 /// Kill switch for the in-memory traffic side-channel.
@@ -770,6 +808,7 @@ impl Default for LogConfig {
             access_log_capacity: default_access_log_capacity(),
             bot: BotLogConfig::default(),
             referer: RefererLogConfig::default(),
+            tun: TunLogConfig::default(),
             traffic: TrafficConfig::default(),
         }
     }
@@ -781,6 +820,15 @@ impl Default for RefererLogConfig {
             recent: default_referer_recent(),
             capacity: default_referer_capacity(),
             dir: default_referer_dir(),
+        }
+    }
+}
+
+impl Default for TunLogConfig {
+    fn default() -> Self {
+        Self {
+            recent: default_tun_recent(),
+            capacity: default_tun_capacity(),
         }
     }
 }
@@ -1026,6 +1074,11 @@ mod tests {
             // so a YAML without `[log]` keys still parses.
             assert_eq!(c.log.access_log_recent, 100);
             assert_eq!(c.log.access_log_capacity, 1000);
+            // Issue #293: the tun log's knobs default to 200 / 1000
+            // so a YAML without a `[log.tun]` block still parses and
+            // the log still works.
+            assert_eq!(c.log.tun.recent, 200);
+            assert_eq!(c.log.tun.capacity, 1000);
             assert!(c.log.traffic.enabled);
             Ok(())
         });
