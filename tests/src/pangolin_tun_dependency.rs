@@ -34,12 +34,12 @@ const CRATE: &str = "pangolin-tun";
 /// The published artefact's checksum — the `sha256` of the `.crate`
 /// file on crates.io.
 ///
-/// A re-publish of 0.3.0 under different content would not resolve to
+/// A re-publish of 0.4.0 under different content would not resolve to
 /// the same checksum, and cargo would refuse the lockfile.
-const CHECKSUM: &str = "b829fddcdb8f3cbb40e440bb0fd31810b4f2226b55adb5fece8356f47b01d2f1";
+const CHECKSUM: &str = "ab7348f4d0c0997c33c4c2e1d985c6613bfadeb80719c02eb66d722a0c17c8bd";
 
 /// The version the lockfile must resolve.
-const VERSION: &str = "0.3.0";
+const VERSION: &str = "0.4.0";
 
 /// Every Rust file under `dir`, recursively.
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
@@ -142,10 +142,11 @@ fn no_crate_imports_the_in_tree_tunnel_module() {
 /// The workspace depends on the **published** crate: a version
 /// requirement, not a path.
 ///
-/// The requirement is a caret on the 0.3 line (issue #232).  0.3.0
-/// is the release that carries `bind_endpoint_with_socket`, the
-/// constructor the gateway's handover rests on.  A `path` key would
-/// mean the in-tree copy crept back.
+/// The requirement is a caret on the 0.4 line (issue #291).  0.4.0 is
+/// the release that carries **protocol version 3** — the tun reports
+/// its pid and its host name alongside the token, and the gateway
+/// records them as the session's diagnostics.  A `path` key would mean
+/// the in-tree copy crept back.
 #[test]
 fn the_workspace_depends_on_the_published_crate() {
     let manifest = parse_toml("Cargo.toml");
@@ -165,8 +166,8 @@ fn the_workspace_depends_on_the_published_crate() {
         .and_then(|v| v.as_str())
         .unwrap_or_else(|| panic!("the {CRATE} dependency must carry a version requirement"));
     assert!(
-        version.starts_with("0.3"),
-        "the {CRATE} dependency must ask for the 0.3 line, got {version:?}"
+        version.starts_with("0.4"),
+        "the {CRATE} dependency must ask for the 0.4 line, got {version:?}"
     );
 }
 
@@ -245,16 +246,41 @@ fn the_locked_checksum_is_the_published_artefact() {
 
 /// The gateway and the tun both speak the **same** protocol version.
 ///
-/// The wire format did not change when the protocol moved to the
-/// published crate, so a tun and a gateway that were not upgraded
-/// together still interoperate.  The constant now lives in the crate;
-/// asserting it here pins the value the two ends agree on.
+/// The wire format changed with issue #291: the tun reports its pid
+/// and its host name alongside the token, so the handshake carries
+/// diagnostics the gateway did not have before.  A tun and a gateway
+/// that were not upgraded together refuse each other with a version
+/// mismatch — the constant now lives in the crate, and asserting it
+/// here pins the value the two ends agree on.
 #[test]
-fn the_protocol_version_is_still_two() {
+fn the_protocol_version_is_three() {
     assert_eq!(
         pangolin_tun::TUNNEL_PROTOCOL_VERSION,
-        2,
-        "the tunnel's protocol version must stay 2 — the wire format did not change"
+        3,
+        "the tunnel's protocol version must be 3 — the handshake carries the \
+         tun's pid and host name"
+    );
+}
+
+/// The crate carries the diagnostics the gateway records.
+///
+/// The tun reports its process id and its host name in the handshake,
+/// and the gateway shows them on the `/tun` page.  The guard is on the
+/// **signature**: the dependency has to carry the decoder and the
+/// cleaner, and a dependency that does not — or that changes them —
+/// fails to compile this line.
+#[test]
+fn the_crate_carries_the_client_reported_diagnostics() {
+    let line: pangolin_tun::AuthLine = pangolin_tun::decode_auth(
+        b"AUTH the-token office 3 pid=4242 hostname=office.example.com\r\n",
+    )
+    .expect("the AUTH line decodes");
+    assert_eq!(line.pid, Some(4242));
+    assert_eq!(line.hostname.as_deref(), Some("office.example.com"));
+    assert_eq!(
+        pangolin_tun::sanitize_hostname("bad/host name"),
+        Some("badhostname".to_string()),
+        "the gateway cleans the hostname the tun reported"
     );
 }
 

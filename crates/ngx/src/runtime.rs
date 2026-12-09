@@ -69,6 +69,18 @@ pub fn mark_draining() {
     DRAINING.store(true, Ordering::Release);
 }
 
+/// Set or clear the drain flag — **tests only**.
+///
+/// The flag is process-global, and a test that exercises the draining
+/// behaviour would otherwise decide the outcome of every test that
+/// runs after it: the tunnel path reads the flag to decide whether a
+/// tun that goes offline may be written as "offline" (issue #285).
+/// The tests that care take the same lock, so they cannot overlap.
+#[cfg(test)]
+pub(crate) fn set_draining(draining: bool) {
+    DRAINING.store(draining, Ordering::Release);
+}
+
 /// A long-running service managed by the host runtime.
 #[async_trait]
 pub trait Service: Send + Sync + 'static {

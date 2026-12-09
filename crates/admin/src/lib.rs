@@ -530,18 +530,51 @@ pub async fn handle(
                     } else {
                         not_found(lang)
                     }
-                } else if let Some(name) = rest.strip_prefix("tun/") {
+                } else if rest == "tun/sessions" && method == "GET" {
+                    // The live tunnel sessions, grouped by node (issue
+                    // #291). The `/tun` page polls this fragment.
+                    routes::tun::api_sessions(&app, &csrf_token, lang).await?
+                } else if let Some(rest) = rest.strip_prefix("tun/") {
+                    // /api/tun/{name}                            DELETE
+                    // /api/tun/{name}/sessions/{id}/activate     POST
+                    // /api/tun/{name}/sessions/{id}/disconnect   POST
                     if method == "DELETE" {
-                        if name.is_empty() {
+                        if rest.is_empty() {
                             not_found(lang)
                         } else {
                             routes::tun::api_handle_delete(
                                 &app,
-                                name.to_string(),
+                                rest.to_string(),
                                 &csrf_token,
                                 lang,
                             )
                             .await?
+                        }
+                    } else if method == "POST" {
+                        match routes::tun::parse_session_route(rest) {
+                            Some((name, id, action)) => match action {
+                                routes::tun::SessionAction::Activate => {
+                                    routes::tun::api_activate_session(
+                                        &app,
+                                        name,
+                                        id,
+                                        &csrf_token,
+                                        lang,
+                                    )
+                                    .await?
+                                }
+                                routes::tun::SessionAction::Disconnect => {
+                                    routes::tun::api_disconnect_session(
+                                        &app,
+                                        name,
+                                        id,
+                                        &csrf_token,
+                                        lang,
+                                    )
+                                    .await?
+                                }
+                            },
+                            None => not_found(lang),
                         }
                     } else {
                         not_found(lang)

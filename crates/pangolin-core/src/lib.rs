@@ -50,6 +50,7 @@ pub mod supervisor;
 // not a piece of the crate's surface.
 mod topn;
 pub mod traffic;
+pub mod tunnel_session;
 pub mod types;
 
 pub use app::{
@@ -102,6 +103,10 @@ pub use supervisor::{SupervisedTask, SupervisorConfig, WriterHealth, supervise};
 pub use traffic::{
     TrafficHub, TrafficKind, TrafficMethod, TrafficRoute, TrafficSample, TrafficSnapshot,
     classify_route, normalize_path,
+};
+pub use tunnel_session::{
+    NodeSnapshot, Registration, Removal, SessionCloser, SessionError, SessionRegistry, TunSession,
+    log_session_disconnected, log_session_failover, log_session_registered, log_session_selected,
 };
 pub use types::{
     BackendKind, BadbotsEvidencePolicy, BadbotsSettings, Cert, CertErrorClass, CertStatus,

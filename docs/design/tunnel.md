@@ -128,15 +128,48 @@ request, and the gateway's existing token validation is unchanged.
 ### The tunnel protocol version
 
 The tunnel's wire format changed in issue #153, so the tun and the
-gateway must be upgraded together. Each transport carries the version
-in its own handshake:
+gateway must be upgraded together, and it changed again in issue #291
+(the diagnostics below), so the version is now **3**. Each transport
+carries the version in its own handshake:
 
 - the WebSocket/TCP transport sends it as an extra header of the
   upgrade request (`X-Pangolin-Tunnel-Version`);
 - the QUIC transport sends it in the `AUTH` control line.
 
 A mismatch is refused during the handshake with a message naming
-**both** versions, rather than failing later inside the protocol.
+**both** versions, rather than failing later inside the protocol. The
+gateway accepts **only** version 3 — there is no transition period
+that speaks two versions at once.
+
+The **protocol** version is the compatibility contract, not the crate
+version: the gateway's dependency is a caret on the crate's `0.4`
+line, so a later `0.4.x` is admitted — and such a release must not
+change the wire format. A release that did would ship as `0.5.0`.
+
+### The diagnostics the tun reports
+
+Version 3 adds two optional fields to the handshake: the tun's
+process id and the host it runs on.
+
+- the QUIC transport sends them as `pid=` and `hostname=` key-value
+  pairs at the end of the `AUTH` control line;
+- the WebSocket/TCP transport sends them as the
+  `X-Pangolin-Tunnel-Pid` and `X-Pangolin-Tunnel-Hostname` headers of
+  the upgrade request.
+
+Both are **optional**: a host that cannot name itself still makes a
+tunnel. The gateway cleans the host name again on its own side — only
+`[A-Za-z0-9._-]` survives and the result is cut at 64 characters —
+because the gateway does not trust what a client says about itself
+and the value ends up in the operator's page.
+
+The two fields are **diagnostics**, never an identity: the tun's
+process id says nothing about *which* session it is, and the host
+name says nothing about *who* owns it. The gateway's own session id
+is the only identity (see [the session registry](#the-session-registry)).
+
+The remote address is **not** reported by the tun: the gateway
+records the address it saw the connection come from.
 
 ## Authentication
 
@@ -154,6 +187,135 @@ opens any request stream on that connection. An invalid token closes
 the connection and is logged the same way an invalid WebSocket token
 is.
 
+### When the gateway answers
+
+The gateway answers the tun **after** it has accepted the session:
+
+- QUIC: the session joins the registry, and only then does the
+  gateway write `OK`;
+- WebSocket/TCP: the session joins the registry, and only then does
+  the gateway write `101 Switching Protocols`.
+
+The order matters because the answer is the tun's signal that the
+tunnel is up. A gateway that answered first and refused the session
+afterwards would leave a tun that believes it is connected while the
+gateway has dropped it — and that was exactly what happened before
+issue #291, when a second connection under the same name was refused
+*after* the first one had already been told `101`.
+
+A connection the gateway refuses — a wrong token, an expired one, a
+disabled node, a protocol version it does not speak — never carries a
+success answer: the tun gets `ERR` or an HTTP error instead.
+
+## The session registry
+
+A **node** is the logical tunnel — the row in the `tun` table. A
+**session** is one live connection to that node. Since issue #291 a
+node can hold **several** sessions at once.
+
+The reason is that the old "one session per name" rule refused the
+wrong connection: a tun that restarts, whose network blips or whose
+cleanup is slow produced a window in which the *working* connection
+was the one that got refused, with `duplicate name: another session
+for this tunnel node is already registered` on the row. A client
+that reconnects while the old connection is still being cleaned up is
+a perfectly normal thing.
+
+So a node holds several sessions, and exactly one of them is the
+**Active** session:
+
+| | |
+| --- | --- |
+| **Active** | the session that carries the traffic. The forwarding path opens its streams on it, and the TLS ALPN callback reads its transport |
+| **Standby** | every other session of the node. It is connected and ready, and it takes over when the Active session dies |
+
+The rules:
+
+- **The first session of a node becomes the Active one.** A session
+  that arrives later never takes the traffic away from the session
+  that already carries it — a reconnect must not interrupt the
+  requests that are already running.
+- **The Active session's death hands the traffic to a Standby.** The
+  most recently established session wins; a tie — two sessions
+  registered within the same clock tick — is broken by the highest
+  session id, which is the later registration. The choice is
+  deterministic, so two readers of the same state pick the same
+  session.
+- **A session that is closing is never picked.** A session the
+  operator disconnected, or one the drain took the closer from, is on
+  its way out and cannot carry a stream.
+- **The removal is by session id.** A session that ends late — its
+  cleanup runs after the tun already reconnected — removes only
+  itself. It does not take the new session with it, and it does not
+  undo the takeover that already happened.
+- **The switch only affects the streams opened after it.** A stream
+  that is already open — or that pingora has pooled — keeps the
+  session it was opened on; only a new stream follows the new Active
+  session.
+
+### Where the registry lives
+
+The registry is on the `App` (`pangolin_core::SessionRegistry`), not
+in the gateway crate: the admin UI and the gateway are the same
+process and share one `Arc<App>`, and the `/tun` page has to show the
+sessions and let the operator act on them.
+
+The state is in memory only. A session is a runtime fact, not a
+configuration, so nothing here is a database migration.
+
+The lock is a **sync** `parking_lot::RwLock`: the TLS ALPN callback
+reads the Active session's transport inside the OpenSSL handshake, in
+a sync C context, and cannot await. Every accessor copies what it
+needs out and drops the guard before it returns.
+
+### The closers
+
+The transport trait has no `close`, and the two transports close
+differently: a QUIC session needs a CONNECTION_CLOSE frame, a
+WebSocket session needs its bridge task aborted. The gateway
+therefore registers a **closer** per session and calls it when the
+session is disconnected or the generation drains.
+
+The closer is taken out of the registry **before** it is called:
+closing a transport waits for the peer, and a lock held across that
+wait would park every other session of the node.
+
+The WebSocket closer has to **wake the waiter** as well. Aborting the
+bridge task skips the end-of-session notification that task would
+have fired itself — it is the last statement of the task — so the
+closer notifies the waiter's channel itself. The notification stores a
+permit, so it cannot be lost when it arrives before the waiter waits;
+the waiter is enabled before the gateway's first await for the same
+reason. Without both, a disconnected session would stay registered
+forever: the node would have no Active session, every request through
+it would fail, and no Standby would ever be promoted.
+
+### What the operator sees
+
+The `/tun` page lists the live sessions grouped by node: the session
+id, the address the gateway saw it come from, the process id and the
+host name the tun reported, the transport, the moment it registered
+and whether it is the Active session or a Standby. Two endpoints let
+the operator act on it:
+
+- `POST /api/tun/{name}/sessions/{id}/activate` — make a session the
+  Active one;
+- `POST /api/tun/{name}/sessions/{id}/disconnect` — close a session.
+
+The server decides, not the page: the request carries the node and the
+session, and the registry checks that both exist and that the session
+is usable. A session that has ended in the meantime is an error, not
+a panic — and the error is **visible**: htmx swaps only a successful
+response, so a refused action answers `200` with the message in the
+fragment instead of a `4xx` that the browser would drop.
+
+Disconnecting the **Active** session goes through the very same
+failover a natural disconnect does. The client reconnects on its own
+and comes back as a **Standby** — it does not take the traffic back
+without being told to.
+
+See [`docs/apis/admin.md`](../apis/admin.md) for the endpoints.
+
 ## The tun row's last connection error
 
 A refused connection used to leave no trace outside the gateway's log:
@@ -165,7 +327,7 @@ columns added by the V18 migration:
 | column | holds |
 | --- | --- |
 | `last_error` | the gateway's own technical wording. It may name the tun; it never carries the token or the token's sha256 |
-| `last_error_kind` | one of the five kinds below |
+| `last_error_kind` | one of the four kinds below |
 | `last_error_at` | RFC-3339, when the gateway recorded it |
 | `last_error_transport` | `quic` or `tcp` — the transport the attempt came in on |
 
@@ -178,7 +340,12 @@ and aggregate on it while the free text keeps the detail:
 | `expired` | the token matched, but `expires_at` is in the past |
 | `disabled` | the token matched, but the row is `enabled = 0` |
 | `protocol_version` | the tun speaks a protocol version the gateway does not |
-| `duplicate_name` | a session under the same name is already registered |
+
+The `duplicate_name` kind is gone: since issue #291 a node holds
+several sessions at once, so a second connection under the same name
+is not a failure any more. A database that still carries the old
+value shows it as it is — an identifier outside the closed set — and
+the gateway never writes it again.
 
 The rules around the four columns:
 
@@ -213,8 +380,13 @@ The rules around the four columns:
 
 ## What `tun.online` means
 
-`online` says "this gateway has a live session for the tun" — nothing
-more. Two things used to break that:
+`online` says "this gateway has at least one live session for the
+tun" — nothing more. Since issue #291 a node can hold several
+sessions, so the flag follows the **node**: the first session that
+registers sets it, a Standby that ends leaves it alone, and the last
+session that ends clears it.
+
+Two things used to break the flag:
 
 - it was only written when a session registered or ended, so a gateway
   that was killed left every tun "online" for good;
@@ -229,9 +401,8 @@ write "offline" when a session ends. The cost is that a tun shows
 
 Both `/tun` (the list page and the edit page) and the dashboard's
 `TunView` show the recorded error next to the status: an offline tun
-with an error gets a red badge, a disabled one keeps its amber badge
-and a duplicate name keeps the green one. See
-[`docs/apis/dash.md`](../apis/dash.md) for the view.
+with an error gets a red badge and a disabled one keeps its amber
+badge. See [`docs/apis/dash.md`](../apis/dash.md) for the view.
 
 ## The QUIC certificate and the tun's trust in it
 

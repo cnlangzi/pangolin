@@ -27,23 +27,30 @@
 //! 2. tun sends a `GET /tunnel?name=<NAME> HTTP/1.1` upgrade request
 //!    with `Authorization: Bearer <token>` (the token's sha256 is
 //!    what's stored in the DB; we hash the inbound bearer before
-//!    lookup) and the protocol version in the
-//!    `X-Pangolin-Tunnel-Version` header.
+//!    lookup), the protocol version in the
+//!    `X-Pangolin-Tunnel-Version` header and its diagnostics — the
+//!    process id and the host name — in the
+//!    `X-Pangolin-Tunnel-Pid` and `X-Pangolin-Tunnel-Hostname`
+//!    headers.
 //! 3. ngx validates the bearer via the `tun` table and the protocol
-//!    version. On success: send `101 Switching Protocols`. On failure:
-//!    send a real HTTP 400/401/403/500 and close.
+//!    version. On success: the session is registered and the gateway
+//!    sends `101 Switching Protocols`. On failure: send a real HTTP
+//!    400/401/403/500 and close — the client never sees a success
+//!    answer for a session the gateway did not accept.
 //! 4. Once the WS is up, a yamux server session is layered on top.
 //!    Each request from ngx's proxy path opens one yamux stream
 //!    carrying the `CONNECT` instruction and then raw bytes.
-//! 5. The session is registered in `App::tun_sessions` keyed by
-//!    `tun_name`. When a tun disconnects, the entry is removed.
+//! 5. The session lives in the registry on `App` (issue #291). A node
+//!    can hold several sessions; exactly one of them is the **Active**
+//!    session and carries the traffic, and it takes over from a
+//!    Standby when it dies.
 
 pub mod connector;
 pub mod quic;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,10 +59,14 @@ use log::{debug, error, info, warn};
 
 use pangolin_core::db::TunAuthState;
 use pangolin_core::types::TunErrorKind;
+use pangolin_core::{
+    SessionCloser, TunSession, log_session_disconnected, log_session_failover,
+    log_session_registered, log_session_selected,
+};
 use pangolin_tun::{
-    TUNNEL_PROTOCOL_VERSION, TUNNEL_VERSION_HEADER, TransportKind, TunnelRole, TunnelTransport,
-    bearer_token, protocol_version_mismatch, read_ws_upgrade_request, tunnel_over_websocket,
-    write_http_error, write_ws_accept_response,
+    TUNNEL_HOSTNAME_HEADER, TUNNEL_PID_HEADER, TUNNEL_PROTOCOL_VERSION, TUNNEL_VERSION_HEADER,
+    TransportKind, TunnelRole, TunnelTransport, bearer_token, protocol_version_mismatch,
+    read_ws_upgrade_request, tunnel_over_websocket, write_http_error, write_ws_accept_response,
 };
 
 use crate::App;
@@ -74,63 +85,12 @@ use crate::App;
 /// whole drain has to fit into it.
 pub(crate) const TUNNEL_DRAIN_BUDGET: Duration = Duration::from_secs(5);
 
-/// How a live tunnel session is closed when the generation drains.
-///
-/// The transport trait has no `close`, and the two transports close
-/// differently: a QUIC session needs a CONNECTION_CLOSE frame, a
-/// WebSocket session needs its bridge task aborted. The gateway
-/// therefore registers a closer per session and calls it when the
-/// generation drains.
-pub(crate) type SessionCloser = Box<dyn Fn() + Send + Sync>;
-
-/// The live tunnel sessions, with the closer that shuts one down.
-///
-/// The key is the tun's name and the value carries the session's
-/// identity: a tun that reconnects registers a **new** closer under
-/// the same name, and the old session's cleanup must not take the
-/// new one away with it.
-static SESSIONS: LazyLock<Mutex<HashMap<String, (SessionId, SessionCloser)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The identity of a registered tunnel session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SessionId(u64);
-
-/// The next session identity.
-static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
-
 /// The tunnel streams that are open right now.
 ///
 /// The drain waits for the count to reach zero before it closes the
 /// sessions — a session closed under a live request would fail that
 /// request, and the handover is supposed to be invisible.
 static OPEN_STREAMS: AtomicUsize = AtomicUsize::new(0);
-
-/// Register a session's closer and return its identity.
-pub(crate) fn register_session(name: &str, closer: SessionCloser) -> SessionId {
-    let id = SessionId(NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst));
-    SESSIONS
-        .lock()
-        .expect("the session registry")
-        .insert(name.to_string(), (id, closer));
-    id
-}
-
-/// Forget a session that ended on its own.
-///
-/// The identity is checked: when a tun reconnects, the **new**
-/// session's closer is under the same name, and the old session's
-/// cleanup must not take it away — the drain would then leave that
-/// live session open, and the tun would stay bound to the outgoing
-/// generation.
-pub(crate) fn unregister_session(name: &str, id: SessionId) {
-    let mut sessions = SESSIONS.lock().expect("the session registry");
-    if let Some((current, _)) = sessions.get(name)
-        && *current == id
-    {
-        sessions.remove(name);
-    }
-}
 
 /// The number of tunnel streams that are open right now.
 pub(crate) fn open_streams() -> usize {
@@ -166,17 +126,22 @@ impl Drop for StreamGuard {
 /// budget runs out is lost — the alternative is holding the whole
 /// drain open for a request that never ends.
 ///
+/// **Every** session of the generation is closed, not one per node: a
+/// node can hold several sessions, and a handover that left a Standby
+/// open would keep the tun bound to the outgoing generation
+/// (issue #291, R12).
+///
 /// Afterwards the tun reconnects, and the reconnect lands on the
 /// incoming generation: the outgoing one has stopped accepting.
-pub(crate) async fn close_sessions_for_drain(budget: Duration) {
+pub(crate) async fn close_sessions_for_drain(app: &Arc<App>, budget: Duration) {
     let deadline = Instant::now() + budget;
     while open_streams() > 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let closers: Vec<SessionCloser> = {
-        let mut sessions = SESSIONS.lock().expect("the session registry");
-        sessions.drain().map(|(_, (_, closer))| closer).collect()
-    };
+    // The closers leave the registry **before** they are called: a
+    // closer waits for the peer, and the registry must not be parked
+    // while it waits (issue #291, R7).
+    let closers: Vec<SessionCloser> = app.tun_sessions.take_all_closers();
     let count = closers.len();
     for closer in closers {
         closer();
@@ -369,6 +334,10 @@ pub(crate) async fn record_tun_error(
 /// again has none — and a successful connection is also the only thing
 /// that makes `online` true, so the two travel together (issue #285).
 pub(crate) async fn mark_tun_online(app: &App, tun_name: &str) {
+    // The write is serialised with the "offline" write of the same
+    // node, so the two cannot land in the wrong order (see
+    // `mark_tun_offline`).
+    let _guard = ONLINE_WRITE.lock().await;
     let tun_name = tun_name.to_string();
     let _ = app
         .with_db(move |conn| {
@@ -386,11 +355,32 @@ pub(crate) async fn mark_tun_offline(app: &App, tun_name: &str) {
         info!("tunnel: {tun_name} disconnected while draining — not marking it offline");
         return;
     }
+    // The write is serialised with the "online" write of the same
+    // node: a tun that reconnects while its last session ends would
+    // otherwise see the two writes land in the wrong order, and the
+    // row would say "offline" while the node carries traffic
+    // (issue #291, R13).
+    let _guard = ONLINE_WRITE.lock().await;
+    // The node may have gained a session while this one was ending —
+    // the registry is the truth about whether it is online, and the
+    // row has to agree with it.
+    if !app.tun_sessions.sessions(tun_name).is_empty() {
+        debug!("tunnel: {tun_name} has a live session again — not marking it offline");
+        return;
+    }
     let tun_name = tun_name.to_string();
     let _ = app
         .with_db(move |conn| pangolin_core::db::set_tun_online(conn, &tun_name, false))
         .await;
 }
+
+/// The lock that serialises the `tun.online` writes.
+///
+/// The flag follows the node's live sessions, and a session that
+/// registers while another one ends would otherwise write "online"
+/// and "offline" in the wrong order — the row would say "offline"
+/// while the node carries traffic (issue #291, R13).
+static ONLINE_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Mark every tun offline — the state a generation starts from.
 ///
@@ -473,12 +463,12 @@ impl crate::runtime::Service for TunnelService {
     }
 }
 
-/// Handle a single tun client: WebSocket upgrade, auth,
-/// then register the yamux session in `App::tun_sessions`.
+/// Handle a single tun client: WebSocket upgrade, auth, then the
+/// session joins the registry on `App`.
 async fn handle_client(
     app: Arc<App>,
     mut tcp_stream: tokio::net::TcpStream,
-    _client_addr: SocketAddr,
+    client_addr: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Read the WS upgrade request and validate it.
     let req = read_ws_upgrade_request(&mut tcp_stream).await?;
@@ -587,11 +577,50 @@ async fn handle_client(
         }
     }
 
+    // The diagnostics the tun reported. Both are optional, and both
+    // are cleaned again on this side: the gateway does not trust what
+    // a client says about itself, and the values end up in the
+    // operator's page and in the log (issue #291, R9).
+    let (client_pid, client_hostname) = client_metadata(
+        header_value(&req.headers, TUNNEL_PID_HEADER).and_then(|v| v.trim().parse().ok()),
+        header_value(&req.headers, TUNNEL_HOSTNAME_HEADER),
+    );
+
+    // The session joins the registry **before** the client is told
+    // the upgrade succeeded: the gateway must never answer "you are
+    // in" for a session it did not accept (issue #291, R8).
+    //
+    // The WebSocket/TCP transport can only be built once the upgrade
+    // response was written, so the record is published into the
+    // session right after (see `attach_tun_session` below).
+    let session = TunSession::new(
+        &tun_name,
+        TransportKind::Tcp,
+        client_addr,
+        client_pid,
+        client_hostname,
+    );
+    let registration = app.register_tun_session(session, None);
+
     // Now upgrade the connection to a WebSocket. We can't
     // use fastwebsockets' accept_hdr_async (callback is
     // sync; we already validated the token above so we
     // don't need a second auth step).
-    write_ws_accept_response(&mut tcp_stream, &sec_key).await?;
+    //
+    // From here on the session is registered, so every early return
+    // has to take it out again: a session without a transport would
+    // hold the node's Active slot and blackhole it — every request
+    // through that node would fail until the process restarts
+    // (issue #291).
+    //
+    // The write fails when the client is already gone. It is a
+    // narrow window — a small write to a socket whose peer vanished
+    // usually still succeeds — but the session must not outlive the
+    // handshake either way.
+    if let Err(e) = write_ws_accept_response(&mut tcp_stream, &sec_key).await {
+        forget_session(&app, &tun_name, registration.id).await;
+        return Err(e.into());
+    }
 
     // Wrap the TCP stream as a WebSocket and hand it to a
     // YamuxTunnel. The TCP stream is the underlying byte
@@ -600,35 +629,56 @@ async fn handle_client(
     let ws = WebSocket::after_handshake(tcp_stream, WsRole::Server);
     let tunnel = tunnel_over_websocket(ws, TunnelRole::Server);
 
+    // The waiter for the bridge's end-of-session notification.
+    //
+    // It is **enabled** right away, before the first await: the
+    // crate's end notification is a `notify_waiters()`, which stores
+    // no permit — a signal that arrives before the waiter waits
+    // would be lost, and the session would stay registered forever
+    // (issue #291).
+    let session_end = tunnel.session_end.clone();
+    let session_ended = session_end.notified();
+    tokio::pin!(session_ended);
+    session_ended.as_mut().enable();
+
     // The closer the drain uses to shut this session down. The
     // bridge task owns the WebSocket, and aborting it drops the
     // socket — the tun sees the end of the connection and
     // reconnects.
+    //
+    // The abort skips the bridge task's own end notification (it is
+    // the last statement of the task), so the closer has to wake the
+    // waiter itself. `notify_one` stores a permit when nobody waits
+    // yet, so the notification cannot be lost.
+    let abort = tunnel.bridge_abort.clone();
+    let session_end = tunnel.session_end.clone();
     let closer: SessionCloser = Box::new({
-        let abort = tunnel.bridge_abort.clone();
-        move || abort.abort()
+        let abort = abort.clone();
+        let session_end = session_end.clone();
+        move || {
+            abort.abort();
+            session_end.notify_one();
+        }
     });
 
-    // Register the session keyed by tun_name. Reject
-    // duplicates to avoid two tuns fighting for the same
-    // routing slot.
-    let session_end = tunnel.session_end.clone();
     let transport: Arc<dyn TunnelTransport> = Arc::new(tunnel);
-    if !app.register_tun(tun_name.clone(), transport.clone()).await {
-        warn!("tunnel: duplicate tun_name '{}' rejected", tun_name);
-        record_tun_error(
-            &app,
-            &tun_name,
-            TunErrorKind::DuplicateName,
-            "another session for this tunnel node is already registered",
-            TransportKind::Tcp,
-        )
-        .await;
+    // The transport and the closer exist now: they are published
+    // into the session the handshake registered a moment ago.
+    //
+    // A session that is closing — the drain took its closer out
+    // while the handshake was running — gets neither: the drain has
+    // already gone, and a closer published now would never be
+    // called (issue #291, R12). The transport is closed right away
+    // instead, so the tun reconnects to the incoming generation.
+    if !app.attach_tun_session(registration.id, Some(transport), Some(closer)) {
+        abort.abort();
+        session_end.notify_one();
+        forget_session(&app, &tun_name, registration.id).await;
         return Ok(());
     }
 
     mark_tun_online(&app, &tun_name).await;
-    let session_id = register_session(&tun_name, closer);
+    log_session_registered(&registration.session, registration.is_active);
     // The transport is named in the log so the operator can tell a
     // QUIC session from a fallback session that silently happened.
     info!(
@@ -644,21 +694,68 @@ async fn handle_client(
     // tun dropped the connection). Until then, this
     // per-conn task stays alive and the registry entry
     // is reachable from the proxy hot path.
-    session_end.notified().await;
+    session_ended.await;
 
-    // Cleanup on disconnect — but only if this session is still the
-    // registered one. A tun that reconnected (possibly on the other
-    // transport) must not be unregistered by the old session's
-    // cleanup.
-    unregister_session(&tun_name, session_id);
-    if app.unregister_tun_if(&tun_name, &transport).await {
-        mark_tun_offline(&app, &tun_name).await;
-        info!("tun {} disconnected", tun_name);
+    // The session ends.
+    forget_session(&app, &tun_name, registration.id).await;
+    Ok(())
+}
+
+/// The value of a header of the upgrade request, matched by name.
+///
+/// The name is matched case-insensitively: HTTP header names are
+/// case-insensitive, and the tun writes the canonical spelling.
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// The diagnostics a tun reported about itself.
+///
+/// Both are optional: a host that cannot name itself still makes a
+/// tunnel. The hostname is cleaned **again** here — only
+/// `[A-Za-z0-9._-]` survives and the result is cut at 64 characters —
+/// because the gateway does not trust what a client says about
+/// itself and the value ends up in the operator's page (issue #291,
+/// R9).
+pub(crate) fn client_metadata(
+    pid: Option<u32>,
+    hostname: Option<&str>,
+) -> (Option<u32>, Option<String>) {
+    let hostname = hostname
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(pangolin_tun::sanitize_hostname);
+    (pid, hostname)
+}
+
+/// Take a session out of the registry and report what it meant for
+/// the node.
+///
+/// The removal is **by id**: a tun that reconnected (possibly on the
+/// other transport) must not be unregistered by the old session's
+/// cleanup, and a Standby takes over when the Active session is the
+/// one that died (issue #291, R5, R6).
+pub(crate) async fn forget_session(
+    app: &Arc<App>,
+    tun_name: &str,
+    id: u64,
+) -> Option<pangolin_core::Removal> {
+    let removal = app.remove_tun_session(id)?;
+    log_session_disconnected(&removal.session);
+    if let Some(promoted) = removal.promoted.as_ref() {
+        log_session_failover(&removal.session, promoted);
+        log_session_selected(promoted);
+    }
+    if removal.node_offline {
+        mark_tun_offline(app, tun_name).await;
         app.add_event(pangolin_core::EventType::TunDisconnected {
-            name: tun_name.clone(),
+            name: tun_name.to_string(),
         });
     }
-    Ok(())
+    Some(removal)
 }
 
 /// Check the tun's protocol version against the gateway's.
@@ -725,6 +822,86 @@ mod tests {
     use pangolin_core::types::Tun;
     use pangolin_tun::{SessionOutcome, TransportSelector, TunSettings, TunnelClient};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The lock the tests that read or write the process-global drain
+    /// flag take.
+    ///
+    /// The flag decides whether a tun that goes offline may be written
+    /// as "offline" (issue #285), so a test that leaves it set would
+    /// decide the outcome of every test that runs after it.
+    fn drain_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        &LOCK
+    }
+
+    /// The QUIC transport registers its sessions the way the
+    /// WebSocket/TCP transport does: the first session of a node is
+    /// the Active one and a second session under the same name is a
+    /// Standby (issue #291, R19).
+    #[tokio::test]
+    async fn a_second_quic_session_under_the_same_name_becomes_a_standby() {
+        let (dir, app) = test_app().await;
+        seed_tun(&app, "office-quic-two", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let service =
+            quic::QuicService::new(addr.parse().expect("socket addr"), dir.path().join("certs"));
+        let ctx = crate::runtime::ServiceContext::new(app.clone(), shutdown.clone());
+        tokio::spawn(async move {
+            let _ = crate::runtime::Service::run(&service, ctx).await;
+        });
+        wait_until_udp_bound(&addr).await;
+
+        let first = tun_client(
+            dir.path(),
+            &addr,
+            "office-quic-two",
+            "the-right-token",
+            false,
+        );
+        let first = tokio::spawn(async move { first.connect_once().await });
+        let ids = wait_for_session_count(&app, "office-quic-two", 1).await;
+        let first_id = ids[0];
+
+        let second = tun_client(
+            dir.path(),
+            &addr,
+            "office-quic-two",
+            "the-right-token",
+            false,
+        );
+        let second = tokio::spawn(async move { second.connect_once().await });
+        let ids = wait_for_session_count(&app, "office-quic-two", 2).await;
+        let second_id = ids
+            .iter()
+            .copied()
+            .find(|id| *id != first_id)
+            .expect("the second session has its own identity");
+
+        let sessions = app.tun_sessions.sessions("office-quic-two");
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(
+            sessions[0].id, first_id,
+            "the first session is the active one"
+        );
+        assert_eq!(sessions[1].id, second_id);
+        assert_eq!(sessions[0].transport, TransportKind::Quic);
+        assert_eq!(
+            app.tun_sessions
+                .active_session("office-quic-two")
+                .map(|s| s.id),
+            Some(first_id)
+        );
+        // The second session is not a failure.
+        assert_eq!(
+            read_tun(&app, "office-quic-two").await.last_error_kind,
+            None
+        );
+
+        first.abort();
+        second.abort();
+        shutdown.cancel();
+    }
 
     /// A gateway behind a throwaway database.
     async fn test_app() -> (tempfile::TempDir, Arc<App>) {
@@ -948,12 +1125,144 @@ mod tests {
         shutdown.cancel();
     }
 
+    /// A raw tunnel client that owns its socket.
+    ///
+    /// The published tun client keeps a background task alive when
+    /// the caller drops it, so a test that has to **end** a session
+    /// cannot use it: this client owns the socket, and dropping it
+    /// closes the connection — which is what the gateway sees when a
+    /// tun disconnects.
+    struct RawTunnelClient {
+        /// The socket. It is never read — it is **held**: dropping
+        /// the client is what ends the session.
+        #[allow(dead_code)]
+        stream: tokio::net::TcpStream,
+    }
+
+    impl RawTunnelClient {
+        /// Connect and complete the upgrade handshake.
+        ///
+        /// The client reports the diagnostics the tun reports — its
+        /// process id and its host name — so the gateway has
+        /// something to record.
+        async fn connect(
+            addr: &str,
+            name: &str,
+            token: &str,
+            pid: Option<u32>,
+            hostname: Option<&str>,
+        ) -> Self {
+            let mut stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect to the tunnel listener");
+            let mut request = format!(
+                "GET /tunnel?name={name} HTTP/1.1\r\nHost: {addr}\r\n\
+                 Authorization: Bearer {token}\r\n\
+                 {TUNNEL_VERSION_HEADER}: {TUNNEL_PROTOCOL_VERSION}\r\n"
+            );
+            if let Some(pid) = pid {
+                request.push_str(&format!("{TUNNEL_PID_HEADER}: {pid}\r\n"));
+            }
+            if let Some(hostname) = hostname {
+                request.push_str(&format!("{TUNNEL_HOSTNAME_HEADER}: {hostname}\r\n"));
+            }
+            request.push_str(
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            );
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .expect("write the upgrade request");
+
+            // The gateway answers with the 101 and then starts
+            // speaking the WebSocket frame protocol; the handshake is
+            // over at the end of the response head.
+            let mut head = Vec::new();
+            loop {
+                let mut chunk = [0u8; 512];
+                let n = stream.read(&mut chunk).await.expect("read the answer");
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..n]);
+                if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&head);
+            assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+            Self { stream }
+        }
+    }
+
+    /// Send an upgrade request and then reset the connection.
+    ///
+    /// A reset (rather than a close) makes the gateway's write of the
+    /// upgrade response fail — the path a client that vanishes
+    /// mid-handshake takes.
+    async fn reset_after_upgrade_request(addr: &str, name: &str, token: &str) {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to the tunnel listener");
+        let request = format!(
+            "GET /tunnel?name={name} HTTP/1.1\r\nHost: {addr}\r\n\
+             Authorization: Bearer {token}\r\n\
+             {TUNNEL_VERSION_HEADER}: {TUNNEL_PROTOCOL_VERSION}\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write the request");
+        // `SO_LINGER` with a zero timeout turns the close into a
+        // reset.
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        let rc = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&stream),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&linger as *const libc::linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "SO_LINGER");
+        drop(stream);
+    }
+
+    /// Wait until the node holds exactly `count` sessions.
+    ///
+    /// The registry is process-local and the handshake is
+    /// asynchronous, so the test waits for the state it expects
+    /// instead of assuming it. The count is **exact**: a test that
+    /// waits for one session left has to see the count fall to one,
+    /// not merely stay at two.
+    async fn wait_for_session_count(app: &App, name: &str, count: usize) -> Vec<u64> {
+        for _ in 0..500 {
+            let sessions = app.tun_sessions.sessions(name);
+            if sessions.len() == count {
+                return sessions.into_iter().map(|session| session.id).collect();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "the tunnel node {name} never held {count} session(s) — it holds {}",
+            app.tun_sessions.sessions(name).len()
+        );
+    }
+
     /// A second session under a name that is already registered is
-    /// refused, the row says so, and the live session stays online
-    /// (issue #285, R4).
+    /// **not** refused any more: the node holds both, the first one
+    /// stays the Active session and the second one is a Standby
+    /// (issue #291, R2, R4).
     #[tokio::test]
-    async fn a_duplicate_name_is_recorded_and_the_live_session_stays_online() {
-        let (dir, app) = test_app().await;
+    async fn a_second_session_under_the_same_name_becomes_a_standby() {
+        let (_dir, app) = test_app().await;
         seed_tun(&app, "office-dup", "the-right-token").await;
         let addr = format!("127.0.0.1:{}", free_port());
         let shutdown = tokio_util::sync::CancellationToken::new();
@@ -965,32 +1274,362 @@ mod tests {
         });
         wait_until_tcp_bound(&addr).await;
 
-        let first = tun_client(dir.path(), &addr, "office-dup", "the-right-token", true);
-        let first = tokio::spawn(async move { first.connect_once().await });
-        let mut online = false;
-        for _ in 0..300 {
-            if read_tun(&app, "office-dup").await.online {
-                online = true;
+        let first =
+            RawTunnelClient::connect(&addr, "office-dup", "the-right-token", None, None).await;
+        let ids = wait_for_session_count(&app, "office-dup", 1).await;
+        let first_id = ids[0];
+
+        // The second connection under the same name is a Standby — the
+        // gateway does not refuse it any more.
+        let second =
+            RawTunnelClient::connect(&addr, "office-dup", "the-right-token", None, None).await;
+        let ids = wait_for_session_count(&app, "office-dup", 2).await;
+        let second_id = ids
+            .iter()
+            .copied()
+            .find(|id| *id != first_id)
+            .expect("the second session has its own identity");
+
+        let sessions = app.tun_sessions.sessions("office-dup");
+        assert_eq!(sessions.len(), 2);
+        // The Active session is the first one: a session that arrives
+        // late does not take the traffic away (issue #291, R4).
+        assert_eq!(sessions[0].id, first_id);
+        assert_eq!(sessions[1].id, second_id);
+        assert_eq!(
+            app.tun_sessions.active_session("office-dup").map(|s| s.id),
+            Some(first_id)
+        );
+
+        // The second session is not a failure: the row carries no
+        // error and the node is online (issue #291, R2).
+        let row = read_tun(&app, "office-dup").await;
+        assert_eq!(row.last_error_kind, None);
+        assert!(row.online);
+        drop(first);
+        drop(second);
+        shutdown.cancel();
+    }
+
+    /// Closing a WebSocket session takes it out of the registry.
+    ///
+    /// The closer aborts the tunnel's bridge task, and the abort
+    /// skips the end-of-session notification that task would have
+    /// fired itself — so the closer has to wake the waiter. Without
+    /// that, the session stayed registered forever: the operator's
+    /// "disconnect" left a session that could no longer carry
+    /// traffic, and the node was blackholed (issue #291).
+    #[tokio::test]
+    async fn closing_a_websocket_session_takes_it_out_of_the_registry() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-close", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = app.clone();
+        let listen = addr.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel_server(server, &listen, stop).await;
+        });
+        wait_until_tcp_bound(&addr).await;
+
+        let client =
+            RawTunnelClient::connect(&addr, "office-close", "the-right-token", None, None).await;
+        let ids = wait_for_session_count(&app, "office-close", 1).await;
+        let id = ids[0];
+
+        // The operator disconnects the session.
+        let closer = app
+            .tun_sessions
+            .take_closer(id)
+            .expect("the closer is there");
+        closer();
+
+        // The session leaves the registry — the node is free again.
+        wait_for_session_count(&app, "office-close", 0).await;
+        assert!(app.tun_sessions.active_session("office-close").is_none());
+
+        drop(client);
+        shutdown.cancel();
+    }
+
+    /// A client that vanishes mid-handshake leaves no session behind
+    /// (issue #291).
+    ///
+    /// The session is registered **before** the upgrade response is
+    /// written, so the handshake has to take it out again when it
+    /// does not get that far — a session with no transport and no
+    /// closer would hold the node's Active slot and blackhole it
+    /// until the process restarts.
+    #[tokio::test]
+    async fn a_client_that_vanishes_mid_handshake_leaves_no_session_behind() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-reset", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = app.clone();
+        let listen = addr.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel_server(server, &listen, stop).await;
+        });
+        wait_until_tcp_bound(&addr).await;
+
+        // The client sends the upgrade request and then resets the
+        // connection: the gateway's write of the upgrade response
+        // fails, which is the path this test needs.
+        reset_after_upgrade_request(&addr, "office-reset", "the-right-token").await;
+
+        // No session is left behind.
+        wait_for_session_count(&app, "office-reset", 0).await;
+        assert!(app.tun_sessions.active_session("office-reset").is_none());
+
+        shutdown.cancel();
+    }
+
+    /// The Active session dies: a Standby takes over and the node
+    /// stays online (issue #291, R5, R13).
+    #[tokio::test]
+    async fn the_active_session_fails_over_to_the_standby() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-failover", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = app.clone();
+        let listen = addr.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel_server(server, &listen, stop).await;
+        });
+        wait_until_tcp_bound(&addr).await;
+
+        let first =
+            RawTunnelClient::connect(&addr, "office-failover", "the-right-token", None, None).await;
+        let ids = wait_for_session_count(&app, "office-failover", 1).await;
+        let first_id = ids[0];
+
+        let second =
+            RawTunnelClient::connect(&addr, "office-failover", "the-right-token", None, None).await;
+        let ids = wait_for_session_count(&app, "office-failover", 2).await;
+        let second_id = ids
+            .iter()
+            .copied()
+            .find(|id| *id != first_id)
+            .expect("the second session has its own identity");
+
+        // The Active session dies: the socket is closed.
+        drop(first);
+        let ids = wait_for_session_count(&app, "office-failover", 1).await;
+        assert_eq!(ids, vec![second_id], "the standby is left");
+
+        // The standby took over, and the node is still online: it
+        // holds a live session (issue #291, R5, R13).
+        assert_eq!(
+            app.tun_sessions
+                .active_session("office-failover")
+                .map(|s| s.id),
+            Some(second_id),
+            "the standby took over"
+        );
+        assert!(read_tun(&app, "office-failover").await.online);
+
+        // The late cleanup of the dead session must not take the
+        // takeover back (issue #291, R6): the node keeps its session
+        // and stays online.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(app.tun_sessions.sessions("office-failover").len(), 1);
+        assert_eq!(
+            app.tun_sessions
+                .active_session("office-failover")
+                .map(|s| s.id),
+            Some(second_id)
+        );
+        assert!(read_tun(&app, "office-failover").await.online);
+
+        drop(second);
+        shutdown.cancel();
+    }
+
+    /// The last session of a node ends: the node is offline
+    /// (issue #291, R13).
+    ///
+    /// The drain flag is process-global, so the test takes the lock
+    /// the other tests that read it take — and clears the flag, so a
+    /// test that ran before it cannot decide the outcome.
+    #[tokio::test]
+    async fn the_last_session_ending_takes_the_node_offline() {
+        let _guard = drain_test_lock().lock().await;
+        crate::runtime::set_draining(false);
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-last", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = app.clone();
+        let listen = addr.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel_server(server, &listen, stop).await;
+        });
+        wait_until_tcp_bound(&addr).await;
+
+        let only =
+            RawTunnelClient::connect(&addr, "office-last", "the-right-token", None, None).await;
+        wait_for_session_count(&app, "office-last", 1).await;
+        assert!(read_tun(&app, "office-last").await.online);
+
+        drop(only);
+        for _ in 0..500 {
+            if !read_tun(&app, "office-last").await.online {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(online, "the first session never registered");
+        let row = read_tun(&app, "office-last").await;
+        assert!(
+            !row.online,
+            "the node is offline once its last session ended"
+        );
+        assert!(app.tun_sessions.sessions("office-last").is_empty());
+        shutdown.cancel();
+    }
 
-        // The published client authenticates and is then dropped by the
-        // gateway, so it reports a session that ended — what matters is
-        // that it does end, and what the row says about it.
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            tun_client(dir.path(), &addr, "office-dup", "the-right-token", true).connect_once(),
+    /// The gateway records the diagnostics the tun reported — its
+    /// process id and its host name — and the address it saw the
+    /// session come from (issue #291, R9, R10).
+    #[tokio::test]
+    async fn the_session_records_the_diagnostics_the_tun_reported() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-meta", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = app.clone();
+        let listen = addr.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel_server(server, &listen, stop).await;
+        });
+        wait_until_tcp_bound(&addr).await;
+
+        let client = RawTunnelClient::connect(
+            &addr,
+            "office-meta",
+            "the-right-token",
+            Some(4242),
+            Some("office.example.com"),
         )
-        .await
-        .expect("the duplicate session ends");
+        .await;
+        wait_for_session_count(&app, "office-meta", 1).await;
 
-        let row = read_tun(&app, "office-dup").await;
-        assert_eq!(row.last_error_kind.as_deref(), Some("duplicate_name"));
-        assert!(row.online, "the registered session is still the live one");
-        first.abort();
+        let session = app
+            .tun_sessions
+            .sessions("office-meta")
+            .into_iter()
+            .next()
+            .expect("the session is registered");
+        assert_eq!(session.client_pid, Some(4242));
+        assert_eq!(
+            session.client_hostname.as_deref(),
+            Some("office.example.com")
+        );
+        // The remote address is the one the gateway accepted — the
+        // client is on the loopback interface.
+        assert!(session.remote.ip().is_loopback(), "{:?}", session.remote);
+
+        drop(client);
+        shutdown.cancel();
+    }
+
+    /// A host name the tun reported is cleaned by the gateway: only
+    /// `[A-Za-z0-9._-]` survives, and the result is cut at 64
+    /// characters (issue #291, R9).
+    #[tokio::test]
+    async fn a_reported_host_name_is_cleaned_by_the_gateway() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-dirty", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = app.clone();
+        let listen = addr.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel_server(server, &listen, stop).await;
+        });
+        wait_until_tcp_bound(&addr).await;
+
+        let long = "a".repeat(200);
+        let client = RawTunnelClient::connect(
+            &addr,
+            "office-dirty",
+            "the-right-token",
+            None,
+            Some(&format!("bad/host name {}", long)),
+        )
+        .await;
+        wait_for_session_count(&app, "office-dirty", 1).await;
+
+        let session = app
+            .tun_sessions
+            .sessions("office-dirty")
+            .into_iter()
+            .next()
+            .expect("the session is registered");
+        let hostname = session
+            .client_hostname
+            .as_deref()
+            .expect("the host name survived the cleaning");
+        assert!(hostname.len() <= 64, "{hostname}");
+        assert!(
+            hostname
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+            "{hostname}"
+        );
+        assert!(hostname.starts_with("badhostname"), "{hostname}");
+
+        drop(client);
+        shutdown.cancel();
+    }
+
+    /// A connection the gateway refuses never carries a success
+    /// answer: the client sees an HTTP error, never the `101` that
+    /// says "the tunnel is up" (issue #291, R8).
+    #[tokio::test]
+    async fn a_refused_connection_never_answers_with_a_success() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-refused", "the-right-token").await;
+        let addr = format!("127.0.0.1:{}", free_port());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = app.clone();
+        let listen = addr.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = start_tunnel_server(server, &listen, stop).await;
+        });
+        wait_until_tcp_bound(&addr).await;
+
+        // The token does not match: the gateway refuses the session.
+        let mut stream = tokio::net::TcpStream::connect(&addr)
+            .await
+            .expect("connect");
+        let request = format!(
+            "GET /tunnel?name=office-refused HTTP/1.1\r\nHost: {addr}\r\n\
+             Authorization: Bearer the-wrong-token\r\n\
+             {TUNNEL_VERSION_HEADER}: {TUNNEL_PROTOCOL_VERSION}\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+        assert!(
+            !answer.contains("101 Switching Protocols"),
+            "a refused connection must not carry the success answer: {answer}"
+        );
+        // And no session was registered for it.
+        assert!(app.tun_sessions.sessions("office-refused").is_empty());
+
         shutdown.cancel();
     }
 
@@ -1208,8 +1847,13 @@ mod tests {
     /// A draining generation hands its sessions to the incoming one, so
     /// it must not write "offline" over the incoming generation's
     /// "online" (issue #285, R11).
+    ///
+    /// The drain flag is process-global, so the test takes the lock
+    /// the other tests that read it take: without it, this test would
+    /// decide the outcome of every test that runs after it.
     #[tokio::test]
     async fn draining_generation_does_not_mark_a_tun_offline() {
+        let _guard = drain_test_lock().lock().await;
         let (_dir, app) = test_app().await;
         seed_tun(&app, "office-draining", "the-right-token").await;
         app.with_db_res(|db| pangolin_core::db::set_tun_online(db, "office-draining", true))
@@ -1220,5 +1864,6 @@ mod tests {
         mark_tun_offline(&app, "office-draining").await;
 
         assert!(read_tun(&app, "office-draining").await.online);
+        crate::runtime::set_draining(false);
     }
 }

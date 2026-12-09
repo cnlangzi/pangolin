@@ -34,6 +34,7 @@ fragments, not JSON.
 | `GET` | `/api/cache/card` | `text/html` fragment | the polled edge-cache card of the dashboard |
 | `GET` | `/api/logs/bots/summary` | `text/html` fragment | the polled summary region of the crawler-log page |
 | `GET` | `/api/logs/referers/summary` | `text/html` fragment | the polled summary region of the referer-log page |
+| `GET` | `/api/tun/sessions` | `text/html` fragment | the live tunnel sessions of every node, grouped by node; the `/tun` page polls it |
 
 ## Mutations
 
@@ -50,6 +51,8 @@ redirect.
 | `DELETE` | `/api/dns/{name}` | `200`, `text/html`, empty body | delete the DNS provider and clear the domains that referenced it |
 | `DELETE` | `/api/ratelimit/rules` | `200`, `text/html`, empty body | delete one IP rule; `scope`, `kind` and `cidr` are in the query string |
 | `POST` | `/api/domains/{domain}/edit` | `302` to `/domains` | update a domain — the edit form posts here |
+| `POST` | `/api/tun/{name}/sessions/{id}/activate` | `200`, `text/html` fragment | make the session the tunnel node's **Active** session; the answer is the refreshed sessions fragment |
+| `POST` | `/api/tun/{name}/sessions/{id}/disconnect` | `200`, `text/html` fragment | close the session; the answer is the refreshed sessions fragment |
 
 ## JSON
 
@@ -72,6 +75,26 @@ carries every entry that arrives.
 | `GET` | `/api/logs/stream` | `text/event-stream` | the access log |
 | `GET` | `/api/logs/bots/stream` | `text/event-stream` | the crawler log |
 | `GET` | `/api/logs/referers/stream` | `text/event-stream` | the referer log |
+
+## The tunnel sessions
+
+A tunnel **node** (`tun.name`) can hold several live **sessions** at
+once; exactly one of them is the **Active** session and carries the
+traffic, the others are Standby. The two `POST` endpoints above act
+on one session of one node.
+
+The server decides, not the page: the request carries the node and
+the session, and the gateway checks that the node exists, that the
+session exists and that it is usable. A session that has ended in the
+meantime is answered with `400` and a short message — never a panic,
+and never a change to the Active session.
+
+Disconnecting the Active session goes through the same failover a
+natural disconnect does: a Standby takes the traffic over. The tunnel
+client reconnects on its own and comes back as a Standby.
+
+See [the tunnel design](../design/tunnel.md) for the registry and the
+failover rules.
 
 ## What is not here
 
