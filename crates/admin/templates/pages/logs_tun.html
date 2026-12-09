@@ -126,7 +126,11 @@
         + "." + pad(d.getMilliseconds(), 3);
     } catch (e) { return iso; }
   }
+  // The duration of a row that has none — a lifecycle event, a
+  // handshake failure — is "—", not "0 ms": the row has no duration
+  // to report, and a zero would read as "it took no time".
   function formatDuration(ms) {
+    if (ms === null || ms === undefined) return "—";
     const n = Number(ms) || 0;
     if (n < 1000) return n + " ms";
     return (n / 1000).toFixed(2) + " s";
@@ -164,7 +168,12 @@
     // so the cell says so instead of showing empty fields.
     let requestHtml;
     if (e.method || e.path) {
-      const statusHtml = '<span class="font-semibold tabular-nums ' + statusClass(e.status) + '">' + escapeHtml(String(e.status)) + '</span>';
+      // A status of 0 means "nothing was written" — the connection
+      // died before the answer. It is not a status code, so the cell
+      // says so instead of showing a badge for it.
+      const statusHtml = e.status
+        ? '<span class="font-semibold tabular-nums ' + statusClass(e.status) + '">' + escapeHtml(String(e.status)) + '</span>'
+        : '<span class="text-slate-400 dark:text-slate-500 font-sans">—</span>';
       const methodHtml = '<span class="font-semibold ' + methodClass(e.method) + '">' + escapeHtml(e.method) + '</span>';
       const pathHtml = '<span class="truncate font-mono text-slate-700 dark:text-slate-200" title="' + escapeHtml(e.path) + '">' + escapeHtml(e.path) + '</span>';
       requestHtml = '<td class="px-4 py-2 align-top">' +
@@ -241,8 +250,8 @@
     es.onmessage = function(ev) {
       // Each `data:` frame is one JSON tun log entry. The SSE comment
       // frames (`: replay: done`, `: lagged N events`, `: closed`)
-      // are delivered too — they do not parse as JSON, so they fall
-      // through here.
+      // never reach this handler — a comment-only frame dispatches no
+      // event at all — so the parse below only ever sees entries.
       let entry = null;
       try { entry = JSON.parse(ev.data); } catch (e) { return; }
       if (!entry || typeof entry !== "object") return;
