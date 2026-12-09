@@ -54,15 +54,16 @@ use pingora_core::prelude::*;
 
 use pangolin_core::proxy::{HttpRequest, HttpResponse};
 
+use pangolin_core::tun_log::error_kind;
 use pangolin_core::{
-    BackendTarget, HeaderPolicy, ProxyCtx, Scheme, apply_proxy_policy, parse_backend_to_target,
-    serve_file_target,
+    BackendTarget, HeaderPolicy, ProxyCtx, Scheme, TunLogEntry, TunLogKind, apply_proxy_policy,
+    parse_backend_to_target, serve_file_target,
 };
 
 use crate::App;
 use crate::backend_resolver::BackendResolver;
 use crate::cache::{self, EdgeCache};
-use crate::tunnel::connector::{TunnelConnector, tunnel_group_key};
+use crate::tunnel::connector::{TunnelConnector, tun_error_kind, tunnel_group_key};
 
 /// Longest `Referer` header value the gateway will look at.
 ///
@@ -220,6 +221,14 @@ pub struct RequestState {
     /// read by the access log — the operator sees which requests the
     /// cache answered (issue #259).
     pub cache_hit: bool,
+    /// Whether the tun log already carries this request's failure row
+    /// (issue #293).
+    ///
+    /// The `logging` hook is pingora's single end-of-request hook, so
+    /// one request ends there once — but the flag makes "at most one
+    /// failure row per request" a property of the state rather than a
+    /// property of pingora's call graph.
+    pub tun_error_logged: bool,
 }
 
 impl Default for RequestState {
@@ -249,6 +258,7 @@ impl Default for RequestState {
             entry: None,
             cache_enabled: false,
             cache_hit: false,
+            tun_error_logged: false,
         }
     }
 }
@@ -917,6 +927,12 @@ impl ProxyHttp for AppProxy {
                 "WS upgrade: refused on file:// backend for {} (no host:port to dial)",
                 host
             );
+            record_tun_refusal(
+                &self.app,
+                ctx,
+                400,
+                "a WebSocket upgrade cannot be relayed to a file:// backend through a tunnel",
+            );
             let _ = session.respond_error(400).await;
             return Ok(true);
         }
@@ -937,6 +953,12 @@ impl ProxyHttp for AppProxy {
                     "tunnel: refused a file:// backend for {} — the tunnel relays \
                      bytes to a host:port and cannot serve a local file",
                     host
+                );
+                record_tun_refusal(
+                    &self.app,
+                    ctx,
+                    501,
+                    "a file:// backend cannot be served through a tunnel",
                 );
                 let _ = session.respond_error(501).await;
                 return Ok(true);
@@ -1304,11 +1326,94 @@ impl ProxyHttp for AppProxy {
     async fn logging(
         &self,
         session: &mut Session,
-        _e: Option<&pingora::Error>,
+        e: Option<&pingora::Error>,
         ctx: &mut Self::CTX,
     ) {
         self.app.traffic.on_finish(traffic_sample(session, ctx));
+        // The tun log's failure row (issue #293).
+        //
+        // The hook is where the error, the session and the request
+        // state meet: the connector has no session, and the error
+        // alone carries no method, path or client address. The
+        // request fields come from the access-log entry when
+        // `response_filter` already ran (the entry took ownership of
+        // the request's strings), and from the request state
+        // otherwise — the same arrangement the traffic sample uses.
+        if let Some(e) = e
+            && !ctx.tun_name.is_empty()
+            && !ctx.tun_error_logged
+        {
+            ctx.tun_error_logged = true;
+            record_tun_error_row(&self.app, session, ctx, e);
+        }
     }
+}
+
+/// Record the failure of a tun request in the tun log (issue #293).
+///
+/// The classification is the error's own type — the connector builds
+/// its errors with `ErrorType::new_code(kind, 0)`, so the kind rides
+/// along with the error (see `tunnel::connector::tun_error`).
+/// Anything the gateway cannot classify is an `upstream_error`.
+///
+/// The reason is the error's **context**: `pingora_error::Error`
+/// exposes it as a public field, so this is the text the connector
+/// wrote — not a line parsed back out of a rendered message.
+fn record_tun_error_row(app: &Arc<App>, session: &Session, ctx: &RequestState, e: &pingora::Error) {
+    let (method, path, host, client_ip) = match ctx.entry.as_ref() {
+        Some(entry) => (
+            Some(entry.method.clone()),
+            Some(entry.path.clone()),
+            Some(entry.host.clone()),
+            Some(entry.client_ip.clone()),
+        ),
+        None => (
+            Some(ctx.method.clone()),
+            Some(ctx.path.clone()),
+            Some(ctx.host.clone()),
+            Some(ctx.log_client_ip.clone()),
+        ),
+    };
+    app.push_tun_log(TunLogEntry {
+        target: tun_target(ctx),
+        method,
+        path,
+        host,
+        // The status the **client** was answered with — the 502
+        // pingora wrote, not the upstream's. Zero when nothing was
+        // written (the connection died before the answer).
+        status: Some(
+            session
+                .response_written()
+                .map(|h| h.status.as_u16())
+                .unwrap_or(0),
+        ),
+        duration_ms: Some(ctx.start.elapsed().as_millis() as u64),
+        client_ip,
+        error_kind: Some(tun_error_kind(e.etype().as_str()).to_string()),
+        error: error_reason(e),
+        ..TunLogEntry::new(TunLogKind::Error, ctx.tun_name.clone())
+    });
+}
+
+/// The reason the gateway wrote, found on the innermost error of the
+/// chain.
+///
+/// `pingora_error::Error` exposes its context as a public field, so
+/// the reason is the text the connector wrote — but pingora wraps an
+/// error that happens *after* the connection with
+/// `more_context("Peer: …")`, and that wrapper moves the original
+/// text into the **cause**. The innermost error is the one the
+/// gateway built, so its context is the reason.
+fn error_reason(e: &pingora::Error) -> Option<String> {
+    let mut current = e;
+    while let Some(cause) = current.cause.as_deref() {
+        let Some(inner) = cause.downcast_ref::<pingora::Error>() else {
+            break;
+        };
+        current = inner;
+    }
+    current.context.as_ref().map(|c| c.as_str().to_string())
 }
 
 /// The traffic class of a request.
@@ -2064,12 +2169,80 @@ fn record_access_log(
     if let Some(hit) = ctx.referer_hit.as_ref() {
         app.push_referer_log(&entry, hit);
     }
+    // The tun fan-out sits between the two: it borrows the entry too,
+    // and it has to run before `push_access_log_verified` consumes it
+    // (issue #293).
+    record_tun_request(app, ctx, &entry);
     // The verified bot identity travels with the request: the
     // crawler was verified **once**, in `request_filter`, so the bot
     // side-channel does not verify it again (issue #253).
     let bot = ctx.bot.take();
     ctx.entry = Some(entry.clone());
     app.push_access_log_verified(entry, bot);
+}
+
+/// Record the request in the tun log (issue #293).
+///
+/// A request that went to a tun backend belongs in the tun log as
+/// well: the operator's question about a tunnel is "what did it
+/// carry?", and the access log alone cannot answer it — it does not
+/// say which tun carried the request.
+///
+/// A request the **edge cache** answered is not a tun row: it never
+/// touched the tunnel. A cache that was asked and answered by the
+/// origin (`cache_hit == Some(false)`) is a tun row — the request
+/// did travel the tunnel.
+fn record_tun_request(app: &Arc<App>, ctx: &RequestState, entry: &pangolin_core::AccessLogEntry) {
+    if ctx.tun_name.is_empty() {
+        return;
+    }
+    if ctx.cache_enabled && ctx.cache_hit {
+        return;
+    }
+    app.push_tun_log(TunLogEntry {
+        target: tun_target(ctx),
+        method: Some(entry.method.clone()),
+        path: Some(entry.path.clone()),
+        host: Some(entry.host.clone()),
+        status: Some(entry.status),
+        duration_ms: Some(entry.duration_ms),
+        client_ip: Some(entry.client_ip.clone()),
+        ..TunLogEntry::new(TunLogKind::Request, ctx.tun_name.clone())
+    });
+}
+
+/// The `host:port` the request was headed for.
+///
+/// `None` for a `file://` backend: there is no authority to dial, and
+/// the tun log's `target` is the address the tunnel was asked to
+/// reach.
+fn tun_target(ctx: &RequestState) -> Option<String> {
+    match ctx.target.as_deref() {
+        Some(target) if !target.is_file() => Some(target.authority()),
+        _ => None,
+    }
+}
+
+/// Record a tun-specific refusal in the tun log (issue #293).
+///
+/// The gateway refuses two tun requests itself: a `file://` backend
+/// behind a tun (501) and a WebSocket upgrade over such a backend
+/// (400). Neither reaches pingora's upstream path, so neither shows
+/// up in the `logging` hook — the row is written at the refusal
+/// itself, with the request fields the refusal had at hand.
+fn record_tun_refusal(app: &Arc<App>, ctx: &RequestState, status: u16, reason: &str) {
+    app.push_tun_log(TunLogEntry {
+        target: tun_target(ctx),
+        method: Some(ctx.method.clone()),
+        path: Some(ctx.path.clone()),
+        host: Some(ctx.host.clone()),
+        status: Some(status),
+        duration_ms: Some(ctx.start.elapsed().as_millis() as u64),
+        client_ip: Some(ctx.log_client_ip.clone()),
+        error_kind: Some(error_kind::UNSUPPORTED_BACKEND.to_string()),
+        error: Some(reason.to_string()),
+        ..TunLogEntry::new(TunLogKind::Error, ctx.tun_name.clone())
+    });
 }
 
 /// Build a [`pangolin_core::TrafficSample`] for the side-channel.
@@ -2867,5 +3040,129 @@ mod tests {
         let mut header = RequestHeader::build("GET", b"/\xff", None).unwrap();
         prepend_base_path(&mut header, "/apis").unwrap();
         assert_eq!(header.raw_path(), b"/\xff");
+    }
+
+    // ── The tun log (issue #293) ────────────────────────────────────────
+
+    /// A request state as `request_filter` leaves it for a tun
+    /// backend.
+    fn tun_request_state() -> RequestState {
+        RequestState {
+            method: "GET".into(),
+            path: "/api/widgets".into(),
+            host: "widgets.example.com".into(),
+            backend: "tun:office".into(),
+            log_client_ip: "203.0.113.42".into(),
+            tun_name: "office".into(),
+            target: Some(Arc::new(BackendTarget::Http {
+                host: "10.0.0.7".into(),
+                port: 8080,
+                base_path: String::new(),
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// A request that went through a tun is in the tun log (issue
+    /// #293) — with the tun's name and the backend it was dialled
+    /// for.
+    #[tokio::test]
+    async fn a_tun_request_produces_a_tun_log_row() {
+        let (app, _dir) = gateway_with_site("http://127.0.0.1:8080").await;
+        let mut ctx = tun_request_state();
+
+        record_access_log(&app, &mut ctx, 200, Some("curl/8.0"));
+
+        let rows = app.recent_tun_log();
+        assert_eq!(rows.len(), 1, "the tun request must leave one row");
+        let row = &rows[0];
+        assert_eq!(row.kind, pangolin_core::TunLogKind::Request);
+        assert_eq!(row.tun, "office");
+        assert_eq!(row.target.as_deref(), Some("10.0.0.7:8080"));
+        assert_eq!(row.method.as_deref(), Some("GET"));
+        assert_eq!(row.path.as_deref(), Some("/api/widgets"));
+        assert_eq!(row.host.as_deref(), Some("widgets.example.com"));
+        assert_eq!(row.status, Some(200));
+        assert_eq!(row.client_ip.as_deref(), Some("203.0.113.42"));
+    }
+
+    /// A request the **edge cache** answered never touched the
+    /// tunnel, so it is not a tun row (issue #293, R9).
+    ///
+    /// A cache that was asked and answered by the origin
+    /// (`cache_hit == Some(false)`) *did* travel the tunnel, and it
+    /// stays a tun row.
+    #[tokio::test]
+    async fn a_cache_hit_produces_no_tun_log_row() {
+        let (app, _dir) = gateway_with_site("http://127.0.0.1:8080").await;
+
+        let mut hit = tun_request_state();
+        hit.cache_enabled = true;
+        hit.cache_hit = true;
+        record_access_log(&app, &mut hit, 200, Some("curl/8.0"));
+        assert!(
+            app.recent_tun_log().is_empty(),
+            "a request the cache answered never touched the tunnel"
+        );
+
+        let mut miss = tun_request_state();
+        miss.cache_enabled = true;
+        miss.cache_hit = false;
+        record_access_log(&app, &mut miss, 200, Some("curl/8.0"));
+        assert_eq!(
+            app.recent_tun_log().len(),
+            1,
+            "a request the origin answered did travel the tunnel"
+        );
+    }
+
+    /// A direct request is not a tun row: there is no tun in it.
+    #[tokio::test]
+    async fn a_direct_request_produces_no_tun_log_row() {
+        let (app, _dir) = gateway_with_site("http://127.0.0.1:8080").await;
+        let mut ctx = RequestState {
+            method: "GET".into(),
+            path: "/".into(),
+            host: "site.example.com".into(),
+            backend: "direct:127.0.0.1:8080".into(),
+            ..Default::default()
+        };
+        record_access_log(&app, &mut ctx, 200, Some("curl/8.0"));
+        assert!(app.recent_tun_log().is_empty());
+    }
+
+    /// The gateway's own refusal of a tun request — a `file://`
+    /// backend behind a tun — is an `unsupported_backend` row with
+    /// the request's own fields (issue #293).
+    #[tokio::test]
+    async fn a_tun_refusal_produces_an_unsupported_backend_row() {
+        let (app, _dir) = gateway_with_site("http://127.0.0.1:8080").await;
+        let mut ctx = tun_request_state();
+        ctx.target = Some(Arc::new(BackendTarget::File {
+            doc_root: std::path::PathBuf::from("/srv/www"),
+        }));
+
+        record_tun_refusal(
+            &app,
+            &ctx,
+            501,
+            "a file:// backend cannot be served through a tunnel",
+        );
+
+        let rows = app.recent_tun_log();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.kind, pangolin_core::TunLogKind::Error);
+        assert_eq!(
+            row.error_kind.as_deref(),
+            Some(error_kind::UNSUPPORTED_BACKEND)
+        );
+        assert_eq!(row.status, Some(501));
+        assert_eq!(row.method.as_deref(), Some("GET"));
+        assert_eq!(row.path.as_deref(), Some("/api/widgets"));
+        assert!(
+            row.target.is_none(),
+            "a file:// backend has no authority to dial: {row:?}"
+        );
     }
 }

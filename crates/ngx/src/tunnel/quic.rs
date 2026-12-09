@@ -332,6 +332,7 @@ async fn handle_quic_client(app: Arc<App>, connection: quinn::Connection) -> any
     app.add_event(pangolin_core::EventType::TunConnected {
         name: tun_name.clone(),
     });
+    crate::tunnel::record_tun_event(&app, &tun_name, "connected", TransportKind::Quic);
 
     // The session ends when the QUIC connection closes. Only remove
     // the registry entry if it is still *this* session — a tun that
@@ -345,6 +346,7 @@ async fn handle_quic_client(app: Arc<App>, connection: quinn::Connection) -> any
         app.add_event(pangolin_core::EventType::TunDisconnected {
             name: tun_name.clone(),
         });
+        crate::tunnel::record_tun_event(&app, &tun_name, "disconnected", TransportKind::Quic);
     }
     Ok(())
 }

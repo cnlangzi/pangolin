@@ -52,6 +52,7 @@ use log::{debug, error, info, warn};
 
 use pangolin_core::db::TunAuthState;
 use pangolin_core::types::TunErrorKind;
+use pangolin_core::{TunLogEntry, TunLogKind};
 use pangolin_tun::{
     TUNNEL_PROTOCOL_VERSION, TUNNEL_VERSION_HEADER, TransportKind, TunnelRole, TunnelTransport,
     bearer_token, protocol_version_mismatch, read_ws_upgrade_request, tunnel_over_websocket,
@@ -323,6 +324,14 @@ static LAST_ERROR_WRITE: LazyLock<Mutex<HashMap<String, Instant>>> =
 /// nothing to show it on, and the row check is what keeps an unknown
 /// name from costing a write (and the throttle map from growing with
 /// names nobody configured).
+///
+/// A **successful** write is mirrored into the tun log (issue #293),
+/// so the operator sees "why can't the tun connect?" in the live
+/// stream and not only on the row. The mirror inherits the write's
+/// throttle: a name that is already failing keeps the error it has,
+/// and an attempt against an unknown name produces no row at all —
+/// the tunnel port is public, and an unconfigured name must not be
+/// able to fill the ring buffer.
 pub(crate) async fn record_tun_error(
     app: &App,
     tun_name: &str,
@@ -342,6 +351,9 @@ pub(crate) async fn record_tun_error(
     let name = tun_name.to_string();
     let message = message.to_string();
     let transport = transport.as_str();
+    // The write consumes the reason; the mirror below needs the very
+    // same text, so one copy is kept for it.
+    let reason_for_the_log = message.clone();
     let written = app
         .with_db(move |conn| {
             if !pangolin_core::db::tun_exists(conn, &name)? {
@@ -356,11 +368,33 @@ pub(crate) async fn record_tun_error(
                 .lock()
                 .expect("the error throttle")
                 .insert(tun_name.to_string(), Instant::now());
+            // The mirror: the same reason, in the live stream. The
+            // text is the one that went to the row — the operator
+            // reads one story in two places.
+            app.push_tun_log(TunLogEntry {
+                transport: Some(transport.to_string()),
+                error_kind: Some(kind.as_str().to_string()),
+                error: Some(reason_for_the_log),
+                ..TunLogEntry::new(TunLogKind::Error, tun_name)
+            });
         }
         Ok(Ok(false)) => {}
         Ok(Err(e)) => warn!("tunnel: could not record the error for {tun_name}: {e}"),
         Err(e) => warn!("tunnel: the error write for {tun_name} panicked: {e}"),
     }
+}
+
+/// Record that a tunnel node came online or went offline (issue #293).
+///
+/// The lifecycle belongs in the tun log: "the site is 502-ing" and
+/// "the tun went offline" are the same question, and the answer has
+/// to be on one timeline.
+pub(crate) fn record_tun_event(app: &App, tun_name: &str, event: &str, transport: TransportKind) {
+    app.push_tun_log(TunLogEntry {
+        transport: Some(transport.as_str().to_string()),
+        event: Some(event.to_string()),
+        ..TunLogEntry::new(TunLogKind::Event, tun_name)
+    });
 }
 
 /// Forget a tun's recorded error when it comes back.
@@ -638,6 +672,7 @@ async fn handle_client(
     app.add_event(pangolin_core::EventType::TunConnected {
         name: tun_name.clone(),
     });
+    record_tun_event(&app, &tun_name, "connected", TransportKind::Tcp);
 
     // Block on the bridge's end-of-session notification.
     // This future resolves when the WebSocket EOFs (the
@@ -657,6 +692,7 @@ async fn handle_client(
         app.add_event(pangolin_core::EventType::TunDisconnected {
             name: tun_name.clone(),
         });
+        record_tun_event(&app, &tun_name, "disconnected", TransportKind::Tcp);
     }
     Ok(())
 }
@@ -1220,5 +1256,110 @@ mod tests {
         mark_tun_offline(&app, "office-draining").await;
 
         assert!(read_tun(&app, "office-draining").await.online);
+    }
+
+    // ── The tun log's mirror of the handshake failures (issue #293) ────
+
+    /// A refused handshake that reached the `tun` row is mirrored into
+    /// the live stream, with the reason the row carries.
+    ///
+    /// The mirror is what lets the operator see "why can't the tun
+    /// connect?" in the browser and not only on the row.
+    #[tokio::test]
+    async fn a_recorded_handshake_failure_is_mirrored_into_the_tun_log() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-mirror", "the-right-token").await;
+
+        record_tun_error(
+            &app,
+            "office-mirror",
+            TunErrorKind::TokenMismatch,
+            "the tunnel node presented a token that does not match the stored one",
+            TransportKind::Quic,
+        )
+        .await;
+
+        let rows = app.recent_tun_log();
+        assert_eq!(rows.len(), 1, "the failure must leave one row");
+        let row = &rows[0];
+        assert_eq!(row.kind, TunLogKind::Error);
+        assert_eq!(row.tun, "office-mirror");
+        assert_eq!(row.error_kind.as_deref(), Some("token_mismatch"));
+        assert_eq!(row.transport.as_deref(), Some("quic"));
+        assert_eq!(
+            row.error.as_deref(),
+            Some("the tunnel node presented a token that does not match the stored one"),
+            "the mirror carries the reason the row carries"
+        );
+        assert!(
+            row.method.is_none() && row.path.is_none() && row.status.is_none(),
+            "a handshake failure has no request behind it"
+        );
+    }
+
+    /// The mirror inherits the write's throttle: a name that is
+    /// already failing keeps the error it has, so the second attempt
+    /// inside the window leaves no second row.
+    #[tokio::test]
+    async fn a_throttled_handshake_failure_leaves_no_second_row() {
+        let (_dir, app) = test_app().await;
+        seed_tun(&app, "office-throttled", "the-right-token").await;
+
+        for _ in 0..2 {
+            record_tun_error(
+                &app,
+                "office-throttled",
+                TunErrorKind::Expired,
+                "the tunnel node's token has expired",
+                TransportKind::Tcp,
+            )
+            .await;
+        }
+
+        let rows = app.recent_tun_log();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the second attempt is throttled, so it leaves no row: {rows:?}"
+        );
+    }
+
+    /// An attempt against a name with **no row** leaves no row in the
+    /// tun log either: the tunnel port is public, and an unconfigured
+    /// name must not be able to fill the ring buffer.
+    #[tokio::test]
+    async fn an_unknown_tun_name_leaves_no_tun_log_row() {
+        let (_dir, app) = test_app().await;
+
+        record_tun_error(
+            &app,
+            "ghost",
+            TunErrorKind::TokenMismatch,
+            "the tunnel node presented a token that does not match the stored one",
+            TransportKind::Tcp,
+        )
+        .await;
+
+        assert!(
+            app.recent_tun_log().is_empty(),
+            "an unknown name must not produce a row"
+        );
+    }
+
+    /// The tunnel's lifecycle is on the same timeline as its traffic.
+    #[tokio::test]
+    async fn a_tun_event_is_recorded_with_its_transport() {
+        let (_dir, app) = test_app().await;
+
+        record_tun_event(&app, "office-event", "connected", TransportKind::Quic);
+
+        let rows = app.recent_tun_log();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.kind, TunLogKind::Event);
+        assert_eq!(row.tun, "office-event");
+        assert_eq!(row.event.as_deref(), Some("connected"));
+        assert_eq!(row.transport.as_deref(), Some("quic"));
+        assert!(row.method.is_none() && row.error_kind.is_none());
     }
 }
