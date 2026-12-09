@@ -398,6 +398,42 @@ jobs:
         run: cargo test --workspace
 
   # ----------------------------------------------------------------
+  # The tun's unit tests on Windows.
+  #
+  # The `smoke-cross` job above only *compiles* the Windows target —
+  # it proves that the code builds, not that it behaves. The tun's
+  # single-instance lock (issue #290) is the one piece of the client
+  # whose Windows half (`LockFileEx`) cannot be checked from Linux:
+  # the mutual exclusion, the release of a killed holder and the
+  # recovery after a crash are all properties of the kernel's lock, so
+  # they have to be exercised on the platform that implements it.
+  # ----------------------------------------------------------------
+  test-windows:
+    name: Unit tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-win-unit-1.96-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-win-unit-1.96-
+
+      - name: Run the tun's unit tests
+        run: cargo test -p tun
+
+  # ----------------------------------------------------------------
   # E2E tests — requires Pebble ACME server
   #
   # Issue #54 regression check strategy:

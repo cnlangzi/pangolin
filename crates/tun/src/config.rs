@@ -107,6 +107,19 @@ pub struct TunConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quic_failure_path: Option<PathBuf>,
 
+    /// Where the single-instance lock file lives.
+    ///
+    /// Optional. Absent, the lock lands in the platform's runtime
+    /// directory — `$XDG_RUNTIME_DIR` on Unix, `%LOCALAPPDATA%` on
+    /// Windows; see [`TunConfig::resolved_lock_dir`].
+    ///
+    /// The runtime directory belongs to the user session, so two
+    /// users on one machine may each run a tun with the same name.
+    /// Point this at a machine-wide directory to make the constraint
+    /// machine-wide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_dir: Option<PathBuf>,
+
     #[serde(default)]
     pub log: LogConfig,
 }
@@ -176,6 +189,43 @@ impl TunConfig {
         self.quic_failure_path
             .clone()
             .unwrap_or_else(|| Self::quic_failure_path(config_path))
+    }
+
+    /// The directory the single-instance lock file lives in.
+    ///
+    /// The configured `lock_dir:` wins; without it the platform's
+    /// runtime directory is used — see [`TunConfig::default_lock_dir`].
+    ///
+    /// Unlike the two state files above, this one does not depend on
+    /// the configuration file's own path: the lock belongs to the
+    /// *process*, not to the configuration, and a lock file next to
+    /// the configuration would be shared by every tun that reads the
+    /// same file.
+    pub fn resolved_lock_dir(&self) -> PathBuf {
+        self.lock_dir.clone().unwrap_or_else(Self::default_lock_dir)
+    }
+
+    /// The default lock directory for this platform.
+    ///
+    /// Unix: `$XDG_RUNTIME_DIR`, and `/tmp` when that variable is not
+    /// set — the runtime directory belongs to the user session, so
+    /// the lock is per user, while the `/tmp` fallback is shared by
+    /// everybody on the machine. Windows: `%LOCALAPPDATA%\Pangolin\lock`,
+    /// and the temporary directory when `LOCALAPPDATA` is not set.
+    ///
+    /// The directory is created by the lock itself when it does not
+    /// exist, so the default needs no preparation.
+    pub fn default_lock_dir() -> PathBuf {
+        if cfg!(windows) {
+            return match std::env::var("LOCALAPPDATA") {
+                Ok(dir) if !dir.is_empty() => PathBuf::from(dir).join("Pangolin").join("lock"),
+                _ => std::env::temp_dir().join("Pangolin").join("lock"),
+            };
+        }
+        match std::env::var("XDG_RUNTIME_DIR") {
+            Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
+            _ => PathBuf::from("/tmp"),
+        }
     }
 }
 
@@ -414,6 +464,98 @@ mod tests {
                 c.resolved_quic_failure_path(config_path),
                 PathBuf::from("/var/lib/pangolin-tun/tun.quic-fail")
             );
+            Ok(())
+        });
+    }
+
+    /// The lock lands in the platform's runtime directory when the
+    /// configuration does not name one.
+    ///
+    /// The default is deliberately **per user**: the lock belongs to
+    /// the process, and two users on one machine may each run a tun
+    /// with the same name. A deployment that wants one tun per name
+    /// for the whole machine names a shared `lock_dir:`.
+    #[test]
+    fn an_absent_lock_directory_falls_back_to_the_platform_default() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            let s = r#"
+                server: gateway.local:8080
+                token: t
+                name: office
+            "#;
+            let c = TunConfig::from_str(s).unwrap();
+            assert_eq!(c.lock_dir, None);
+            let dir = c.resolved_lock_dir();
+            if cfg!(windows) {
+                // %LOCALAPPDATA%\Pangolin\lock — the jail cleared
+                // LOCALAPPDATA, so the temporary directory stands in.
+                assert!(
+                    dir.ends_with("Pangolin") && dir.ends_with("lock"),
+                    "unexpected default lock directory: {}",
+                    dir.display()
+                );
+            } else {
+                assert_eq!(dir, PathBuf::from("/tmp"));
+            }
+            Ok(())
+        });
+    }
+
+    /// On Unix the runtime directory is the default — it is the one
+    /// directory the user is guaranteed to own.
+    #[test]
+    #[cfg(unix)]
+    fn the_runtime_directory_is_the_default_lock_directory() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.set_env("XDG_RUNTIME_DIR", "/run/user/1000");
+            let s = r#"
+                server: gateway.local:8080
+                token: t
+                name: office
+            "#;
+            let c = TunConfig::from_str(s).unwrap();
+            assert_eq!(c.resolved_lock_dir(), PathBuf::from("/run/user/1000"));
+            Ok(())
+        });
+    }
+
+    /// A configuration that names the lock directory uses exactly that
+    /// directory — the default is ignored.
+    #[test]
+    fn a_configured_lock_directory_wins_over_the_default() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            let s = r#"
+                server: gateway.local:8080
+                token: t
+                name: office
+                lock_dir: /var/lib/pangolin-tun/lock
+            "#;
+            let c = TunConfig::from_str(s).unwrap();
+            assert_eq!(
+                c.resolved_lock_dir(),
+                PathBuf::from("/var/lib/pangolin-tun/lock")
+            );
+            Ok(())
+        });
+    }
+
+    /// The lock directory is reachable through the `TUN_*` override,
+    /// like every other key of the file.
+    #[test]
+    fn the_lock_directory_is_reachable_through_the_env_override() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            let s = r#"
+                server: gateway.local:8080
+                token: t
+                name: office
+            "#;
+            jail.set_env("TUN_LOCK_DIR", "/var/run/pangolin");
+            let c = TunConfig::from_str(s).unwrap();
+            assert_eq!(c.resolved_lock_dir(), PathBuf::from("/var/run/pangolin"));
             Ok(())
         });
     }

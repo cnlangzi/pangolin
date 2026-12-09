@@ -4617,6 +4617,7 @@ dependencies = [
  "pangolin-core",
  "pangolin-tun",
  "serde",
+ "tempfile",
  "tokio",
 ]
 

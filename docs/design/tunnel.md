@@ -300,6 +300,55 @@ The `transport` setting on the tun pins the choice (`auto`, `quic`,
 test that cannot pin the transport cannot tell a QUIC session from a
 fallback session that silently happened.
 
+## The client is single-instance per name
+
+Two `pangolin-tun` processes with the same `name` on one machine fight
+over the same tunnel, and the symptom is only visible on the gateway
+side ("the same name connected twice"). The client therefore takes an
+**operating-system lock** on a per-name lock file before it connects
+and holds it until the process exits; a second process for the same
+name refuses to start and names the process it is fighting with.
+
+The lock is a *file lock*, not a *lock file*: the kernel decides who
+holds it. That has three consequences the operator cares about:
+
+- a process that crashes, or is killed with `SIGKILL`, releases the
+  lock immediately — the next start is not blocked by the corpse;
+- the lock file may stay on disk forever; it is the *lock*, not the
+  file, that decides who runs;
+- the file's content (the holder's PID) is a diagnostic only. It
+  never takes part in the decision, so a stale PID in it cannot stop
+  a start.
+
+The lock is taken with `std::fs::File::try_lock` — `flock(LOCK_EX |
+LOCK_NB)` on Unix, `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK |
+LOCKFILE_FAIL_IMMEDIATELY)` on Windows — which reports "somebody else
+holds it" apart from "the system said no". The tun treats the two
+differently: **a held lock stops the process** (that is a local
+duplicate start), while a **system failure only warns** and the
+tunnel keeps running without the single-instance guarantee. An
+environment problem should not take a tunnel down.
+
+The holder's PID is a diagnostic, and on Windows it is usually not
+available: a byte-range lock denies every *other* process access to
+the locked range, so the refused process cannot read the record. The
+refusal says so instead of guessing.
+
+**The boundary.** The lock is per machine and per **name**, and the
+default lock directory is the platform's runtime directory
+(`$XDG_RUNTIME_DIR` on Unix, `%LOCALAPPDATA%\Pangolin\lock` on
+Windows). The runtime directory belongs to the user session, so two
+users on one machine may each run a tun with the same name, and the
+gateway has to tolerate that; the `/tmp` fallback the Unix default
+uses is shared by everybody, so tuns that land there contend for the
+same lock. Point `lock_dir` at a per-user directory when that
+matters, or at a machine-wide one to make the constraint explicit.
+The lock says nothing about *other* machines — the same name on two
+hosts is the gateway's business, not the client's.
+
+See [`configuration.md`](../configuration.md#the-single-instance-lock-file)
+for the `lock_dir` key.
+
 ## The gateway's delivery path
 
 `crates/ngx/src/proxy.rs` keeps its dispatch, but the tunnel arm
@@ -421,6 +470,7 @@ and the path is the request's own.
 | Multi-tenant | `tun_name` is the primary key on the gateway | Sites route via `backend: <tun_name>:http://…` |
 | Reconnect | Exponential backoff (1 → 30 s, ×2 per failure) + ≤ 500 ms jitter; **resets to 1 s after a successful session** | Survives gateway restarts and network blips. |
 | Transport choice | Once per session | Switching transports with requests in flight needs a rule for those requests; the tunnel reconnects on its own, so the next session re-decides. |
+| Single instance | One tun process per name per machine, enforced with an OS file lock | Two processes for one name fight over the same tunnel, and the symptom only shows on the gateway side. A kernel-held lock releases itself when the holder dies, so a crashed tun cannot block the next start. |
 
 ## Testing both transports
 

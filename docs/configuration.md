@@ -676,6 +676,7 @@ violation. `transport` is optional and defaults to `auto`.
 | `transport` | `string` | `auto`  | no       | `auto`, `quic` or `tcp`. `auto` (the default) tries QUIC first with a five-second handshake timeout and falls back to the WebSocket/TCP transport; after a failed QUIC attempt it does not probe QUIC again for ten minutes. `quic` and `tcp` pin the tun to one transport. Override at runtime with `TUN_TRANSPORT=quic`. |
 | `pin_path` | `string` | derived | no       | Where the trust-on-first-use pin file lives. Absent, the path is derived from the configuration file's own path (`tun.yml` → `tun.pins`). Name it explicitly when the configuration file sits in a directory the tun cannot write to — which is the case for the packaged deployment, whose configuration lives in `/etc/pangolin/` and whose state lives in `/var/lib/pangolin-tun/`. |
 | `quic_failure_path` | `string` | derived | no       | Where the record of the last failed QUIC attempt lives. Absent, the path is derived from the configuration file's own path (`tun.yml` → `tun.quic-fail`). Same reason as `pin_path`. |
+| `lock_dir` | `string` | platform runtime dir | no       | Where the single-instance lock file lives. Absent, the lock lands in `$XDG_RUNTIME_DIR` (`/tmp` when that variable is not set) on Unix and in `%LOCALAPPDATA%\Pangolin\lock` on Windows. The directory is created when it does not exist. See [the single-instance lock file](#the-single-instance-lock-file). |
 
 ### State files next to `tun.yml`
 
@@ -694,6 +695,54 @@ says so explicitly.
 | ---- | ---------- | ------- |
 | `tun.pins` | the tun | The SHA-256 fingerprints of the gateway certificates this tun trusts, one per line. The first successful QUIC connection pins the certificate it presented; a later connection that presents a different fingerprint is refused — and the tun does **not** fall back to the unencrypted transport, because that would send the bearer token in cleartext. Delete a line to stop trusting that gateway, add a line to trust another one. |
 | `tun.quic-fail` | the tun | The Unix timestamp of the last failed QUIC attempt. The tun skips the QUIC probe for ten minutes after a failure, so a network that blocks UDP does not pay the handshake timeout on every reconnect. |
+
+### The single-instance lock file
+
+Before it connects, the tun takes an **operating-system lock** on a
+per-name lock file and holds it for as long as it runs. Two tun
+processes with the same `name` on one machine would fight over the
+same tunnel, and the only symptom would be on the gateway side ("the
+same name connected twice"). The second process refuses to start, and
+the error names the tun, the lock file and — when it can be read —
+the PID of the process that holds the lock.
+
+The lock file is `pangolin-tun-<name>.lock` and lives in `lock_dir`:
+`$XDG_RUNTIME_DIR` on Unix (`/tmp` when that variable is not set) and
+`%LOCALAPPDATA%\Pangolin\lock` on Windows. The directory is created
+when it does not exist.
+
+The lock is a *file lock*, not a *lock file*: the kernel decides who
+holds it. Three consequences follow, and they are the point of the
+mechanism:
+
+- a process that crashes — or is killed with `SIGKILL` — releases the
+  lock immediately, so the next start is not blocked by the corpse;
+- the lock file may stay on disk forever; it is the *lock*, not the
+  file, that decides who runs;
+- the file's content (the holder's PID) is a diagnostic only. It
+  never takes part in the decision, so a stale PID in it can never
+  stop a start.
+
+The default directory is the platform's runtime directory. On Unix
+that is `$XDG_RUNTIME_DIR`, which belongs to the user session: two
+users on one machine may each run a tun with the same name, and the
+gateway has to tolerate that. The `/tmp` fallback is shared by
+everybody on the machine, so tuns that fall back to it contend for
+the same lock — point `lock_dir` at a per-user directory when that
+matters, or at a machine-wide one to make the constraint explicit.
+
+A lock that cannot be taken for a **system** reason — an unwritable
+directory, a missing permission — does not stop the tunnel: the tun
+logs a warning and runs without the single-instance guarantee. Only a
+lock that is **already held** stops it.
+
+**The lock directory should be one only the tun's user can write.**
+The tun creates its lock file there, and a directory anybody may write
+(`/tmp` is) is a directory in which somebody else can put the lock
+file's name first. The runtime directory the default points at is not
+like that; the `/tmp` fallback is, so a deployment that wants the
+single-instance guarantee to hold against other local users names its
+own `lock_dir`.
 
 ### `[log]`
 

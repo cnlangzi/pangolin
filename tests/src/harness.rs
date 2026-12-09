@@ -1151,12 +1151,21 @@ impl TunProcess {
         // when the configs were split). The `server:` key takes the
         // gateway's tunnel port — or a proxy in front of it — never
         // the admin port.
+        let tmpdir = tempfile::tempdir().expect("tempdir for tun config");
+        // The tun takes an operating-system lock per name and refuses
+        // to start when another process holds it (issue #290).  The
+        // suite runs its tests in parallel and several of them start
+        // a tun with the same name, each against its own gateway —
+        // they are separate deployments, not a duplicate start, so
+        // each tun gets its own lock directory.
+        let lock_dir = tmpdir.path().join("lock");
         let tun_config = format!(
             r#"
 server: {server}
 name: {name}
 token: {token}
 transport: {transport}
+lock_dir: '{lock_dir}'
 log:
   level: debug
 "#,
@@ -1164,8 +1173,8 @@ log:
             name = name,
             token = token,
             transport = transport,
+            lock_dir = lock_dir.display(),
         );
-        let tmpdir = tempfile::tempdir().expect("tempdir for tun config");
         let config_path = tmpdir.path().join("tun.yml");
         std::fs::write(&config_path, &tun_config).expect("write tun.yml");
         // tmpdir is moved into Self below so it lives as long as the

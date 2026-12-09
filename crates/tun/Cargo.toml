@@ -37,3 +37,6 @@ pangolin-core = { path = "../pangolin-core" }
 # config tests to sandbox `TUN_*` env vars that the Makefile's
 # `.env`-export step would otherwise leak in.
 figment = { workspace = true, features = ["test"] }
+# The instance-lock tests need a lock directory of their own: every
+# test takes a lock, and they must not share one.
+tempfile.workspace = true
