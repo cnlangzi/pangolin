@@ -509,6 +509,17 @@ pub async fn access_log(ctx: &Ctx<'_>) -> ApiResponse {
     ApiResponse::json_of(200, &entries)
 }
 
+/// `GET /api/v1/logs/tun` — the in-memory tun log (issue #293).
+///
+/// The same rows the admin UI's `/logs/tun` page shows: the requests
+/// that went through a tun, the tunnel-layer failures with their
+/// machine-readable classification, and the tunnel nodes coming and
+/// going. Oldest first.
+pub async fn tun_log(ctx: &Ctx<'_>) -> ApiResponse {
+    let entries = ctx.state.app.recent_tun_log();
+    ApiResponse::json_of(200, &entries)
+}
+
 /// Read a raw log file, byte for byte.
 async fn raw_file(path: &std::path::Path, not_found_code: &str) -> ApiResponse {
     match tokio::fs::read(path).await {

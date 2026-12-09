@@ -290,6 +290,7 @@ async fn dispatch(ctx: Ctx<'_>) -> ApiResponse {
         ("GET", ["logs", "referer", "dates"]) => read::referer_log_dates(&ctx).await,
         ("GET", ["logs", "referer", "raw"]) => read::referer_log_raw(&ctx).await,
         ("GET", ["logs", "access"]) => read::access_log(&ctx).await,
+        ("GET", ["logs", "tun"]) => read::tun_log(&ctx).await,
 
         // ── The reload ─────────────────────────────────────────────
         ("POST", ["reload"]) => write::reload(&ctx).await,
