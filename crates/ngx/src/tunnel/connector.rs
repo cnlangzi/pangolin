@@ -171,7 +171,7 @@ impl L4Connect for TunnelConnector {
             app: self.app.clone(),
             tun_name: self.tun_name.clone(),
             target: format!("{}:{}", self.host, self.port),
-            transport: Some(transport.kind().as_str().to_string()),
+            transport: transport.kind().as_str().to_string(),
         };
         tokio::spawn(async move {
             // The guard counts the stream as open for as long as it
@@ -373,7 +373,7 @@ struct BridgeContext {
     app: Arc<App>,
     tun_name: String,
     target: String,
-    transport: Option<String>,
+    transport: String,
 }
 
 /// Bridge the tunnel stream onto the loopback socket pingora writes
@@ -430,7 +430,7 @@ async fn bridge_tunnel_to_socket(tunnel: TunnelStream, socket: TcpStream, ctx: B
             warn!("tunnel: the tunnel stream failed: {e}");
             ctx.app.push_tun_log(TunLogEntry {
                 target: Some(ctx.target),
-                transport: ctx.transport,
+                transport: Some(ctx.transport),
                 error_kind: Some(error_kind::STREAM_BROKEN.to_string()),
                 error: Some(e.to_string()),
                 ..TunLogEntry::new(TunLogKind::Error, ctx.tun_name)
@@ -574,7 +574,7 @@ mod tests {
             app,
             tun_name: "office".into(),
             target: "10.0.0.7:8080".into(),
-            transport: Some("quic".into()),
+            transport: "quic".into(),
         }
     }
 

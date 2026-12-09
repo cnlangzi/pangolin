@@ -1336,7 +1336,7 @@ impl ProxyHttp for AppProxy {
         // state meet: the connector has no session, and the error
         // alone carries no method, path or client address. The
         // request fields come from the access-log entry when
-        // `response_filter` already ran (the entry took ownership of
+        // `record_access_log` already ran (the entry took ownership of
         // the request's strings), and from the request state
         // otherwise — the same arrangement the traffic sample uses.
         if let Some(e) = e
@@ -2190,8 +2190,8 @@ fn record_access_log(
 ///
 /// A request the **edge cache** answered is not a tun row: it never
 /// touched the tunnel. A cache that was asked and answered by the
-/// origin (`cache_hit == Some(false)`) is a tun row — the request
-/// did travel the tunnel.
+/// origin (`ctx.cache_enabled` is true and `ctx.cache_hit` is false)
+/// is a tun row — the request did travel the tunnel.
 fn record_tun_request(app: &Arc<App>, ctx: &RequestState, entry: &pangolin_core::AccessLogEntry) {
     if ctx.tun_name.is_empty() {
         return;
@@ -3090,8 +3090,8 @@ mod tests {
     /// tunnel, so it is not a tun row (issue #293, R9).
     ///
     /// A cache that was asked and answered by the origin
-    /// (`cache_hit == Some(false)`) *did* travel the tunnel, and it
-    /// stays a tun row.
+    /// (`ctx.cache_enabled` is true and `ctx.cache_hit` is false)
+    /// *did* travel the tunnel, and it stays a tun row.
     #[tokio::test]
     async fn a_cache_hit_produces_no_tun_log_row() {
         let (app, _dir) = gateway_with_site("http://127.0.0.1:8080").await;
