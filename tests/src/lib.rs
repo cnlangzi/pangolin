@@ -118,6 +118,14 @@ mod packaging;
 #[cfg(all(test, unix))]
 mod container_image;
 
+// The deploy switch that keeps a hand-written remote `tun.yml`
+// (issue #294).  Like the build-system tests above, these need
+// neither the `integration` feature nor a real binary: they drive
+// the repository's own `Makefile` with `make -n` and parse the tun
+// role's task file.
+#[cfg(test)]
+mod play_tun_config;
+
 #[cfg(feature = "integration")]
 mod backend;
 

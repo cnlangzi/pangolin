@@ -45,8 +45,24 @@ else
 # there. `$(CURDIR)` (not `./`) so the source still works after a
 # recipe's `cd ./deploy/playbooks` (or any other cwd change).
 ENV_LOAD := set -a; . $(CURDIR)/$(ENV_FILE); set +a;
+# `PLAY_TUN_CONFIG` follows the rule this file's header states for
+# every var — an already-exported shell var wins over `.env`. GNU make
+# resolves it the other way round (a makefile assignment beats the
+# environment), so the environment's value is captured here, before the
+# include below shadows it, and restored after it. Without the restore
+# a `PLAY_TUN_CONFIG=skip make play-tun` would be silently ignored on
+# a host whose `.env` mentions the var — and the deploy would
+# overwrite the very config the operator wanted to keep.
+PLAY_TUN_CONFIG_ORIGIN := $(origin PLAY_TUN_CONFIG)
+PLAY_TUN_CONFIG_ENV := $(PLAY_TUN_CONFIG)
 include $(ENV_FILE)
+ifeq ($(PLAY_TUN_CONFIG_ORIGIN),environment)
+PLAY_TUN_CONFIG := $(PLAY_TUN_CONFIG_ENV)
+endif
 export
+# The two capture variables are bookkeeping, not settings: exporting
+# them would turn them into Ansible host facts.
+unexport PLAY_TUN_CONFIG_ORIGIN PLAY_TUN_CONFIG_ENV
 endif
 
 # Soft notice when `.env` is missing. Non-fatal — `make start-ngx`
@@ -57,7 +73,7 @@ warn-env-fallback:
 		echo "  ℹ no .env found; using binary defaults (cp .env.example .env to override)" >&2; \
 	fi
 
-.PHONY: help setup build build-ngx build-tun build-dist build-debug build-css build-ui dev-ui download-ui-tools purge-ui-cache warn-env-fallback clean lint test test-js test-e2e fmt fmt-check clippy ci ci-full dist container-build init-data start-ngx start-tun stop-local-ngx install-ngx install-tun install-service stop stop-ngx stop-tun status-ngx status-tun env-show env-load play-ngx-qa cargo-mirror cargo-mirror-off
+.PHONY: help setup build build-ngx build-tun build-dist build-debug build-css build-ui dev-ui download-ui-tools purge-ui-cache warn-env-fallback clean lint test test-js test-e2e fmt fmt-check clippy ci ci-full dist container-build init-data start-ngx start-tun stop-local-ngx install-ngx install-tun install-service stop stop-ngx stop-tun status-ngx status-tun env-show env-load play play-ngx play-tun play-ngx-qa cargo-mirror cargo-mirror-off
 
 help:
 	@echo "=== Config ==="
@@ -95,7 +111,7 @@ help:
 	@echo "  make play          # Deploy ngx + tun"
 	@echo "  make play-ngx      # Deploy ngx to [ngx] hosts"
 	@echo "  make play-ngx-qa   # Deploy ngx to the QA host only (sh-ali)"
-	@echo "  make play-tun      # Deploy tun to [tun] hosts"
+	@echo "  make play-tun      # Deploy tun to [tun] hosts (PLAY_TUN_CONFIG=skip keeps the remote tun.yml)"
 	@echo ""
 	@echo "=== Development ==="
 	@echo "  make setup         # Install Rust $(TOOLCHAIN)"
@@ -522,8 +538,40 @@ play-ngx: warn-env-fallback
 play-ngx-qa: warn-env-fallback
 	( $(ENV_LOAD) ) && cd ./deploy/playbooks && ansible-playbook ./ngx.yml -i hosts --limit sh-ali
 
+# `PLAY_TUN_CONFIG` decides what `make play-tun` does with the remote
+# `/usr/local/pangolin/tun.yml`:
+#
+#   deploy  re-render it from the `.env` bridge (the default)
+#   skip    leave the file on the host exactly as it is
+#
+# The Makefile is the only place that knows the switch exists; it
+# hands Ansible a boolean (`tun_config_upload`). An unknown value
+# aborts the deploy instead of falling back to `deploy`: a typo must
+# not silently overwrite the config an operator wanted to keep.
+#
+# The check is an exact, single-word match — `deploy`, `skip` or unset
+# (which means `deploy`). Everything else is an error.
+play_tun_config_value = $(strip $(PLAY_TUN_CONFIG))
+# `.env` may quote a value (its rules say the quotes are stripped).
+# Make's `include` strips the double quotes but keeps the single
+# ones, and a value that arrives through the environment keeps both —
+# so every spelling of a value is accepted here.
+play_tun_config_deploy = deploy 'deploy' "deploy"
+play_tun_config_skip = skip 'skip' "skip"
+play_tun_config_ok = $(if $(strip $(1)),$(if $(filter 1,$(words $(1))),$(if $(filter $(play_tun_config_deploy) $(play_tun_config_skip),$(word 1,$(1))),yes,),),yes)
+play_tun_upload_config = $(if $(call play_tun_config_ok,$(play_tun_config_value)),$(if $(filter $(play_tun_config_skip),$(word 1,$(play_tun_config_value))),false,true),$(error PLAY_TUN_CONFIG must be 'deploy' or 'skip' (got '$(play_tun_config_value)')))
+# Bookkeeping, not settings: the bare `export` above would turn them
+# into Ansible host facts.
+unexport play_tun_config_value play_tun_config_deploy play_tun_config_skip play_tun_config_ok play_tun_upload_config
+
+# The switch is read through the lazy variable above, so the recipe
+# expands it before the shell runs: an invalid value fails the deploy
+# before `ansible-playbook` is reached, and never reaches a shell.
 play-tun: warn-env-fallback
-	( $(ENV_LOAD) ) && cd ./deploy/playbooks && ansible-playbook ./tun.yml -i hosts
+	@if [ "$(play_tun_upload_config)" = false ]; then \
+		echo "  ⚠ PLAY_TUN_CONFIG=skip — keeping the remote /usr/local/pangolin/tun.yml" >&2; \
+	fi
+	( $(ENV_LOAD) ) && cd ./deploy/playbooks && ansible-playbook ./tun.yml -i hosts -e tun_config_upload=$(play_tun_upload_config)
 
 # ── Local Run (no sudo) ───────────────────────────────────────────────────────
 # Run the locally-built binary directly. Foreground — Ctrl-C to stop.
