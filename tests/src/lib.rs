@@ -232,6 +232,10 @@ mod access_log_e2e;
 #[cfg(feature = "integration")]
 mod referer_log_e2e;
 
+// The tun log: what the tunnels carried (issue #293).
+#[cfg(feature = "integration")]
+mod tun_log_e2e;
+
 #[cfg(feature = "integration")]
 mod bot_log_e2e;
 

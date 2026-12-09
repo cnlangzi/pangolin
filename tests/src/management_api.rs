@@ -599,6 +599,27 @@ async fn the_access_log_is_empty_when_nothing_happened() {
     assert_eq!(json, serde_json::json!([]));
 }
 
+/// The tun log's snapshot: the same rows the admin UI's `/logs/tun`
+/// page shows (issue #293). The dashboard reads them from here.
+#[tokio::test]
+async fn the_tun_log_snapshot_carries_the_rows() {
+    let server = start_api().await;
+    let (status, json) = server.call("GET", "/api/v1/logs/tun", b"").await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json, serde_json::json!([]));
+
+    server.app.push_tun_log(pangolin_core::TunLogEntry::new(
+        pangolin_core::TunLogKind::Error,
+        "office",
+    ));
+
+    let (status, json) = server.call("GET", "/api/v1/logs/tun", b"").await;
+    assert_eq!(status, 200, "{json}");
+    let row = &json[0];
+    assert_eq!(row["kind"], "error");
+    assert_eq!(row["tun"], "office");
+}
+
 // ── The guards the review found ─────────────────────────────────────────
 
 #[tokio::test]
