@@ -1,0 +1,13 @@
+---
+# The role's own default: the remote `tun.yml` is re-rendered.
+#
+# The play (`deploy/playbooks/tun.yml`) sets the same value, and
+# `make play-tun` overrides it with `-e tun_config_upload=false` when
+# `PLAY_TUN_CONFIG=skip` — extra vars beat play vars beat role
+# defaults.
+#
+# The default is what keeps the role usable on its own: Ansible's
+# `bool` filter raises on an undefined variable, so a play that
+# included the role without defining the var would fail in the
+# `when:` guards instead of deploying.
+tun_config_upload: true

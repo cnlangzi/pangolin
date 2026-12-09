@@ -7,6 +7,26 @@
 # the upload, downtime is a single restart. Binary gets a single
 # rolling `.bak`, not a timestamped stack.
 
+- name: Check the remote tun.yml exists (PLAY_TUN_CONFIG=skip)
+  # `PLAY_TUN_CONFIG=skip` keeps the operator's own
+  # `/usr/local/pangolin/tun.yml`, which is then the tun's only
+  # configuration source — the unit has no EnvironmentFile. A missing
+  # file would leave `pangolin-tun` crash-looping, so the play fails
+  # here, before anything on the host is touched.
+  ansible.builtin.stat:
+    path: /usr/local/pangolin/tun.yml
+  register: tun_remote_config
+  when: not (tun_config_upload | bool)
+
+- name: Fail when skipping the upload on a host without tun.yml
+  ansible.builtin.assert:
+    that: tun_remote_config.stat.exists
+    fail_msg: >-
+      PLAY_TUN_CONFIG=skip but /usr/local/pangolin/tun.yml is missing on
+      {{ inventory_hostname }} — run `make play-tun` (PLAY_TUN_CONFIG=deploy)
+      once to create it.
+  when: not (tun_config_upload | bool)
+
 - name: Check if pangolin user exists
   # The pangolin user is shared with the ngx role. On a host that
   # already runs ngx, that user is held by the `pangolin-ngx`
@@ -67,6 +87,7 @@
     group: pangolin
     mode: 0600
   notify: restart tun
+  when: tun_config_upload | bool
 
 - name: Upload tun systemd service
   become: true

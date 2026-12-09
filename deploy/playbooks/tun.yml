@@ -15,6 +15,13 @@
     tun_name: "{{ lookup('env', 'TUN_NAME') | default('local', true) }}"
     tun_log_level: "{{ lookup('env', 'TUN_LOG__LEVEL') | default('info', true) }}"
 
+    # Whether the role re-renders `/usr/local/pangolin/tun.yml`.
+    # `make play-tun` passes `-e tun_config_upload=false` when
+    # `PLAY_TUN_CONFIG=skip`; extra vars beat play vars, so the
+    # Makefile's value always wins. The default keeps the behaviour of
+    # a plain `ansible-playbook ./tun.yml -i hosts`: upload.
+    tun_config_upload: true
+
   roles:
     - role: tun
       when: inventory_hostname in groups.tun

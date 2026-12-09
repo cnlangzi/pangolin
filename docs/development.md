@@ -65,6 +65,42 @@ without network access that download fails, so **`sudo make
 install-ngx` cannot complete there**. Build the binary on a networked
 host and copy `bin/pangolin-ngx` over instead.
 
+### The deploy targets
+
+`make play`, `make play-ngx` and `make play-tun` run Ansible against
+the inventory in `deploy/playbooks/hosts`. `make play` is `play-ngx`
+plus `play-tun`; `make play-ngx-qa` is the single-host variant of
+`play-ngx` (`--limit sh-ali`).
+
+The tun role re-renders `/usr/local/pangolin/tun.yml` on every tun
+host from the values in `.env` — one `server` / `token` / `name` for
+all of them. An operator who keeps a per-host `tun.yml` on the box
+needs a deploy that leaves that file alone:
+
+| `PLAY_TUN_CONFIG` | Effect |
+| --- | --- |
+| unset / `deploy` | the default: the remote `tun.yml` is re-rendered from `.env` |
+| `skip` | the remote `tun.yml` is left exactly as it is; only the binary and the unit are deployed |
+
+Any other value aborts the deploy with `PLAY_TUN_CONFIG must be
+'deploy' or 'skip' (got '<value>')` — a typo must not silently
+re-upload the config the operator wanted to keep. As everywhere else
+in `.env`, the value may be quoted (`"skip"`).
+
+The switch is read by the Makefile, which hands Ansible the boolean
+`tun_config_upload` (`-e tun_config_upload=true|false`). It can come
+from the shell (`PLAY_TUN_CONFIG=skip make play-tun`) or from `.env`;
+a shell variable wins over `.env`.
+
+With `skip`, the role first checks that
+`/usr/local/pangolin/tun.yml` exists on the host and fails the play
+if it does not: the unit has no `EnvironmentFile`, so a missing file
+would leave `pangolin-tun` crash-looping. Run the deploy once in the
+default mode to create the file.
+
+The ngx role has no such switch — `make play-ngx` always re-renders
+`/usr/local/pangolin/ngx.yml`.
+
 ---
 
 ## The admin asset pipeline

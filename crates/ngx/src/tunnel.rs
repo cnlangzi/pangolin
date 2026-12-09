@@ -1294,6 +1294,28 @@ mod tests {
         );
     }
 
+    /// Wait until the row's `online` flag reaches `expected`.
+    ///
+    /// The registry and the row are written in that order: a session
+    /// joins the registry **before** the client is told the upgrade
+    /// succeeded (issue #291, R8), and the row follows a moment
+    /// later. A test that reads the row as soon as the registry shows
+    /// the session would read the older value — and fail on a busy
+    /// machine, where the write lands after the read.
+    async fn wait_for_tun_online(app: &App, name: &str, expected: bool) {
+        for _ in 0..500 {
+            if read_tun(app, name).await.online == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "the tunnel node {name} never became {} — the row says online: {}",
+            if expected { "online" } else { "offline" },
+            read_tun(app, name).await.online
+        );
+    }
+
     /// A second session under a name that is already registered is
     /// **not** refused any more: the node holds both, the first one
     /// stays the Active session and the second one is a Standby
@@ -1341,6 +1363,7 @@ mod tests {
 
         // The second session is not a failure: the row carries no
         // error and the node is online (issue #291, R2).
+        wait_for_tun_online(&app, "office-dup", true).await;
         let row = read_tun(&app, "office-dup").await;
         assert_eq!(row.last_error_kind, None);
         assert!(row.online);
@@ -1469,6 +1492,7 @@ mod tests {
             Some(second_id),
             "the standby took over"
         );
+        wait_for_tun_online(&app, "office-failover", true).await;
         assert!(read_tun(&app, "office-failover").await.online);
 
         // The late cleanup of the dead session must not take the
@@ -1513,15 +1537,11 @@ mod tests {
         let only =
             RawTunnelClient::connect(&addr, "office-last", "the-right-token", None, None).await;
         wait_for_session_count(&app, "office-last", 1).await;
+        wait_for_tun_online(&app, "office-last", true).await;
         assert!(read_tun(&app, "office-last").await.online);
 
         drop(only);
-        for _ in 0..500 {
-            if !read_tun(&app, "office-last").await.online {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_tun_online(&app, "office-last", false).await;
         let row = read_tun(&app, "office-last").await;
         assert!(
             !row.online,
