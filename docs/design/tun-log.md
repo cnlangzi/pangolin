@@ -213,11 +213,20 @@ origin (`cache_hit == Some(false)`) does produce one.
 
 ### The failure row
 
-The request fields come from the access-log entry when `response_filter`
+The request fields come from the access-log entry when `record_access_log`
 already ran (the entry took ownership of the request's strings), and
 from the request state otherwise — the same arrangement the traffic
 sample uses. The `status` is the one the **client** was answered with,
 not the upstream's.
+
+**One failure can leave two error rows.** A tunnel stream that breaks
+under a request is reported twice: once as a tun-level `stream_broken`
+row (the bridge saw the stream die, and a pooled stream belongs to no
+single request), and once as a request-level `upstream_error` row from
+the `logging` hook — the error pingora raised when the socket died is
+not one the gateway classified. The two answer different questions
+("which stream died?" and "what did the client get?"), and both are on
+one timeline.
 
 ### The handshake mirror
 

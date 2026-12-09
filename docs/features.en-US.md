@@ -22,7 +22,7 @@ questions, so they are stored and read separately:
 | Referral log | Which external sites send traffic here, and how much | `referer-YYYY-MM-DD.jsonl`, rotated daily at UTC | `/logs/referers` |
 | Tun log | What the tunnel side did: which requests it relayed, where it failed | In-memory ring buffer, **lost on restart** | `/logs/tun` |
 
-The crawler log is the only one of the three that contains **verified crawlers
+The crawler log is the only one of the four that contains **verified crawlers
 only**. The verification rule is in
 [Crawler identification and per-site exemption](#crawler-identification-and-per-site-exemption).
 
