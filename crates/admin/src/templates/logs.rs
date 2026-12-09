@@ -34,6 +34,14 @@
 //! [`BotLogsStatsTemplate`] is the sibling page at
 //! `/logs/bots/stats`: one UTC file, exact host, bot and URL
 //! rollups.
+//!
+//! ## `/logs/tun` (issue #293)
+//!
+//! [`TunLogsTemplate`] renders the tun log's live view: the requests
+//! that went through a tun, the tunnel-layer failures with their
+//! machine-readable classification, and the tunnel nodes coming and
+//! going. The page is a static shell — the rows are pushed by the
+//! browser's `EventSource('/api/logs/tun/stream')` connection.
 
 use askama::Template;
 
@@ -86,6 +94,30 @@ pub struct LogsTemplate<'a> {
     #[allow(dead_code)]
     pub csrf_token: String,
     /// Active-nav token. `"logs"` highlights the Logs nav link.
+    pub active_nav: &'a str,
+    /// The interface language this page is rendered in.
+    pub lang: Lang,
+}
+
+/// Full-page template for `GET /logs/tun` (issue #293).
+///
+/// The tun log's live view: the requests that went through a tun, the
+/// tunnel-layer failures with their machine-readable classification,
+/// and the tunnel nodes coming and going.
+///
+/// The page has **no** server-side state: the rows arrive over the
+/// `EventSource('/api/logs/tun/stream')` connection the browser opens
+/// once the page loads, so the struct carries the standard three
+/// fields only.
+#[derive(Template)]
+#[template(path = "pages/logs_tun.html")]
+pub struct TunLogsTemplate<'a> {
+    /// CSRF token for the current session. Same convention as
+    /// [`LogsTemplate`]: not used in the rendered HTML (no forms).
+    #[allow(dead_code)]
+    pub csrf_token: String,
+    /// Active-nav token. `"logs-tun"` highlights the Tun Log nav
+    /// link.
     pub active_nav: &'a str,
     /// The interface language this page is rendered in.
     pub lang: Lang,

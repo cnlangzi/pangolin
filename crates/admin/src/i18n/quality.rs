@@ -211,6 +211,8 @@ const ALLOWED_ENGLISH_TEXT: &[&str] = &[
     "log.referer.dir",
     "log.referer.recent",
     "log.traffic.enabled",
+    "log.tun.capacity",
+    "log.tun.recent",
     // The gateway's own request headers.
     "P-Client-Country",
     "P-Client-Ip",

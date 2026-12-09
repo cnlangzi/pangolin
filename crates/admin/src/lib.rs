@@ -290,6 +290,8 @@ pub async fn handle(
             routes::ratelimit::handle_add_rule(&app, &merged_params, &csrf_token, lang).await?
         }
         ("logs", "GET") => routes::logs::render(&app, &csrf_token, lang).await?,
+        // Tun log — what the tunnels carried (issue #293).
+        ("logs/tun", "GET") => routes::logs::render_tun(&app, &csrf_token, lang).await?,
         ("logs/bots", "GET") => routes::logs::render_bots(&app, &csrf_token, lang).await?,
         ("logs/bots/history", "GET") => {
             routes::logs::render_bots_history(&app, &csrf_token, &merged_params, lang).await?

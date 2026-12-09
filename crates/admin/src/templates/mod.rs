@@ -61,7 +61,7 @@ pub use logs::{
     RefererHistoryFilter, RefererHistoryStatsPage, RefererHistorySummary,
     RefererLogsHistoryTemplate, RefererLogsStatsTemplate, RefererLogsSummaryView,
     RefererLogsTemplate, RefererSiteOption, RefererStatsHostRow, RefererStatsPathRow,
-    referer_subnav, subnav,
+    TunLogsTemplate, referer_subnav, subnav,
 };
 pub use ratelimit::{
     RateLimitKpisView, RateLimitPageTemplate, RateLimitRulesView, RateLimitSitesView, RuleRow,
