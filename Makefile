@@ -60,8 +60,9 @@ ifeq ($(PLAY_TUN_CONFIG_ORIGIN),environment)
 PLAY_TUN_CONFIG := $(PLAY_TUN_CONFIG_ENV)
 endif
 export
-# The two capture variables are bookkeeping, not settings: exporting
-# them would turn them into Ansible host facts.
+# The two capture variables are bookkeeping, not settings: keep them
+# out of the recipes' environment, which is what the playbooks
+# bridge with `lookup('env', …)`.
 unexport PLAY_TUN_CONFIG_ORIGIN PLAY_TUN_CONFIG_ENV
 endif
 
@@ -503,11 +504,13 @@ ci-full: fmt-check clippy test test-e2e build build-dist
 
 play: play-ngx play-tun
 
-# Ansible picks up every exported env var as a host fact, so `ngx_*`
-# and `tun_*` defined in `.env` flow straight into the
-# `{{ ngx_admin_password }}` template substitutions without touching
-# `deploy/playbooks/hosts`. `ANSIBLE_LOAD_CALLBACK_PLUGINS=1` is not
-# needed — plain env vars are auto-injected by Ansible since 2.x.
+# The `vars:` block of each playbook bridges `.env` into the
+# lowercase `ngx_*` / `tun_*` names the templates expect, with
+# `lookup('env', …)` — Ansible does not put the controller's
+# environment into the template namespace on its own (see the
+# `vars:` comment in `deploy/playbooks/ngx.yml`). The bridge is the
+# only place that knows about the casing mismatch, so
+# `deploy/playbooks/hosts` stays as it is.
 #
 # Each recipe sources `.env` from the project root (`$(CURDIR)`) and
 # only then `cd`s into `deploy/playbooks` — a bare `cd … && . ./.env`
@@ -553,15 +556,15 @@ play-ngx-qa: warn-env-fallback
 # (which means `deploy`). Everything else is an error.
 play_tun_config_value = $(strip $(PLAY_TUN_CONFIG))
 # `.env` may quote a value (its rules say the quotes are stripped).
-# Make's `include` strips the double quotes but keeps the single
-# ones, and a value that arrives through the environment keeps both —
+# Make's `include` keeps the quotes, and so does the environment —
 # so every spelling of a value is accepted here.
 play_tun_config_deploy = deploy 'deploy' "deploy"
 play_tun_config_skip = skip 'skip' "skip"
 play_tun_config_ok = $(if $(strip $(1)),$(if $(filter 1,$(words $(1))),$(if $(filter $(play_tun_config_deploy) $(play_tun_config_skip),$(word 1,$(1))),yes,),),yes)
 play_tun_upload_config = $(if $(call play_tun_config_ok,$(play_tun_config_value)),$(if $(filter $(play_tun_config_skip),$(word 1,$(play_tun_config_value))),false,true),$(error PLAY_TUN_CONFIG must be 'deploy' or 'skip' (got '$(play_tun_config_value)')))
-# Bookkeeping, not settings: the bare `export` above would turn them
-# into Ansible host facts.
+# Bookkeeping, not settings: the bare `export` above would put them
+# into the recipes' environment, which is what the playbooks bridge
+# with `lookup('env', …)`.
 unexport play_tun_config_value play_tun_config_deploy play_tun_config_skip play_tun_config_ok play_tun_upload_config
 
 # The switch is read through the lazy variable above, so the recipe

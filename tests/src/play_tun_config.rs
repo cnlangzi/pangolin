@@ -12,7 +12,7 @@
 //! task graph is checked by parsing its YAML.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
@@ -41,14 +41,6 @@ const TUN_ROLE_TASKS: [&str; 10] = [
 /// the switch protects.
 const REMOTE_TUN_CONFIG: &str = "/usr/local/pangolin/tun.yml";
 
-/// A host tool on the `PATH`, if the host has it.
-fn host_tool(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
-}
-
 /// Run `make -n -f <repo>/Makefile <target>` in `cwd`.
 ///
 /// `-n` prints the recipe instead of running it, so the deploy never
@@ -56,14 +48,10 @@ fn host_tool(name: &str) -> Option<PathBuf> {
 /// the ambient environment of the developer — and of the `make` that
 /// runs `cargo test` — must not decide the outcome.
 ///
-/// `None` when the host has no `make`: the repository's whole
-/// workflow runs through it, but a developer without it can still run
-/// the rest of the suite.
+/// `None` when the host cannot run `make` at all: the repository's
+/// whole workflow runs through it, but a developer without it can
+/// still run the rest of the suite.
 fn make_dry_run(cwd: &Path, target: &str, play_tun_config: Option<&str>) -> Option<Output> {
-    if host_tool("make").is_none() {
-        eprintln!("make is missing — skipping");
-        return None;
-    }
     let mut cmd = Command::new("make");
     cmd.arg("-n")
         .arg("-f")
@@ -80,7 +68,13 @@ fn make_dry_run(cwd: &Path, target: &str, play_tun_config: Option<&str>) -> Opti
     if let Some(value) = play_tun_config {
         cmd.env("PLAY_TUN_CONFIG", value);
     }
-    Some(cmd.output().expect("make must be runnable"))
+    match cmd.output() {
+        Ok(output) => Some(output),
+        Err(e) => {
+            eprintln!("make is not runnable here ({e}) — skipping");
+            None
+        }
+    }
 }
 
 /// The stdout of a `make` run.
@@ -214,6 +208,80 @@ fn play_tun_reads_play_tun_config_from_dot_env() {
     }
 }
 
+/// The explicit `deploy` value — the one the role's failure message
+/// tells the operator to run — keeps the config upload on.
+#[test]
+fn play_tun_uploads_config_when_play_tun_config_is_deploy() {
+    let dir = deploy_dir();
+
+    // Through the environment.
+    for value in ["deploy", "'deploy'", "\"deploy\""] {
+        let Some(output) = make_dry_run(dir.path(), "play-tun", Some(value)) else {
+            return;
+        };
+
+        assert!(
+            output.status.success(),
+            "`PLAY_TUN_CONFIG={value}` must be accepted:\n{}",
+            stderr_of(&output)
+        );
+        let stdout = stdout_of(&output);
+        assert!(
+            stdout.contains("-e tun_config_upload=true"),
+            "`PLAY_TUN_CONFIG={value}` must re-render the tun config:\n{stdout}"
+        );
+    }
+
+    // And through `.env`.
+    for value in ["deploy", "'deploy'", "\"deploy\""] {
+        fs::write(
+            dir.path().join(".env"),
+            format!("PLAY_TUN_CONFIG={value}\n"),
+        )
+        .expect("write .env");
+
+        let Some(output) = make_dry_run(dir.path(), "play-tun", None) else {
+            return;
+        };
+
+        assert!(
+            output.status.success(),
+            "`PLAY_TUN_CONFIG={value}` in `.env` must be accepted:\n{}",
+            stderr_of(&output)
+        );
+        let stdout = stdout_of(&output);
+        assert!(
+            stdout.contains("-e tun_config_upload=true"),
+            "`.env`'s `PLAY_TUN_CONFIG={value}` must re-render the tun config:\n{stdout}"
+        );
+    }
+}
+
+/// A shell variable wins over `.env` — the rule the Makefile's header
+/// states for every var. GNU make resolves it the other way round (a
+/// makefile assignment beats the environment), so the Makefile
+/// restores the environment's value after it includes `.env`.
+#[test]
+fn play_tun_prefers_the_shell_value_over_dot_env() {
+    let dir = deploy_dir();
+    fs::write(dir.path().join(".env"), "PLAY_TUN_CONFIG=deploy\n").expect("write .env");
+
+    let Some(output) = make_dry_run(dir.path(), "play-tun", Some("skip")) else {
+        return;
+    };
+
+    assert!(
+        output.status.success(),
+        "the deploy must succeed:\n{}",
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
+    assert!(
+        stdout.contains("-e tun_config_upload=false"),
+        "the shell's `skip` must win over `.env`'s `deploy`:\n{stdout}"
+    );
+}
+
 /// A value the switch does not define aborts the deploy. It must not
 /// fall back to `deploy`: a typo would overwrite the very config the
 /// operator wanted to keep.
@@ -297,6 +365,19 @@ fn tun_role_only_uploads_config_when_tun_config_upload_is_true() {
         Some(true),
         "the playbook's default must upload the config"
     );
+
+    // The role carries the same default, so a play that includes it
+    // without defining the var still deploys: Ansible's `bool` filter
+    // raises on an undefined variable, and the `when:` guards would
+    // fail on it.
+    let defaults = read_repo_file("deploy/playbooks/roles/tun/defaults/main.yml");
+    let parsed: serde_yaml::Value =
+        serde_yaml::from_str(&defaults).expect("the role's defaults must be YAML");
+    assert_eq!(
+        parsed.get("tun_config_upload").and_then(|v| v.as_bool()),
+        Some(true),
+        "the role's default must upload the config"
+    );
 }
 
 /// With the upload skipped, the role checks that the remote config is
@@ -318,7 +399,7 @@ fn tun_role_fails_fast_when_skipping_upload_without_remote_config() {
         "the check must look at the config the tun client reads"
     );
     assert_eq!(
-        when_of(&stat_task),
+        when_of(stat_task),
         Some("not (tun_config_upload | bool)"),
         "the check only runs when the upload is skipped"
     );
@@ -383,6 +464,12 @@ fn tun_role_fails_fast_when_skipping_upload_without_remote_config() {
 
 /// The deploy targets produce no file, so a file or directory of the
 /// same name in the repository root must not turn them into a no-op.
+///
+/// This pins the requirement, not a regression: the phony
+/// `warn-env-fallback` prerequisite already forces the recipes to run,
+/// so the targets behave the same with or without the `.PHONY`
+/// entries. It fails if the recipes ever start reporting themselves
+/// as up to date.
 #[test]
 fn play_targets_run_even_when_a_same_named_file_exists() {
     let dir = deploy_dir();
