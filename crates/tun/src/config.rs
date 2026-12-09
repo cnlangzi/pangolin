@@ -490,8 +490,10 @@ mod tests {
             if cfg!(windows) {
                 // %LOCALAPPDATA%\Pangolin\lock — the jail cleared
                 // LOCALAPPDATA, so the temporary directory stands in.
+                // `ends_with` matches whole path components, so the
+                // two are compared as one path.
                 assert!(
-                    dir.ends_with("Pangolin") && dir.ends_with("lock"),
+                    dir.ends_with(Path::new("Pangolin").join("lock")),
                     "unexpected default lock directory: {}",
                     dir.display()
                 );

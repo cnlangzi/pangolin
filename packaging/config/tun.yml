@@ -25,6 +25,13 @@
 # user cannot write to. The packaged service therefore names them
 # explicitly, under `/var/lib/pangolin-tun/`.
 #
+# `lock_dir` is where the single-instance lock file lives — the lock
+# that keeps a second tun with the same `name` off this machine. It
+# is named explicitly for the same reason, and for one more: the
+# default falls back to `/tmp` for a system service (no
+# `XDG_RUNTIME_DIR`), and `/tmp` is shared with every other user on
+# the machine. The tun creates the directory if it does not exist.
+#
 # The full field reference is
 # https://github.com/cnlangzi/pangolin/blob/main/docs/configuration.md
 
@@ -34,3 +41,4 @@ name: local
 transport: auto
 pin_path: /var/lib/pangolin-tun/tun.pins
 quic_failure_path: /var/lib/pangolin-tun/tun.quic-fail
+lock_dir: /var/lib/pangolin-tun/lock

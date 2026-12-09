@@ -101,6 +101,14 @@ fn take_instance_lock(dir: &Path, name: &str) -> Result<Option<InstanceLock>> {
             log::warn!("{err} — the tunnel runs without the single-instance lock");
             Ok(None)
         }
+        // Unreachable from the binary: the configuration loader
+        // refuses a name the lock cannot use, before the lock is
+        // taken. It is a configuration error, so the tunnel must not
+        // start.
+        Err(err @ LockError::InvalidName { .. }) => {
+            log::error!("{err}");
+            Err(err.into())
+        }
     }
 }
 

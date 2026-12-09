@@ -1157,7 +1157,10 @@ impl TunProcess {
         // suite runs its tests in parallel and several of them start
         // a tun with the same name, each against its own gateway —
         // they are separate deployments, not a duplicate start, so
-        // each tun gets its own lock directory.
+        // each tun gets its own lock directory.  The directory goes
+        // through the environment rather than the file: a path in a
+        // YAML scalar is a quoting question, and the loader's
+        // `TUN_*` override is the same knob.
         let lock_dir = tmpdir.path().join("lock");
         let tun_config = format!(
             r#"
@@ -1165,7 +1168,6 @@ server: {server}
 name: {name}
 token: {token}
 transport: {transport}
-lock_dir: '{lock_dir}'
 log:
   level: debug
 "#,
@@ -1173,7 +1175,6 @@ log:
             name = name,
             token = token,
             transport = transport,
-            lock_dir = lock_dir.display(),
         );
         let config_path = tmpdir.path().join("tun.yml");
         std::fs::write(&config_path, &tun_config).expect("write tun.yml");
@@ -1200,6 +1201,9 @@ log:
         cmd.env_remove("all_proxy");
         cmd.env_remove("NO_PROXY");
         cmd.env_remove("no_proxy");
+        // The tun's own instance lock (issue #290) — see the comment
+        // on the lock directory above.
+        cmd.env("TUN_LOCK_DIR", &lock_dir);
         let (child, log, log_tasks) = spawn_with_log_capture(cmd);
 
         // The tun's own "connected to ngx ... over <transport>" log is

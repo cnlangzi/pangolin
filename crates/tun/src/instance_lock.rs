@@ -33,13 +33,34 @@ const LOCK_FILE_PREFIX: &str = "pangolin-tun-";
 /// The suffix of a lock file's name.
 const LOCK_FILE_SUFFIX: &str = ".lock";
 
+/// The width of the pid record in the lock file.
+///
+/// The record is a fixed width so that a holder always writes the
+/// same number of bytes: the lock file keeps exactly one record, and
+/// writing it never has to truncate anything.
+const PID_RECORD_WIDTH: usize = 10;
+
 /// The lock file a tun `name` uses inside `dir`.
 ///
-/// The name is validated by the configuration loader (`^[a-z0-9_-]+$`,
-/// at most 32 characters), so it is safe to use as a file name — no
-/// escaping, no path traversal.
+/// The name has to be one the configuration loader accepts
+/// (`^[a-z0-9_-]+$`, at most 32 characters) — [`acquire`] refuses
+/// anything else. This function only builds a path; it does no I/O.
 pub fn lock_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{LOCK_FILE_PREFIX}{name}{LOCK_FILE_SUFFIX}"))
+}
+
+/// Whether a tun `name` may be used as a lock file's name.
+///
+/// The configuration loader enforces the same rule before the tun
+/// starts; the lock repeats it because its entry point is public and
+/// a name that escaped the lock directory would put the lock
+/// somewhere else entirely.
+fn name_is_usable(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
 /// The per-name instance lock, held for as long as this value lives.
@@ -69,29 +90,27 @@ impl InstanceLock {
     /// the kernel's lock does. A stale PID left behind by a dead
     /// holder is therefore harmless.
     ///
+    /// The record is a fixed width, so a holder always writes the
+    /// same number of bytes and the lock file keeps exactly one
+    /// record: nothing has to be truncated, and a record that is not
+    /// ours can only lose the bytes we write.
+    ///
     /// The record goes through the *same* handle that holds the
     /// lock. A Windows byte-range lock denies every other handle —
     /// including a second handle of this very process — access to the
     /// locked range, so a second handle could not write the record.
     fn record_holder_pid(&self) -> io::Result<()> {
-        let record = format!("{}\n", std::process::id());
+        let record = format!("{:0width$}\n", std::process::id(), width = PID_RECORD_WIDTH);
         let mut file = &self.file;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(record.as_bytes())?;
-        file.flush()?;
-        // Drop whatever a previous holder left behind.  This is
-        // best-effort — the record is the *first line* of the file,
-        // so a stale tail does not mislead a reader, and the
-        // truncation may be refused on a platform that locks the
-        // range the file occupies.
-        let _ = file.set_len(record.len() as u64);
-        Ok(())
+        file.flush()
     }
 }
 
 /// Why the tun could not take its instance lock.
 ///
-/// The two variants are not the same kind of news. `Contended` says
+/// The variants are not the same kind of news. `Contended` says
 /// another tun for this name is already running on this machine — a
 /// local duplicate start — and the process must not start. `System`
 /// says the operating system refused the lock (an unwritable
@@ -100,15 +119,28 @@ impl InstanceLock {
 /// the single-instance guarantee.
 #[derive(Debug)]
 pub enum LockError {
+    /// The tun name cannot be used as a lock file's name.
+    ///
+    /// The configuration loader refuses such a name before the tun
+    /// starts; the lock refuses it too, because a name that escaped
+    /// the lock directory would put the lock somewhere else.
+    InvalidName {
+        /// The name that was refused.
+        name: String,
+    },
     /// Another process holds the lock for this tun name.
     Contended {
         /// The tun name the lock belongs to.
         name: String,
         /// The lock file that is held.
         path: PathBuf,
-        /// The PID of the holder, when the lock file could be read.
+        /// The PID the holder recorded in the lock file, when it could
+        /// be read.
         ///
-        /// A Windows byte-range lock denies every *other* process
+        /// The record is written by the holder *after* it takes the
+        /// lock, so it can be out of date: a contender that lost the
+        /// race in that window reads the previous holder's record. A
+        /// Windows byte-range lock also denies every *other* process
         /// access to the locked range, so the PID is usually missing
         /// there. The message says so instead of guessing.
         holder_pid: Option<u32>,
@@ -128,6 +160,10 @@ pub enum LockError {
 impl fmt::Display for LockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            LockError::InvalidName { name } => write!(
+                f,
+                "'{name}' is not a usable tun name — it must match ^[a-z0-9_-]+$ and be at most 32 characters"
+            ),
             LockError::Contended {
                 name,
                 path,
@@ -139,7 +175,10 @@ impl fmt::Display for LockError {
                     path.display()
                 )?;
                 match holder_pid {
-                    Some(pid) => write!(f, ", held by pid {pid}"),
+                    Some(pid) => write!(
+                        f,
+                        ", held by pid {pid} (the pid recorded in the lock file — it may be out of date)"
+                    ),
                     None => write!(f, ", held by a process whose pid could not be read"),
                 }
             }
@@ -156,7 +195,7 @@ impl std::error::Error for LockError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             LockError::System { source, .. } => Some(source),
-            LockError::Contended { .. } => None,
+            LockError::Contended { .. } | LockError::InvalidName { .. } => None,
         }
     }
 }
@@ -167,7 +206,7 @@ impl std::error::Error for LockError {
 /// caller keeps it alive for the whole run of the process. The
 /// directory is created when it does not exist.
 ///
-/// The two failure modes are kept apart on purpose:
+/// The failure modes are kept apart on purpose:
 ///
 /// * [`LockError::Contended`] — another process holds the lock. The
 ///   caller must not start the tunnel: that is a local duplicate
@@ -175,7 +214,14 @@ impl std::error::Error for LockError {
 /// * [`LockError::System`] — the system refused the lock. The caller
 ///   may keep running: the single-instance guarantee is lost, but the
 ///   tunnel still works.
+/// * [`LockError::InvalidName`] — the name cannot be used as a file
+///   name. The caller must not start: the configuration is wrong.
 pub fn acquire(dir: &Path, name: &str) -> Result<InstanceLock, LockError> {
+    if !name_is_usable(name) {
+        return Err(LockError::InvalidName {
+            name: name.to_string(),
+        });
+    }
     let path = lock_path(dir, name);
 
     if let Err(source) = fs::create_dir_all(dir) {
@@ -189,13 +235,21 @@ pub fn acquire(dir: &Path, name: &str) -> Result<InstanceLock, LockError> {
     // Read-write, because the holder records its PID in the file; the
     // lock itself does not need the write access. The file is never
     // truncated on open — it may carry the previous holder's record.
-    let file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    // `O_NOFOLLOW`: the lock directory may be one anybody can write
+    // (the `/tmp` fallback is), and a symlink planted under the lock
+    // file's name would send the lock — and the pid record — into
+    // whatever it points at. Refusing to follow it keeps the lock on
+    // the file the tun means to lock. Windows has no equivalent flag,
+    // but its default lock directory lives in the user's own profile,
+    // which nobody else can write.
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match options.open(&path) {
         Ok(file) => file,
         Err(source) => {
             return Err(LockError::System {
@@ -244,7 +298,12 @@ fn read_holder_pid(file: &File) -> Option<u32> {
     let mut file = file;
     let mut record = String::new();
     file.seek(SeekFrom::Start(0)).ok()?;
-    file.read_to_string(&mut record).ok()?;
+    // The record is a fixed-width number; a few bytes past it are
+    // enough, and the bound keeps a file that is not ours from being
+    // read to its end.
+    file.take((PID_RECORD_WIDTH + 2) as u64)
+        .read_to_string(&mut record)
+        .ok()?;
     record.lines().next()?.trim().parse().ok()
 }
 
@@ -337,6 +396,44 @@ mod tests {
         acquire(dir.path(), "office").expect("the lock is free again");
     }
 
+    /// A name that would escape the lock directory is refused: the
+    /// lock's entry point is public, so it cannot rely on the
+    /// configuration loader's validation alone.
+    #[test]
+    fn a_name_that_would_escape_the_lock_directory_is_refused() {
+        let dir = tempdir().expect("a temporary directory");
+        for name in ["../escape", "office/../escape", "", "Office", "a name"] {
+            match acquire(dir.path(), name) {
+                Err(LockError::InvalidName { name: refused }) => assert_eq!(refused, name),
+                other => panic!("the name {name:?} must be refused, got {other:?}"),
+            }
+        }
+    }
+
+    /// A symlink under the lock file's name is not followed: the lock
+    /// has to land on the file the tun means to lock, and the pid
+    /// record has to land in the lock file — not in whatever the link
+    /// points at.
+    #[test]
+    #[cfg(unix)]
+    fn a_symlink_under_the_lock_file_name_is_not_followed() {
+        let dir = tempdir().expect("a temporary directory");
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"not the lock file").expect("the victim is written");
+        let path = lock_path(dir.path(), "office");
+        std::os::unix::fs::symlink(&victim, &path).expect("the symlink is planted");
+
+        match acquire(dir.path(), "office") {
+            Err(LockError::System { .. }) => {}
+            other => panic!("a symlink must not be locked, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(&victim).expect("the victim is readable"),
+            b"not the lock file",
+            "the file the symlink points at must not be touched"
+        );
+    }
+
     /// The holder records its PID in the lock file, so a refused
     /// process can say who it is fighting with.
     ///
@@ -353,10 +450,15 @@ mod tests {
         let mut record = String::new();
         file.read_to_string(&mut record)
             .expect("the record is readable");
-        let pid = std::process::id().to_string();
         assert_eq!(
-            record.lines().next().map(str::trim),
-            Some(pid.as_str()),
+            record
+                .lines()
+                .next()
+                .map(str::trim)
+                .unwrap_or_default()
+                .parse::<u32>()
+                .ok(),
+            Some(std::process::id()),
             "the lock file must carry the holder's pid: {record:?}"
         );
     }
@@ -375,10 +477,15 @@ mod tests {
         let mut record = String::new();
         file.read_to_string(&mut record)
             .expect("the record is readable");
-        let pid = std::process::id().to_string();
         assert_eq!(
-            record.lines().next().map(str::trim),
-            Some(pid.as_str()),
+            record
+                .lines()
+                .next()
+                .map(str::trim)
+                .unwrap_or_default()
+                .parse::<u32>()
+                .ok(),
+            Some(std::process::id()),
             "the stale record must be replaced by ours: {record:?}"
         );
     }
@@ -470,17 +577,9 @@ mod tests {
     fn the_lock_is_released_when_the_holder_is_killed() {
         let dir = tempdir().expect("a temporary directory");
         let marker = dir.path().join("held");
-        let mut child = Command::new(std::env::current_exe().expect("the test binary"))
-            .args(["--exact", "instance_lock::tests::lock_holder_child"])
-            .env("PANGOLIN_TUN_LOCK_DIR", dir.path())
-            .env("PANGOLIN_TUN_LOCK_NAME", "killed")
-            .env("PANGOLIN_TUN_LOCK_MARKER", &marker)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the helper starts");
+        let mut child = HolderChild::spawn(dir.path(), &marker);
 
-        wait_for_the_holder(&marker, &mut child);
+        wait_for_the_holder(&marker, child.process_mut());
         match acquire(dir.path(), "killed") {
             Err(LockError::Contended { .. }) => {}
             other => panic!("the running holder must keep the lock, got {other:?}"),
@@ -489,10 +588,45 @@ mod tests {
         // SIGKILL on Unix, TerminateProcess on Windows: neither gives
         // the process a chance to clean up, and both release the
         // lock.
-        child.kill().expect("the helper is killed");
-        child.wait().expect("the helper is reaped");
+        child.process_mut().kill().expect("the helper is killed");
+        child.process_mut().wait().expect("the helper is reaped");
 
         acquire(dir.path(), "killed").expect("the lock is free after the holder died");
+    }
+
+    /// The helper process of
+    /// [`the_lock_is_released_when_the_holder_is_killed`].
+    ///
+    /// `std::process::Child` does not kill on drop, so a test that
+    /// panics would leave the helper running — holding the lock in a
+    /// directory that is about to be deleted. The guard kills it
+    /// instead.
+    struct HolderChild(std::process::Child);
+
+    impl HolderChild {
+        fn spawn(dir: &Path, marker: &Path) -> Self {
+            let child = Command::new(std::env::current_exe().expect("the test binary"))
+                .args(["--exact", "instance_lock::tests::lock_holder_child"])
+                .env("PANGOLIN_TUN_LOCK_DIR", dir)
+                .env("PANGOLIN_TUN_LOCK_NAME", "killed")
+                .env("PANGOLIN_TUN_LOCK_MARKER", marker)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("the helper starts");
+            Self(child)
+        }
+
+        fn process_mut(&mut self) -> &mut std::process::Child {
+            &mut self.0
+        }
+    }
+
+    impl Drop for HolderChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     /// The child process of

@@ -407,10 +407,19 @@ jobs:
   # the mutual exclusion, the release of a killed holder and the
   # recovery after a crash are all properties of the kernel's lock, so
   # they have to be exercised on the platform that implements it.
+  #
+  # The holder's *pid* is the one part the job cannot check: a
+  # Windows byte-range lock denies the contender read access to the
+  # locked range, so the refusal there names no pid at all. That is
+  # why the pid assertions are Unix-only — see
+  # `instance_lock::tests::the_refusal_names_the_holder_pid`.
   # ----------------------------------------------------------------
   test-windows:
     name: Unit tests (Windows)
     runs-on: windows-latest
+    # A hung test must not sit on a Windows runner for the six-hour
+    # default: the lock tests wait for a child process.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -429,6 +438,11 @@ jobs:
           key: ${{ runner.os }}-cargo-win-unit-1.96-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
           restore-keys: |
             ${{ runner.os }}-cargo-win-unit-1.96-
+            # The `smoke-cross` job compiles `-p tun` natively on this
+            # same runner image; its snapshot carries the native
+            # dependencies (ring, the bundled sqlite), so the job does
+            # not have to build them a second time.
+            ${{ runner.os }}-windows-latest--cargo-smoke-1.96-
 
       - name: Run the tun's unit tests
         run: cargo test -p tun

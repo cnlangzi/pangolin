@@ -4613,6 +4613,7 @@ dependencies = [
  "clap",
  "env_logger",
  "figment",
+ "libc",
  "log",
  "pangolin-core",
  "pangolin-tun",

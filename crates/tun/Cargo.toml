@@ -32,6 +32,15 @@ clap.workspace = true
 pangolin-tun.workspace = true
 pangolin-core = { path = "../pangolin-core" }
 
+# Unix only: the instance lock opens its lock file with `O_NOFOLLOW`
+# so that a symlink planted in a shared lock directory cannot send the
+# lock — and the pid record — into whatever it points at. The flag has
+# no portable value (`libc` knows it per platform), and Windows has no
+# equivalent: its default lock directory lives in the user's own
+# profile, which nobody else can write.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 # `figment::Jail` lives behind the `test` feature flag — used by the
 # config tests to sandbox `TUN_*` env vars that the Makefile's

@@ -373,6 +373,13 @@ fn the_tunnel_config_template_parses_with_the_real_parser() {
         config.quic_failure_path,
         Some(PathBuf::from("/var/lib/pangolin-tun/tun.quic-fail"))
     );
+    assert_eq!(
+        config.lock_dir,
+        Some(PathBuf::from("/var/lib/pangolin-tun/lock")),
+        "the instance lock has to live under /var/lib — the default falls back to /tmp for a \
+         system service (no XDG_RUNTIME_DIR), and /tmp is shared with every other user on the \
+         machine"
+    );
 }
 
 /// Neither template may carry a relative path.
@@ -427,6 +434,9 @@ fn every_path_in_the_config_templates_is_absolute() {
     }
     if let Some(quic) = &tun.quic_failure_path {
         paths.push(quic.clone());
+    }
+    if let Some(lock) = &tun.lock_dir {
+        paths.push(lock.clone());
     }
 
     for path in paths {

@@ -7,7 +7,8 @@
 //!
 //! The tunnel's wire protocol and the client itself live in the
 //! published `pangolin-tun` crate (issue #159); this crate is the
-//! configuration and the binary that ships it.
+//! configuration, the single-instance lock the binary takes at
+//! startup, and the binary that ships them.
 
 pub mod config;
 pub mod instance_lock;
