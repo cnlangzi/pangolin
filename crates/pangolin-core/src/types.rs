@@ -424,22 +424,19 @@ pub enum TunErrorKind {
     Disabled,
     /// The tun speaks a protocol version the gateway does not.
     ProtocolVersion,
-    /// A session under the same name is already registered.
-    DuplicateName,
 }
 
 impl TunErrorKind {
     /// Every kind — the closed set the pages and the dashboard map.
-    pub const ALL: [TunErrorKind; 5] = [
+    pub const ALL: [TunErrorKind; 4] = [
         TunErrorKind::TokenMismatch,
         TunErrorKind::Expired,
         TunErrorKind::Disabled,
         TunErrorKind::ProtocolVersion,
-        TunErrorKind::DuplicateName,
     ];
 
     /// The kind a stored `tun.last_error_kind` names, if it names one of
-    /// the five. `None` for a value an older or newer gateway wrote.
+    /// the four. `None` for a value an older or newer gateway wrote.
     pub fn from_stored(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.as_str() == value)
     }
@@ -451,7 +448,6 @@ impl TunErrorKind {
             TunErrorKind::Expired => "expired",
             TunErrorKind::Disabled => "disabled",
             TunErrorKind::ProtocolVersion => "protocol_version",
-            TunErrorKind::DuplicateName => "duplicate_name",
         }
     }
 }

@@ -41,7 +41,7 @@ pub struct TunView {
     /// carries the token or its sha256.
     pub last_error: Option<String>,
     /// One of `token_mismatch` / `expired` / `disabled` /
-    /// `protocol_version` / `duplicate_name`, or `null`.
+    /// `protocol_version`, or `null`.
     pub last_error_kind: Option<String>,
     /// When the gateway recorded `last_error`, or `null`.
     pub last_error_at: Option<DateTime<Utc>>,

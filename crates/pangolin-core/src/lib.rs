@@ -51,6 +51,7 @@ pub mod supervisor;
 mod topn;
 pub mod traffic;
 pub mod tun_log;
+pub mod tunnel_session;
 pub mod types;
 
 pub use app::{
@@ -105,6 +106,10 @@ pub use traffic::{
     classify_route, normalize_path,
 };
 pub use tun_log::{MAX_TUN_LOG_BUFFER, TunLogBuffer, TunLogEntry, TunLogKind};
+pub use tunnel_session::{
+    NodeSnapshot, Registration, Removal, SessionCloser, SessionError, SessionRegistry, TunSession,
+    log_session_disconnected, log_session_failover, log_session_registered, log_session_selected,
+};
 pub use types::{
     BackendKind, BadbotsEvidencePolicy, BadbotsSettings, Cert, CertErrorClass, CertStatus,
     ChallengeKind, ChallengeType, ConfigWriteSource, DnsProvider, DnsProviderKind, Domain,

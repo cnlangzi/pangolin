@@ -517,7 +517,12 @@ is the closed set to localise and aggregate on:
 | `expired` | the token's `expires_at` is in the past |
 | `disabled` | the row is `enabled = 0` |
 | `protocol_version` | the tun speaks a protocol version the gateway does not |
-| `duplicate_name` | a session under the same name is already registered |
+
+The `duplicate_name` kind is gone (issue #291): a tunnel node can hold
+several sessions at once, so a second connection under the same name
+is not a failure any more. A row that still carries the old value
+shows it verbatim — it is an identifier outside the closed set — and
+the gateway never writes it again.
 
 `last_error_transport` is `quic` or `tcp`. The text never carries the
 token or its sha256, and a successful connection clears all four — the

@@ -110,10 +110,11 @@ impl L4Connect for TunnelConnector {
         // The session is looked up per request, not per peer: a tun
         // may come and go while the gateway is running, and a stale
         // handle must not be reused.
-        let transport = {
-            let sessions = self.app.tun_sessions.read().await;
-            sessions.get(&self.tun_name).cloned()
-        };
+        //
+        // The **Active** session carries the traffic — a node may
+        // hold several sessions, and only one of them is the one the
+        // requests go through (issue #291, R11).
+        let transport = self.app.tun_sessions.active_transport(&self.tun_name);
         let Some(transport) = transport else {
             return Err(tun_error(
                 error_kind::NOT_ONLINE,

@@ -252,8 +252,10 @@ async fn handle_quic_client(app: Arc<App>, connection: quinn::Connection) -> any
     .await
     .map_err(|_| anyhow::anyhow!("the tun did not send an AUTH line in time"))?
     .map_err(|e| anyhow::anyhow!("read the AUTH line: {e}"))?;
-    let (token, tun_name, version) =
-        decode_auth(line.as_bytes()).map_err(|e| anyhow::anyhow!("bad AUTH line: {e}"))?;
+    let auth = decode_auth(line.as_bytes()).map_err(|e| anyhow::anyhow!("bad AUTH line: {e}"))?;
+    let token = auth.token;
+    let tun_name = auth.name;
+    let version = auth.version;
 
     if version != TUNNEL_PROTOCOL_VERSION {
         let msg = protocol_version_mismatch(TUNNEL_PROTOCOL_VERSION, version);
@@ -271,6 +273,12 @@ async fn handle_quic_client(app: Arc<App>, connection: quinn::Connection) -> any
         connection.close(0u32.into(), msg.as_bytes());
         return Ok(());
     }
+
+    // The diagnostics the tun reported. Both are optional, and the
+    // hostname is cleaned again on this side: the gateway does not
+    // trust what a client says about itself (issue #291, R9).
+    let (client_pid, client_hostname) =
+        crate::tunnel::client_metadata(auth.pid, auth.hostname.as_deref());
 
     match authenticate(&app, &token, &tun_name, TransportKind::Quic).await {
         Ok(()) => {}
@@ -291,62 +299,55 @@ async fn handle_quic_client(app: Arc<App>, connection: quinn::Connection) -> any
         }
     }
 
-    let _ = control
-        .write_all(&encode_auth_reply(Ok(TUNNEL_PROTOCOL_VERSION)))
-        .await;
-    let _ = control.flush().await;
-
-    // Register the session. A duplicate tun name is rejected — two
-    // tuns must not fight for the same routing slot.
-    let transport: Arc<dyn TunnelTransport> =
-        Arc::new(QuicServerTransport::new(connection.clone()));
-    if !app.register_tun(tun_name.clone(), transport.clone()).await {
-        warn!("tunnel: duplicate tun_name '{}' rejected", tun_name);
-        crate::tunnel::record_tun_error(
-            &app,
-            &tun_name,
-            TunErrorKind::DuplicateName,
-            "another session for this tunnel node is already registered",
-            TransportKind::Quic,
-        )
-        .await;
-        connection.close(0u32.into(), b"duplicate tun name");
-        return Ok(());
-    }
-
     // The closer the drain uses to shut this session down. A QUIC
     // connection needs a CONNECTION_CLOSE frame: dropping the
     // transport would leave the connection alive in quinn's driver
     // until it timed out, and the tun would sit there instead of
     // reconnecting to the incoming generation.
-    let closer: crate::tunnel::SessionCloser = Box::new({
+    let closer: pangolin_core::SessionCloser = Box::new({
         let connection = connection.clone();
         move || {
             connection.close(0u32.into(), b"the gateway is handing over");
         }
     });
-    let session_id = crate::tunnel::register_session(&tun_name, closer);
+
+    // The session joins the registry **before** the client is told
+    // the handshake succeeded: the gateway must never answer "you
+    // are in" for a session it did not accept (issue #291, R8).
+    let transport: Arc<dyn TunnelTransport> =
+        Arc::new(QuicServerTransport::new(connection.clone()));
+    let session = pangolin_core::TunSession::new(
+        &tun_name,
+        TransportKind::Quic,
+        connection.remote_address(),
+        client_pid,
+        client_hostname,
+    )
+    .with_transport(transport);
+    let registration = app.register_tun_session(session, Some(closer));
+
+    let _ = control
+        .write_all(&encode_auth_reply(Ok(TUNNEL_PROTOCOL_VERSION)))
+        .await;
+    let _ = control.flush().await;
 
     crate::tunnel::mark_tun_online(&app, &tun_name).await;
+    pangolin_core::log_session_registered(&registration.session, registration.is_active);
     info!("tun {} connected over quic", tun_name);
     app.add_event(pangolin_core::EventType::TunConnected {
         name: tun_name.clone(),
     });
     crate::tunnel::record_tun_event(&app, &tun_name, "connected", TransportKind::Quic);
 
-    // The session ends when the QUIC connection closes. Only remove
-    // the registry entry if it is still *this* session — a tun that
-    // reconnected on the other transport must not be unregistered by
-    // the old session's cleanup.
+    // The session ends when the QUIC connection closes. The removal
+    // is **by id**: a tun that reconnected on the other transport must
+    // not be unregistered by the old session's cleanup, and a Standby
+    // takes over when the Active session is the one that died
+    // (issue #291, R5, R6).
     connection.closed().await;
-    crate::tunnel::unregister_session(&tun_name, session_id);
-    if app.unregister_tun_if(&tun_name, &transport).await {
-        crate::tunnel::mark_tun_offline(&app, &tun_name).await;
-        info!("tun {} disconnected", tun_name);
-        app.add_event(pangolin_core::EventType::TunDisconnected {
-            name: tun_name.clone(),
-        });
-        crate::tunnel::record_tun_event(&app, &tun_name, "disconnected", TransportKind::Quic);
-    }
+    // The removal is by id, and the tun log's "disconnected" row is
+    // written by `forget_session` — next to the admin's own
+    // `TunDisconnected` event, so the two feeds cannot disagree.
+    crate::tunnel::forget_session(&app, &tun_name, registration.id).await;
     Ok(())
 }

@@ -474,7 +474,7 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
 
         // B: close the tunnel sessions, so the tun reconnects to the
         // incoming generation instead of waiting for this one to go.
-        crate::tunnel::close_sessions_for_drain(tunnel_drain_budget).await;
+        crate::tunnel::close_sessions_for_drain(&app_for_shutdown, tunnel_drain_budget).await;
 
         // Bot log JSONL writer flush. After `drain_services` the
         // pingora worker has stopped emitting access log entries, so

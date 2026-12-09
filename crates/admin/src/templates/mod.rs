@@ -73,7 +73,8 @@ pub use sites::{
 };
 pub use traffic::{TrafficKpisView, TrafficPageTemplate, TrafficTablesView};
 pub use tun::{
-    TunnelsEditTemplate, TunnelsFormFieldsView, TunnelsListTemplate, TunnelsNewTemplate,
+    TunNodeView, TunSessionView, TunnelsEditTemplate, TunnelsFormFieldsView, TunnelsListTemplate,
+    TunnelsNewTemplate, TunnelsSessionsView,
 };
 
 /// Format `then` as a coarse "x seconds/minutes/hours/days ago" relative to
