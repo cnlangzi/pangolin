@@ -761,7 +761,7 @@ log ""
 log "  The tunnel node is NOT running yet.  To register one:"
 log "    1. create its (name, token) row in the admin UI (Tunnels page) —"
 log "       the gateway does not register tunnel nodes on its own"
-log "    2. put the same values into the gateways entry of"
+log "    2. put the same values into an entry under 'gateways' in"
 log "       $install_dir/tun.yml (server, token, name)"
 if service_is_planned; then
     log "    3. systemctl enable --now pangolin-tun"
