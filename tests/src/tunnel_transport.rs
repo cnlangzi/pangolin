@@ -838,7 +838,7 @@ async fn ws_upgrade_over(transport: &str) {
         ),
     };
     let text = match echoed {
-        Message::Text(t) => t,
+        Message::Text(t) => t.to_string(),
         Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
         other => panic!("unexpected ws frame: {other:?}"),
     };
