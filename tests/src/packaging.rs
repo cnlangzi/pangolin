@@ -356,21 +356,23 @@ fn the_tunnel_config_template_parses_with_the_real_parser() {
     tun::config::validate(&config)
         .expect("the packaged tun.yml must be valid once the token is filled in");
 
-    assert_eq!(config.server, "127.0.0.1:9001");
-    assert_eq!(config.name, "local");
+    assert_eq!(config.gateways.len(), 1);
+    let gateway = &config.gateways[0];
+    assert_eq!(gateway.server, "127.0.0.1:9001");
+    assert_eq!(gateway.name, "local");
     assert_eq!(
-        config.transport,
+        gateway.transport,
         pangolin_tun::TransportSelector::Auto,
         "the packaged tunnel node prefers QUIC and falls back to the TCP transport"
     );
     assert_eq!(
-        config.pin_path,
+        gateway.pin_path,
         Some(PathBuf::from("/var/lib/pangolin-tun/tun.pins")),
         "the pin file has to live under /var/lib — the derived path would put it in \
          /etc/pangolin, which the service user cannot write to"
     );
     assert_eq!(
-        config.quic_failure_path,
+        gateway.quic_failure_path,
         Some(PathBuf::from("/var/lib/pangolin-tun/tun.quic-fail"))
     );
     assert_eq!(
@@ -429,11 +431,13 @@ fn every_path_in_the_config_templates_is_absolute() {
         ngx.log.referer.dir.clone(),
         PathBuf::from(&ngx.cache.dir),
     ];
-    if let Some(pin) = &tun.pin_path {
-        paths.push(pin.clone());
-    }
-    if let Some(quic) = &tun.quic_failure_path {
-        paths.push(quic.clone());
+    for gateway in &tun.gateways {
+        if let Some(pin) = &gateway.pin_path {
+            paths.push(pin.clone());
+        }
+        if let Some(quic) = &gateway.quic_failure_path {
+            paths.push(quic.clone());
+        }
     }
     if let Some(lock) = &tun.lock_dir {
         paths.push(lock.clone());
@@ -1507,6 +1511,74 @@ fn the_postinstall_restarts_a_running_service_on_an_upgrade() {
     assert!(
         !calls.contains("systemctl start"),
         "an upgrade must never start the service:\n{calls}"
+    );
+}
+
+/// An upgrade that leaves the old flat configuration behind says so.
+///
+/// The configuration file is a conffile (`config|noreplace`), so an
+/// upgraded host keeps the file it had — and the old file is in the
+/// flat format the new binary refuses ("missing field gateways").
+/// Restarting the unit then would only start a restart loop, so the
+/// script stops it and tells the operator what to move.
+#[test]
+fn the_postinstall_warns_about_a_flat_tun_configuration() {
+    let sandbox = Sandbox::with_units(&["pangolin-tun.service"]);
+    let config = sandbox.root().join("etc/pangolin/tun.yml");
+    fs::create_dir_all(config.parent().expect("a parent")).expect("create the config dir");
+    fs::write(&config, "server: 127.0.0.1:9001\ntoken: dev\nname: local\n")
+        .expect("write the old configuration");
+
+    let output = sandbox.run("postinstall.sh", &["configure", "0.3.0-1"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "the postinstall must not fail on an upgrade:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("gateways:"),
+        "the postinstall must name the key the operator has to write:\n{stderr}"
+    );
+
+    let calls = sandbox.calls();
+    assert!(
+        !calls.contains("try-restart pangolin-tun.service"),
+        "the new binary cannot read the old configuration — the unit must not be \
+         restarted into a restart loop:\n{calls}"
+    );
+    assert!(
+        calls.contains("stop pangolin-tun.service"),
+        "the unit must be stopped instead:\n{calls}"
+    );
+}
+
+/// A configuration in the new format is left alone.
+#[test]
+fn the_postinstall_leaves_a_gateway_list_configuration_alone() {
+    let sandbox = Sandbox::with_units(&["pangolin-tun.service"]);
+    let config = sandbox.root().join("etc/pangolin/tun.yml");
+    fs::create_dir_all(config.parent().expect("a parent")).expect("create the config dir");
+    fs::write(
+        &config,
+        "gateways:\n  - server: 127.0.0.1:9001\n    token: dev\n    name: local\n",
+    )
+    .expect("write the configuration");
+
+    let output = sandbox.run("postinstall.sh", &["configure", "0.3.0-1"]);
+    assert!(
+        output.status.success(),
+        "the postinstall must not fail on an upgrade:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("missing field gateways"),
+        "a configuration in the new format must not be reported as the old one"
+    );
+
+    let calls = sandbox.calls();
+    assert!(
+        calls.contains("try-restart pangolin-tun.service"),
+        "a configuration the new binary can read must be restarted:\n{calls}"
     );
 }
 

@@ -25,6 +25,10 @@ log.workspace = true
 env_logger.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+# The short hash of a gateway's address, which the derived state file
+# and lock names carry: two gateways that sanitize onto the same text
+# still have to end up with different files.
+sha2.workspace = true
 # The tunnel's wire protocol and its client (issue #159). The crate
 # is published — see the root Cargo.toml — so the tun binary is the
 # configuration and the entry point, and the client itself lives

@@ -1,11 +1,20 @@
-//! The per-name single-instance lock (issue #290).
+//! The per-node single-instance lock (issue #290).
 //!
-//! Two `pangolin-tun` processes that share a `name` on one machine
-//! fight over the same tunnel, and the only symptom is on the gateway
-//! side — "the same name connected twice". The tun therefore takes an
-//! **operating-system lock** on a per-name lock file at startup and
-//! holds it for its whole life; a second process for the same name
-//! refuses to start and says which process it is fighting with.
+//! Two `pangolin-tun` processes that connect to the same gateway
+//! under the same `name` on one machine fight over the same tunnel,
+//! and the only symptom is on the gateway side — "the same name
+//! connected twice". The tun therefore takes an **operating-system
+//! lock** on a lock file at startup and holds it for its whole life; a
+//! second process for the same node refuses to start and says which
+//! process it is fighting with.
+//!
+//! The lock is per *node*, and a node is the pair `(server, name)`:
+//! the same name on two gateways is two different nodes — one in each
+//! gateway's `tun` table — and the two must not contend with each
+//! other. The key that names the lock file is therefore derived from
+//! both halves of the pair; see `GatewayEntry::lock_key` in the
+//! configuration module, which is what the caller hands to
+//! [`acquire`].
 //!
 //! The lock is a *file lock*, not a *lock file*: the kernel decides
 //! who holds it. A process that crashes — or is killed with
@@ -40,30 +49,46 @@ const LOCK_FILE_SUFFIX: &str = ".lock";
 /// writing it never has to truncate anything.
 const PID_RECORD_WIDTH: usize = 10;
 
-/// The lock file a tun `name` uses inside `dir`.
+/// The longest a lock key may be.
 ///
-/// The name has to be one the configuration loader accepts
-/// (`^[a-z0-9_-]+$`, at most 32 characters) — [`acquire`] refuses
-/// anything else. This function only builds a path; it does no I/O.
-pub fn lock_path(dir: &Path, name: &str) -> PathBuf {
-    dir.join(format!("{LOCK_FILE_PREFIX}{name}{LOCK_FILE_SUFFIX}"))
+/// The key is derived from the node's `(server, name)` pair, so it is
+/// longer than a tun name alone: the name, the gateway's address and
+/// a hash of the address. 128 characters leave room for a
+/// full-length name and a full-length address while keeping the lock
+/// file's name well inside the 255 bytes a path component may have.
+///
+/// The configuration module builds the keys and budgets them against
+/// this constant — it is public so that there is one bound and not
+/// two that can drift apart. A key that does not fit is refused by
+/// [`acquire`], and a refused key takes its gateway out of the run.
+pub const MAX_LOCK_KEY: usize = 128;
+
+/// The lock file a tun node uses inside `dir`.
+///
+/// The key has to be one the configuration loader accepts
+/// (`^[a-z0-9_-]+$`, at most [`MAX_LOCK_KEY`] characters) —
+/// [`acquire`] refuses anything else. This function only builds a
+/// path; it does no I/O.
+pub fn lock_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{LOCK_FILE_PREFIX}{key}{LOCK_FILE_SUFFIX}"))
 }
 
-/// Whether a tun `name` may be used as a lock file's name.
+/// Whether a lock key may be used as a lock file's name.
 ///
-/// The configuration loader enforces the same rule before the tun
-/// starts; the lock repeats it because its entry point is public and
-/// a name that escaped the lock directory would put the lock
-/// somewhere else entirely.
-fn name_is_usable(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 32
-        && name
+/// The configuration loader derives the key from the node's
+/// `(server, name)` pair and guarantees it matches this rule; the
+/// lock repeats it because its entry point is public and a key that
+/// escaped the lock directory would put the lock somewhere else
+/// entirely.
+fn key_is_usable(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_LOCK_KEY
+        && key
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-/// The per-name instance lock, held for as long as this value lives.
+/// The per-node instance lock, held for as long as this value lives.
 ///
 /// The kernel owns the lock, so it is released when the guard is
 /// dropped *and* when the process dies however it dies — a crash and
@@ -111,27 +136,31 @@ impl InstanceLock {
 /// Why the tun could not take its instance lock.
 ///
 /// The variants are not the same kind of news. `Contended` says
-/// another tun for this name is already running on this machine — a
-/// local duplicate start — and the process must not start. `System`
-/// says the operating system refused the lock (an unwritable
-/// directory, a missing permission, a full disk); it says nothing at
-/// all about other processes, so the tunnel may keep running without
-/// the single-instance guarantee.
+/// another tun for this node is already running on this machine — a
+/// local duplicate start — and that node's tunnel must not start.
+/// `System` says the operating system refused the lock (an
+/// unwritable directory, a missing permission, a full disk); it says
+/// nothing at all about other processes, so the tunnel may keep
+/// running without the single-instance guarantee.
 #[derive(Debug)]
 pub enum LockError {
-    /// The tun name cannot be used as a lock file's name.
+    /// The lock key cannot be used as a lock file's name.
     ///
-    /// The configuration loader refuses such a name before the tun
-    /// starts; the lock refuses it too, because a name that escaped
-    /// the lock directory would put the lock somewhere else.
+    /// The configuration loader derives the key and guarantees it
+    /// matches the rule; the lock refuses it too, because a key that
+    /// escaped the lock directory would put the lock somewhere else.
+    ///
+    /// The variant keeps its name from the flat configuration, where
+    /// the key was the tun's name; renaming it would break the `tun`
+    /// library's public API for no gain.
     InvalidName {
-        /// The name that was refused.
-        name: String,
+        /// The key that was refused.
+        key: String,
     },
-    /// Another process holds the lock for this tun name.
+    /// Another process holds the lock for this tun node.
     Contended {
-        /// The tun name the lock belongs to.
-        name: String,
+        /// The lock key the lock belongs to.
+        key: String,
         /// The lock file that is held.
         path: PathBuf,
         /// The PID the holder recorded in the lock file, when it could
@@ -148,8 +177,8 @@ pub enum LockError {
     /// The system refused the lock for a reason that has nothing to do
     /// with other processes.
     System {
-        /// The tun name the lock belongs to.
-        name: String,
+        /// The lock key the lock belongs to.
+        key: String,
         /// The lock file that could not be taken.
         path: PathBuf,
         /// The underlying I/O error.
@@ -160,18 +189,18 @@ pub enum LockError {
 impl fmt::Display for LockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LockError::InvalidName { name } => write!(
+            LockError::InvalidName { key } => write!(
                 f,
-                "'{name}' is not a usable tun name — it must match ^[a-z0-9_-]+$ and be at most 32 characters"
+                "'{key}' is not a usable lock key — it must match ^[a-z0-9_-]+$ and be at most {MAX_LOCK_KEY} characters"
             ),
             LockError::Contended {
-                name,
+                key,
                 path,
                 holder_pid,
             } => {
                 write!(
                     f,
-                    "another pangolin-tun process already holds the instance lock for tun name '{name}' (lock file {})",
+                    "another pangolin-tun process already holds the instance lock for the tun node '{key}' (lock file {})",
                     path.display()
                 )?;
                 match holder_pid {
@@ -182,9 +211,9 @@ impl fmt::Display for LockError {
                     None => write!(f, ", held by a process whose pid could not be read"),
                 }
             }
-            LockError::System { name, path, source } => write!(
+            LockError::System { key, path, source } => write!(
                 f,
-                "the instance lock for tun name '{name}' could not be taken (lock file {}): {source}",
+                "the instance lock for the tun node '{key}' could not be taken (lock file {}): {source}",
                 path.display()
             ),
         }
@@ -200,7 +229,7 @@ impl std::error::Error for LockError {
     }
 }
 
-/// Take the instance lock for the tun `name` inside `dir`.
+/// Take the instance lock for the tun node `key` inside `dir`.
 ///
 /// The lock is held for as long as the returned guard lives — the
 /// caller keeps it alive for the whole run of the process. The
@@ -209,24 +238,24 @@ impl std::error::Error for LockError {
 /// The failure modes are kept apart on purpose:
 ///
 /// * [`LockError::Contended`] — another process holds the lock. The
-///   caller must not start the tunnel: that is a local duplicate
+///   caller must not start *that* tunnel: it is a local duplicate
 ///   start.
 /// * [`LockError::System`] — the system refused the lock. The caller
 ///   may keep running: the single-instance guarantee is lost, but the
 ///   tunnel still works.
-/// * [`LockError::InvalidName`] — the name cannot be used as a file
+/// * [`LockError::InvalidName`] — the key cannot be used as a file
 ///   name. The caller must not start: the configuration is wrong.
-pub fn acquire(dir: &Path, name: &str) -> Result<InstanceLock, LockError> {
-    if !name_is_usable(name) {
+pub fn acquire(dir: &Path, key: &str) -> Result<InstanceLock, LockError> {
+    if !key_is_usable(key) {
         return Err(LockError::InvalidName {
-            name: name.to_string(),
+            key: key.to_string(),
         });
     }
-    let path = lock_path(dir, name);
+    let path = lock_path(dir, key);
 
     if let Err(source) = fs::create_dir_all(dir) {
         return Err(LockError::System {
-            name: name.to_string(),
+            key: key.to_string(),
             path,
             source,
         });
@@ -253,7 +282,7 @@ pub fn acquire(dir: &Path, name: &str) -> Result<InstanceLock, LockError> {
         Ok(file) => file,
         Err(source) => {
             return Err(LockError::System {
-                name: name.to_string(),
+                key: key.to_string(),
                 path,
                 source,
             });
@@ -276,12 +305,12 @@ pub fn acquire(dir: &Path, name: &str) -> Result<InstanceLock, LockError> {
             Ok(lock)
         }
         Err(TryLockError::WouldBlock) => Err(LockError::Contended {
-            name: name.to_string(),
+            key: key.to_string(),
             path,
             holder_pid: read_holder_pid(&file),
         }),
         Err(TryLockError::Error(source)) => Err(LockError::System {
-            name: name.to_string(),
+            key: key.to_string(),
             path,
             source,
         }),
@@ -331,8 +360,8 @@ mod tests {
         let dir = tempdir().expect("a temporary directory");
         let first = acquire(dir.path(), "office").expect("the first acquisition wins");
         match acquire(dir.path(), "office") {
-            Err(LockError::Contended { name, path, .. }) => {
-                assert_eq!(name, "office");
+            Err(LockError::Contended { key, path, .. }) => {
+                assert_eq!(key, "office");
                 assert_eq!(path, lock_path(dir.path(), "office"));
             }
             other => panic!("the second acquisition must be refused, got {other:?}"),
@@ -396,18 +425,46 @@ mod tests {
         acquire(dir.path(), "office").expect("the lock is free again");
     }
 
-    /// A name that would escape the lock directory is refused: the
+    /// A key that would escape the lock directory is refused: the
     /// lock's entry point is public, so it cannot rely on the
     /// configuration loader's validation alone.
     #[test]
-    fn a_name_that_would_escape_the_lock_directory_is_refused() {
+    fn a_key_that_would_escape_the_lock_directory_is_refused() {
         let dir = tempdir().expect("a temporary directory");
-        for name in ["../escape", "office/../escape", "", "Office", "a name"] {
-            match acquire(dir.path(), name) {
-                Err(LockError::InvalidName { name: refused }) => assert_eq!(refused, name),
-                other => panic!("the name {name:?} must be refused, got {other:?}"),
+        for key in ["../escape", "office/../escape", "", "Office", "a key"] {
+            match acquire(dir.path(), key) {
+                Err(LockError::InvalidName { key: refused }) => assert_eq!(refused, key),
+                other => panic!("the key {key:?} must be refused, got {other:?}"),
             }
         }
+    }
+
+    /// A key that is longer than the lock accepts is refused: the
+    /// lock file's name has to stay inside the 255 bytes a path
+    /// component may have.
+    #[test]
+    fn an_over_long_key_is_refused() {
+        let dir = tempdir().expect("a temporary directory");
+        let key = "a".repeat(MAX_LOCK_KEY + 1);
+        match acquire(dir.path(), &key) {
+            Err(LockError::InvalidName { key: refused }) => assert_eq!(refused, key),
+            other => panic!("an over-long key must be refused, got {other:?}"),
+        }
+    }
+
+    /// A derived key — the tun's name, the gateway's address and a
+    /// hash of it — is longer than a tun name and still names a lock
+    /// file that stays inside the lock directory.
+    #[test]
+    fn a_derived_composite_key_is_usable() {
+        let dir = tempdir().expect("a temporary directory");
+        let key = "office-gw1-example-com-9001-1a2b3c4d";
+        let lock = acquire(dir.path(), key).expect("a derived key is usable");
+        assert_eq!(
+            lock.path(),
+            lock_path(dir.path(), key).as_path(),
+            "the lock file must live in the lock directory"
+        );
     }
 
     /// A symlink under the lock file's name is not followed: the lock
@@ -513,7 +570,7 @@ mod tests {
     #[test]
     fn a_refusal_without_a_readable_pid_still_names_the_tun_and_the_lock_file() {
         let err = LockError::Contended {
-            name: "office".to_string(),
+            key: "office".to_string(),
             path: lock_path(Path::new("/run/user/1000"), "office"),
             holder_pid: None,
         };
@@ -559,8 +616,8 @@ mod tests {
         fs::write(&blocker, b"not a directory").expect("the blocker is written");
         let lock_dir = blocker.join("locks");
         match acquire(&lock_dir, "office") {
-            Err(LockError::System { name, path, .. }) => {
-                assert_eq!(name, "office");
+            Err(LockError::System { key, path, .. }) => {
+                assert_eq!(key, "office");
                 assert_eq!(path, lock_path(&lock_dir, "office"));
             }
             other => panic!("an unusable lock directory is a system error, got {other:?}"),

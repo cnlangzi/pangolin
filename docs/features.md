@@ -195,9 +195,10 @@
 
 - 网关往隧道里写 `CONNECT <host>:<port>`，tun 回 `OK` 或 `ERR <原因>`，然后两边开始原样转发字节；
 - 两条传输：**QUIC**（主用）和 **WebSocket/TCP**（回退）。`transport: auto`（默认）先试 QUIC，握手超时 5 秒就退回 WebSocket/TCP，并且 10 分钟内不再探测 QUIC；
-- QUIC 用网关自己生成的自签证书，**首次连接信任**（trust on first use）：指纹存在 `tun.yml` 旁边的 `tun.pins` 里，两端都会在日志里打印指纹方便比对；
+- QUIC 用网关自己生成的自签证书，**首次连接信任**（trust on first use）：指纹存在 `tun.yml` 旁边按网关命名的 pin 文件里（`tun.<name>.<address>-<hash>.pins`，一个网关一个），两端都会在日志里打印指纹方便比对；
 - **WebSocket/TCP 回退不加密** —— tun 的 bearer token 在那个路径上以明文过网。受限网络里把 `transport` 钉死成 `quic`；
-- 认证是 `(name, token)`：握手时把 token 哈希成 **SHA-256 摘要**，一条 SQL 比对（`SELECT enabled, expires_at FROM tun WHERE name = ? AND token_hash = ?`）。没有匹配行就是 `401`，被禁用是 `403`。
+- 认证是 `(name, token)`：握手时把 token 哈希成 **SHA-256 摘要**，一条 SQL 比对（`SELECT enabled, expires_at FROM tun WHERE name = ? AND token_hash = ?`）。没有匹配行就是 `401`，被禁用是 `403`；
+- **一个 tun 进程可以同时连多个网关**：`tun.yml` 的 `gateways` 列表一项一个网关，每个网关一条独立会话 —— 一个网关断了只影响它自己那一条会话，其余的照常转发。节点的身份是 `(server, name)` 这一对，所以同一个 `name` 在不同网关上不冲突。
 
 **你在管理界面里能看见什么：** `/certs` 页面看证书状态和失败原因，可以手工上传证书和重试；`/tun` 页面管隧道节点和它们的 `(name, token)` 行。
 

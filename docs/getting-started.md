@@ -215,7 +215,7 @@ cd /usr/local/pangolin
 - [ ] **`acme.email` 填真的邮箱。** 脚本写的是 `pangolin@<主机名>.local` —— 这只是个占位，不是能收信的地址。
 - [ ] **`acme.cert_dir`、`log.file`、`log.bot.dir`、`log.referer.dir` 全部改成绝对路径。** 归档里是相对路径（`./certs`、`./logs/bots`、`./logs/referers`），跟着**工作目录**走。systemd unit 的工作目录是 `/usr/local/pangolin`，日志会散落在你没想到的地方。`log.file` 默认是空字符串（只写 stderr，不落盘），要留文件的话给一个绝对路径，例如 `/var/log/pangolin/pangolin.log`。
 - [ ] **`tunnel.addr` 改成对外地址，并且 UDP 9001 必须可达。** QUIC 和 WebSocket/TCP 回退**共用同一个端口号** —— 一个走 UDP、一个走 TCP。只放行 TCP 的防火墙规则会让 QUIC 握手失败，隧道被迫退回到未加密的回退路径上。
-- [ ] **`tun.yml` 的 `server`、`token`、`name` 全部换掉。** 归档里分别是 `127.0.0.1:9001`、`dev`、`local`。`server` 要指向网关的 `tunnel.addr`；`token` 必须是一个真 token；`name` 是这个隧道节点的名字。
+- [ ] **`tun.yml` 的 `gateways` 列表里的 `server`、`token`、`name` 全部换掉。** 归档里分别是 `127.0.0.1:9001`、`dev`、`local`。`server` 要指向网关的 `tunnel.addr`；`token` 必须是一个真 token；`name` 是这个隧道节点的名字。要连多个网关就往列表里再加一项 —— 每个网关一条独立会话。
 - [ ] **在管理界面里创建对应的 `(name, token)` 行。** 网关**不会**自动注册隧道节点 —— 握手时拿不到匹配的行就直接拒绝。这一行必须在 tun 连上来之前就建好。建好之后 `systemctl enable --now pangolin-tun` 才起得来。
 
 另外：`ngx.yml` 和 `tun.yml` 里都有密钥，权限保持 `0600`；一键安装和归档都已经是这个权限了。
@@ -237,14 +237,15 @@ cd /usr/local/pangolin
 
 - 前缀：`NGX_` 对应 `ngx.yml`，`TUN_` 对应 `tun.yml`；
 - 嵌套键的分隔符是**双下划线** `__`；
-- 变量名按小写匹配配置键。
+- 变量名按小写匹配配置键；
+- **列表整体覆盖** —— 环境变量没法指向列表里的某一项，所以 tun 的 `gateways` 列表由 `TUN_GATEWAYS` 整个替换。
 
 ```bash
 NGX_ADDR__HTTP=":8080" ./pangolin-ngx
 NGX_ADMIN__PASSWORD=secret ./pangolin-ngx
 NGX_ACME__CERT_DIR=/etc/pangolin/certs ./pangolin-ngx
-TUN_TOKEN=abc123 TUN_NAME=office ./pangolin-tun
-TUN_TRANSPORT=quic ./pangolin-tun
+TUN_GATEWAYS='[{server="gw.example.com:9001",token="abc123",name="office"}]' ./pangolin-tun
+TUN_LOG__LEVEL=debug ./pangolin-tun
 ```
 
 优先级：shell 里已经 export 的环境变量 > `.env` 文件 > YAML 里的值。加载器不会去扫 YAML 文本里的 `$VAR` 占位符。完整字段表见 [`configuration.md`](./configuration.md)。

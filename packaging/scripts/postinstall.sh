@@ -144,6 +144,29 @@ if unit_path "$TUN_UNIT" >/dev/null 2>&1; then
     ensure_dir "$root/var/lib/pangolin-tun"
 fi
 
+# Is the tunnel node's configuration still in the flat format?
+#
+# The `gateways:` list replaced the flat `server:` / `token:` /
+# `name:` keys.  The configuration file is a conffile
+# (`config|noreplace`), so an upgraded host keeps the old one — and
+# the new binary refuses it with "missing field gateways".  Detect
+# that here: the unit would otherwise restart-loop with an error
+# nobody reads.
+#
+# The check reads the file with the shell's own `read` rather than
+# `grep`: the lifecycle scripts run with a minimal PATH, and the
+# answer has to be the same everywhere.
+tun_config_is_flat() {
+    file="$root/etc/pangolin/tun.yml"
+    [ -f "$file" ] || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            gateways:*) return 1 ;;
+        esac
+    done < "$file"
+    return 0
+}
+
 # ── systemd ─────────────────────────────────────────────────────────────────
 
 if command -v systemctl >/dev/null 2>&1; then
@@ -163,6 +186,14 @@ if is_upgrade "$@"; then
     if command -v systemctl >/dev/null 2>&1; then
         for unit in "$NGX_UNIT" "$TUN_UNIT"; do
             unit_path "$unit" >/dev/null 2>&1 || continue
+            if [ "$unit" = "$TUN_UNIT" ] && tun_config_is_flat; then
+                # The new binary cannot read the old configuration.
+                # Restarting the unit would only start a restart
+                # loop, so it is stopped instead — the operator
+                # migrates the file and starts it again.
+                systemctl stop "$TUN_UNIT" >/dev/null 2>&1 || true
+                continue
+            fi
             systemctl try-restart "$unit" >/dev/null 2>&1 || true
         done
     fi
@@ -208,12 +239,32 @@ if unit_path "$NGX_UNIT" >/dev/null 2>&1; then
 fi
 
 if unit_path "$TUN_UNIT" >/dev/null 2>&1; then
-    say "edit /etc/pangolin/tun.yml before the first start:"
-    say "  - token is empty — it must match a (name, token) row in the"
-    say "    gateway's admin UI, or the handshake is rejected"
-    say "  - server must point at the gateway's tunnel.addr"
-    say "then start the tunnel node:"
-    say "  systemctl start pangolin-tun"
+    if tun_config_is_flat; then
+        warn "the tunnel node's configuration is still in the old flat format"
+        warn "  /etc/pangolin/tun.yml carries server:/token:/name: at the top"
+        warn "  level.  The new binary reads a 'gateways:' list instead and"
+        warn "  refuses the old file ('missing field gateways'), so the tunnel"
+        warn "  node was NOT started.  Move the three keys under the list:"
+        warn "    gateways:"
+        warn "      - server: <the gateway's tunnel.addr>"
+        warn "        token: <the token>"
+        warn "        name: <the node's name>"
+        warn "  then start the tunnel node:"
+        warn "  systemctl start pangolin-tun"
+    else
+        say "edit /etc/pangolin/tun.yml before the first start:"
+        say "  - the token of the gateway entry is empty — it must match a"
+        say "    (name, token) row in the gateway's admin UI, or the"
+        say "    handshake is rejected"
+        say "  - the server of the gateway entry must point at the gateway's"
+        say "    tunnel.addr"
+        say "  - every further gateway entry needs its own pin_path and"
+        say "    quic_failure_path under /var/lib/pangolin-tun/ — the"
+        say "    derived ones land in /etc/pangolin/, which the service"
+        say "    user cannot write to"
+        say "then start the tunnel node:"
+        say "  systemctl start pangolin-tun"
+    fi
 fi
 
 exit 0

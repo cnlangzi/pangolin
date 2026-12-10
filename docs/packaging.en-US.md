@@ -150,6 +150,18 @@ The two packages own disjoint path sets: a source host installs `pangolin-tun` a
 - the upgrade asks no questions (`noreplace`);
 - delete the file and the next upgrade reinstalls the template.
 
+> **The tunnel node's configuration format changed once.** `tun.yml`
+> used to be flat (`server:` / `token:` / `name:`) and is now a
+> `gateways:` list — one entry per gateway. A conffile survives an
+> upgrade **unchanged**, so an upgraded host still carries the old
+> flat file, and the new binary cannot read it (`missing field
+> gateways`). The postinstall script recognises the format, **stops**
+> the tunnel node (rather than restarting it into a restart loop) and
+> prints the three lines to move. Start it again with
+> `systemctl start pangolin-tun` once the file is migrated; the
+> migration is described in
+> [`configuration.md`](./configuration.md#migrating-from-the-flat-format).
+
 ### Versions
 
 The package version comes from the release tag: the leading `v` is dropped and the Debian revision is `1`.

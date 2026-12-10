@@ -150,6 +150,15 @@ uid                      Pangolin Archive Key <noreply@github.com>
 - 升级不弹交互提示（`noreplace`）；
 - 删掉了就在升级时按包里的模板重新装回去。
 
+> **隧道节点的配置格式变过一次。** `tun.yml` 原来是扁平的
+> `server:` / `token:` / `name:`，现在是 `gateways:` 列表（一个网关
+> 一项）。conffile 在升级时**原样保留**，所以升级后的机器上还是旧
+> 的扁平文件 —— 新二进制读不了它（`missing field gateways`）。
+> postinstall 会认出这个格式、把隧道节点**停下**（不重启，免得它
+> 一直重启循环），并在日志里把要改的三行打出来。改完再
+> `systemctl start pangolin-tun`。迁移的完整说明见
+> [`configuration.md`](./configuration.md#migrating-from-the-flat-format)。
+
 ### 版本号
 
 包版本来自发布 tag：`v` 前缀去掉，Debian revision 是 `1`。

@@ -427,8 +427,14 @@ re-pin.
 The pin file holds a **list**, so a deployment with several gateway
 nodes — each with its own generated certificate — needs no manual
 certificate copying. It lives next to the tun's configuration file
-(`tun.yml` → `tun.pins`), one fingerprint per line, and an operator
-can edit it by hand.
+(`tun.yml` → `tun.<name>.<address>-<hash>.pins`), one fingerprint per
+line, and an operator can edit it by hand.
+
+The name carries the gateway's address and a short hash of it because
+a tun may serve **several gateways at once** (see "One process, many
+gateways" below). Each gateway gets its own pin file: the pin file is
+a trust boundary, and a shared one would let a certificate that one
+gateway presented be accepted for the other.
 
 The first contact is the weak point of any trust-on-first-use scheme:
 a middleman present at that moment would be pinned instead of the
@@ -463,26 +469,36 @@ The tun records the time of the failure and does not attempt QUIC
 again for ten minutes, so a network that blocks UDP does not pay the
 timeout on every reconnect; after ten minutes the tun probes again and
 can return to QUIC by itself. The record lives next to the tun's
-configuration file (`tun.yml` → `tun.quic-fail`) so it survives a
-restart.
+configuration file (`tun.yml` → `tun.<name>.<address>-<hash>.quic-fail`)
+so it survives a restart. It is per gateway: one gateway's blocked
+UDP must not keep another gateway's tunnel from probing QUIC.
 
 The `transport` setting on the tun pins the choice (`auto`, `quic`,
 `tcp`). `auto` is the default. The end-to-end tests pin it, because a
 test that cannot pin the transport cannot tell a QUIC session from a
 fallback session that silently happened.
 
-## The client is single-instance per name
+## The client is single-instance per node
 
-Two `pangolin-tun` processes with the same `name` on one machine fight
-over the same tunnel. The gateway refuses the second one — it keeps
-the first session and records a `duplicate_name` error against the
-tun row — but that is a *remote* symptom: the operator sees a tun
-that connects and is dropped, over and over, and the gateway's log is
-where they have to look to find out why. The client therefore takes
-an **operating-system lock** on a per-name lock file before it
+A **node** is the pair `(server, name)`: the name is the primary key of
+one gateway's `tun` table, so the same name on two gateways is two
+different nodes. The address is compared canonically — a host name is
+case-insensitive and a trailing dot names the same host — so one node
+cannot be listed twice under two spellings, and two spellings cannot
+end up with two locks for it. Two `pangolin-tun` processes for the same node on
+one machine fight over the same tunnel. The gateway refuses the second
+one — it keeps the first session and records a `duplicate_name` error
+against the tun row — but that is a *remote* symptom: the operator sees
+a tun that connects and is dropped, over and over, and the gateway's
+log is where they have to look to find out why. The client therefore
+takes an **operating-system lock** on a per-node lock file before it
 connects and holds it until the process exits; a second process for
-the same name refuses to start and names the process it is fighting
+the same node refuses to start and names the process it is fighting
 with.
+
+The lock file is named after the node —
+`pangolin-tun-<name>-<address>-<hash>.lock` — so the lock of one
+gateway's node and the lock of another's never meet.
 
 The lock is a *file lock*, not a *lock file*: the kernel decides who
 holds it. That has three consequences the operator cares about:
@@ -499,10 +515,10 @@ The lock is taken with `std::fs::File::try_lock` — `flock(LOCK_EX |
 LOCK_NB)` on Unix, `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK |
 LOCKFILE_FAIL_IMMEDIATELY)` on Windows — which reports "somebody else
 holds it" apart from "the system said no". The tun treats the two
-differently: **a held lock stops the process** (that is a local
-duplicate start), while a **system failure only warns** and the
-tunnel keeps running without the single-instance guarantee. An
-environment problem should not take a tunnel down.
+differently: **a held lock takes that one entry out of the run** (that
+is a local duplicate start), while a **system failure only warns**
+and the tunnel keeps running without the single-instance guarantee.
+An environment problem should not take a tunnel down.
 
 The pid is a diagnostic, and it is not always there: on Windows a
 byte-range lock denies every *other* process access to the locked
@@ -511,22 +527,51 @@ refusal says so instead of guessing — and the pid it does report is
 the one the holder wrote, which can be out of date if the holder died
 without rewriting it.
 
-**The boundary.** The lock is per **name** and per **lock directory**
+**The boundary.** The lock is per **node** and per **lock directory**
 — two tuns whose configurations name different directories never
 contend. The default lock directory is the platform's runtime
 directory (`$XDG_RUNTIME_DIR` on Unix, `%LOCALAPPDATA%\Pangolin\lock`
 on Windows). The runtime directory belongs to the user session, so two
-users on one machine may each run a tun with the same name; the
+users on one machine may each run a tun for the same node; the
 `/tmp` fallback the Unix default uses is shared by everybody, and
 there the second user's tun cannot even open the first user's lock
-file — it runs without the lock, and the "one tun per name" guarantee
+file — it runs without the lock, and the "one tun per node" guarantee
 is gone. That is why the packaged service names its own `lock_dir`
 (`/var/lib/pangolin-tun/lock`). The lock says nothing about *other*
-machines — the same name on two hosts is the gateway's business, not
+machines — the same node on two hosts is the gateway's business, not
 the client's.
 
 See [`configuration.md`](../configuration.md#the-single-instance-lock-file)
 for the `lock_dir` key.
+
+## One process, many gateways
+
+A tun may serve **several gateways at once**: `tun.yml` carries a list
+of gateways, and the tun opens one tunnel session per entry. The
+sessions share nothing but the process — the client is a plain value
+around its settings, and the only process-wide state it has is the
+idempotent installation of the rustls crypto provider, so several
+clients run side by side in one runtime.
+
+The sessions are independent:
+
+- a gateway that is down takes only **its own** session down; the
+  client reconnects it with the crate's own backoff and the other
+  sessions do not notice;
+- an entry whose instance lock is already held is skipped, and the
+  other entries keep running — a duplicate start is a local fact about
+  one node, not about the whole process. When every entry is held, the
+  process has nothing left to do and exits non-zero;
+- each entry carries its own transport, its own pin file and its own
+  QUIC-failure record, because a gateway's UDP reachability and its
+  certificate are facts about that gateway alone. Two entries must
+  not name the same pin file — the loader refuses a configuration
+  that does: the pin file is a trust boundary, and a shared one would
+  accept a certificate one gateway presented for the other.
+
+The wire protocol does not change: the gateway already serves any
+number of tun clients, and one client connecting twice is two
+sessions of the same node, exactly as before.
 
 ## The gateway's delivery path
 
@@ -649,7 +694,8 @@ and the path is the request's own.
 | Multi-tenant | `tun_name` is the primary key on the gateway | Sites route via `backend: <tun_name>:http://…` |
 | Reconnect | Exponential backoff (1 → 30 s, ×2 per failure) + ≤ 500 ms jitter; **resets to 1 s after a successful session** | Survives gateway restarts and network blips. |
 | Transport choice | Once per session | Switching transports with requests in flight needs a rule for those requests; the tunnel reconnects on its own, so the next session re-decides. |
-| Single instance | One tun process per name per lock directory, enforced with an OS file lock | Two processes for one name fight over the same tunnel, and the gateway's refusal for the second one is a symptom the operator has to read off the gateway. A kernel-held lock releases itself when the holder dies, so a crashed tun cannot block the next start. |
+| Single instance | One tun process per node — the `(server, name)` pair — per lock directory, enforced with an OS file lock | Two processes for one node fight over the same tunnel, and the gateway's refusal for the second one is a symptom the operator has to read off the gateway. A kernel-held lock releases itself when the holder dies, so a crashed tun cannot block the next start. |
+| Sessions | One tunnel session per gateway entry, all of them in one process | One machine can serve several gateways without a second service unit, and the sessions stay independent — a gateway that is down costs only its own session. The gateway already serves any number of tun clients, so the wire protocol does not change. |
 
 ## Testing both transports
 

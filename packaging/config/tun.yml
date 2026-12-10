@@ -6,6 +6,9 @@
 # It is NOT the repository's development `tun.yml`: this one carries
 # the absolute paths the packaged service runs with.
 #
+# The top level of the file is the list of `gateways` the tunnel node
+# connects to — one entry per gateway, each with its own session.
+#
 # ⚠  Before you start this tunnel node:
 #
 #   * `token` — empty means the service refuses to start
@@ -16,17 +19,20 @@
 #     rejected at the handshake and the unit restart-loops.
 #   * `server` — the gateway's `tunnel.addr`, not its proxy port.
 #   * `name` — this node's name. It must match `^[a-z0-9_-]+$`, be at
-#     most 32 characters and must not be purely numeric.
+#     most 32 characters and must not be purely numeric. The same
+#     name may be used for another gateway: a node's identity is the
+#     `(server, name)` pair.
 #
 # `pin_path` and `quic_failure_path` are the trust-on-first-use pin
 # file and the record of the last failed QUIC attempt. They are
 # optional: without them the paths are derived from this file's own
 # location, which would be `/etc/pangolin/` — a directory the service
 # user cannot write to. The packaged service therefore names them
-# explicitly, under `/var/lib/pangolin-tun/`.
+# explicitly, under `/var/lib/pangolin-tun/`. **Every further gateway
+# entry needs its own pair of paths**, for the same reason.
 #
 # `lock_dir` is where the single-instance lock file lives — the lock
-# that keeps a second tun with the same `name` off this machine. It
+# that keeps a second tun for the same node off this machine. It
 # is named explicitly for the same reason, and for one more: the
 # default falls back to `/tmp` for a system service (no
 # `XDG_RUNTIME_DIR`), and `/tmp` is shared with every other user on
@@ -35,10 +41,11 @@
 # The full field reference is
 # https://github.com/cnlangzi/pangolin/blob/main/docs/configuration.md
 
-server: 127.0.0.1:9001
-token: ""
-name: local
-transport: auto
-pin_path: /var/lib/pangolin-tun/tun.pins
-quic_failure_path: /var/lib/pangolin-tun/tun.quic-fail
+gateways:
+  - server: 127.0.0.1:9001
+    token: ""
+    name: local
+    transport: auto
+    pin_path: /var/lib/pangolin-tun/tun.pins
+    quic_failure_path: /var/lib/pangolin-tun/tun.quic-fail
 lock_dir: /var/lib/pangolin-tun/lock

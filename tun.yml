@@ -1,62 +1,75 @@
 # pangolin-tun config (auto-loaded because the binary's --config
 # default is `tun.yml`).
 #
-# The top level of this file IS the tun client config — its connection
-# target, auth token, node name and transport. There is no
-# `connection:` wrapper. Only `[log]` is a sub-section, since the
-# connection fields are siblings of equal weight.
+# The top level of this file is the list of `gateways` the tun
+# connects to — one entry per gateway, each with its own connection
+# target, auth token, node name and transport. The tun opens one
+# tunnel session per entry: a session that drops reconnects on its
+# own, and the other entries do not notice.
 #
 # Every field is the equivalent of the previous CLI flags:
-#   --server <ADDR>  →  server: <ADDR>
-#   --token  <TOKEN> →  token:  <TOKEN>
-#   --name   <NAME>  →  name:   <NAME>
+#   --server <ADDR>  →  gateways[].server
+#   --token  <TOKEN> →  gateways[].token
+#   --name   <NAME>  →  gateways[].name
 #
 # Environment-variable override: any TUN_<KEY> env var wins over the
-# matching YAML path, with `__` as the nested-key separator. Examples:
-#   TUN_TOKEN=abc123              # overrides `token:`
-#   TUN_NAME=office               # overrides `name:`
-#   TUN_SERVER=gw.example.com:443 # overrides `server:`
-#   TUN_TRANSPORT=quic             # overrides `transport:`
+# matching YAML path, with `__` as the nested-key separator. The
+# gateway list is overridden as a whole — an env var cannot address
+# one element of a list. Examples:
+#   TUN_GATEWAYS='[{server="gw.example.com:9001",token="abc123",name="office"}]'
 #   TUN_LOG__LEVEL=debug          # overrides `log.level`
 #   TUN_LOG__FILE=/var/log/tun.log
+#
 # The loader is figment-based, so env override is value-level — the
 # YAML text is never re-scanned for `$VAR` placeholders. File
 # permissions (0600) on this file are the canonical protection for
 # the token.
 #
+# The flat format's TUN_SERVER / TUN_TOKEN / TUN_NAME / TUN_TRANSPORT
+# address nothing any more — the gateway list replaced them. The
+# loader drops an unknown key without a word, so the tun says so in
+# its log when it finds one of them set.
+#
 # The full field reference is
 # https://github.com/cnlangzi/pangolin/blob/main/docs/configuration.md
 
-# ── Connection (top level: this file IS the tun config) ─────────────────
-server: 127.0.0.1:9001     # the gateway's `tunnel.addr` to connect to.
-                           # Must not be empty.
-token: "dev"               # Must not be empty. This is the tun's bearer
-                           # token: the gateway compares it against the
-                           # token of the tun row that carries the same
-                           # `name` (see `name` below).
-name: local               # this tun's name. Validated at load: it must
-                           # match ^[a-z0-9_-]+$ (lowercase letters,
-                           # digits, dash, underscore), be 1..=32
-                           # characters long, and must not be purely
-                           # numeric.
-                           # The admin must have already created the
-                           # matching (name, token) row in the
-                           # gateway's `tun` table — via the admin
-                           # UI's Tunnels page, or POST /api/tun. The
-                           # gateway does NOT auto-register a tun on
-                           # connect: a tun whose row is missing is
-                           # rejected at the handshake.
-transport: auto            # auto | quic | tcp.
-                           # `auto` prefers QUIC and falls back to the
-                           # WebSocket/TCP transport when QUIC is
-                           # unavailable (a network that blocks UDP,
-                           # or a gateway that could not bind its UDP
-                           # port). `quic` and `tcp` pin the tun to one
-                           # transport. The WebSocket/TCP fallback is
-                           # not encrypted — the token crosses the
-                           # network in clear text — so a deployment
-                           # that can reach the gateway over UDP
-                           # should pin `quic`.
+gateways:
+  - server: 127.0.0.1:9001   # the gateway's `tunnel.addr` to connect to.
+                             # Must not be empty.
+    token: "dev"             # Must not be empty. This is the tun's bearer
+                             # token: the gateway compares it against the
+                             # token of the tun row that carries the same
+                             # `name` (see `name` below).
+    name: local              # this tun's name. Validated at load: it must
+                             # match ^[a-z0-9_-]+$ (lowercase letters,
+                             # digits, dash, underscore), be 1..=32
+                             # characters long, and must not be purely
+                             # numeric.
+                             # The admin must have already created the
+                             # matching (name, token) row in the
+                             # gateway's `tun` table — via the admin
+                             # UI's Tunnels page, or POST /api/tun. The
+                             # gateway does NOT auto-register a tun on
+                             # connect: a tun whose row is missing is
+                             # rejected at the handshake.
+                             # The same name may be used on another
+                             # gateway: a node's identity is the
+                             # (server, name) pair, not the name alone.
+    transport: auto          # auto | quic | tcp.
+                             # `auto` prefers QUIC and falls back to the
+                             # WebSocket/TCP transport when QUIC is
+                             # unavailable (a network that blocks UDP,
+                             # or a gateway that could not bind its UDP
+                             # port). `quic` and `tcp` pin the tun to one
+                             # transport. The WebSocket/TCP fallback is
+                             # not encrypted — the token crosses the
+                             # network in clear text — so a deployment
+                             # that can reach the gateway over UDP
+                             # should pin `quic`.
+    # pin_path: /var/lib/pangolin-tun/gw1.pins        # optional; the
+    # derived path names the gateway, so two gateways that share a
+    # tun name do not share one trust-on-first-use pin file.
+    # quic_failure_path: /var/lib/pangolin-tun/gw1.quic-fail
 
 log:
   level: info              # env_logger filter: trace|debug|info|warn|error

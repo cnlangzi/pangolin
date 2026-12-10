@@ -1083,6 +1083,33 @@ pub fn terminate_child(child: &mut Option<Child>, log_tasks: &mut Vec<JoinHandle
     let _ = child.start_kill();
 }
 
+/// One gateway a tunnel node connects to.
+///
+/// The tun's configuration is a list of these: one entry per gateway,
+/// one tunnel session per entry.
+#[derive(Debug, Clone)]
+pub struct Gateway {
+    /// The gateway's tunnel address — `host:port`, the port the
+    /// gateway's `tunnel.addr` listens on.
+    pub server: String,
+    /// The tun name on that gateway. The same name on two gateways
+    /// is legal: a node's identity is the `(server, name)` pair.
+    pub name: String,
+    /// The bearer token for that gateway.
+    pub token: String,
+}
+
+impl Gateway {
+    /// A gateway on `ngx`, with the given tun name and token.
+    pub fn of(ngx: &NgxProcess, name: &str, token: &str) -> Self {
+        Self {
+            server: format!("127.0.0.1:{}", ngx.tunnel_port),
+            name: name.to_string(),
+            token: token.to_string(),
+        }
+    }
+}
+
 /// RAII handle for a running `pangolin-tun` subprocess. On drop the
 /// child is SIGTERM'd then SIGKILL'd, same lifecycle as `NgxProcess`.
 pub struct TunProcess {
@@ -1139,6 +1166,29 @@ impl TunProcess {
         token: &str,
         transport: &str,
     ) -> Self {
+        Self::start_with_gateways_at(
+            vec![Gateway {
+                server: server.to_string(),
+                name: name.to_string(),
+                token: token.to_string(),
+            }],
+            transport,
+        )
+        .await
+    }
+
+    /// Spawn `pangolin-tun` with one entry per gateway.
+    ///
+    /// The tun opens one tunnel session per entry, so this is how a
+    /// test gets several gateways into one process. It waits until
+    /// every entry has a live session before returning.
+    pub async fn start_with_gateways(gateways: Vec<Gateway>, transport: &str) -> Self {
+        Self::start_with_gateways_at(gateways, transport).await
+    }
+
+    /// Spawn `pangolin-tun` with one entry per gateway, pointed at
+    /// explicit server addresses.
+    pub async fn start_with_gateways_at(gateways: Vec<Gateway>, transport: &str) -> Self {
         let bin = tun_binary();
         if !bin.exists() {
             panic!(
@@ -1152,29 +1202,38 @@ impl TunProcess {
         // gateway's tunnel port — or a proxy in front of it — never
         // the admin port.
         let tmpdir = tempfile::tempdir().expect("tempdir for tun config");
-        // The tun takes an operating-system lock per name and refuses
-        // to start when another process holds it (issue #290).  The
-        // suite runs its tests in parallel and several of them start
-        // a tun with the same name, each against its own gateway —
-        // they are separate deployments, not a duplicate start, so
-        // each tun gets its own lock directory.  The directory goes
-        // through the environment rather than the file: a path in a
-        // YAML scalar is a quoting question, and the loader's
-        // `TUN_*` override is the same knob.
+        // The tun takes an operating-system lock per node — the
+        // `(server, name)` pair — and refuses to start when another
+        // process holds it (issue #290).  The suite runs its tests in
+        // parallel and several of them start a tun with the same
+        // name, each against its own gateway — they are separate
+        // deployments, not a duplicate start, so each tun gets its
+        // own lock directory.  The directory goes through the
+        // environment rather than the file: a path in a YAML scalar
+        // is a quoting question, and the loader's `TUN_*` override is
+        // the same knob.
         let lock_dir = tmpdir.path().join("lock");
+        // One `gateways:` entry per gateway: the tun opens one tunnel
+        // session for each of them.
+        let entries: String = gateways
+            .iter()
+            .map(|gateway| {
+                format!(
+                    "  - server: {server}\n    name: {name}\n    token: {token}\n    transport: {transport}\n",
+                    server = gateway.server,
+                    name = gateway.name,
+                    token = gateway.token,
+                    transport = transport,
+                )
+            })
+            .collect();
         let tun_config = format!(
             r#"
-server: {server}
-name: {name}
-token: {token}
-transport: {transport}
-log:
+gateways:
+{entries}log:
   level: debug
 "#,
-            server = server,
-            name = name,
-            token = token,
-            transport = transport,
+            entries = entries,
         );
         let config_path = tmpdir.path().join("tun.yml");
         std::fs::write(&config_path, &tun_config).expect("write tun.yml");
@@ -1231,9 +1290,12 @@ log:
         // e2e job's 15-minute overall budget and well above the
         // observed warm-cache local finish of <1s.
         let deadline = Instant::now() + Duration::from_secs(15);
+        // One session per entry: the tun is ready when every entry
+        // has logged its own "connected to ngx".
+        let wanted = gateways.len();
         loop {
             let log_s = String::from_utf8_lossy(&log.lock().unwrap()).into_owned();
-            if log_s.contains("connected to ngx") {
+            if log_s.matches("connected to ngx").count() >= wanted {
                 break;
             }
             // Legacy fallback for older tun builds that don't log the
@@ -1259,7 +1321,10 @@ log:
 
         Self {
             child: Some(child),
-            name: name.to_string(),
+            name: gateways
+                .first()
+                .map(|gateway| gateway.name.clone())
+                .unwrap_or_default(),
             log,
             log_tasks,
             _config_tmpdir: tmpdir,

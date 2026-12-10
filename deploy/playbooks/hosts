@@ -29,3 +29,13 @@ tun_server=0.0.0.0:9001
 tun_token=
 tun_name=default
 tun_log_level=info
+
+# Several gateways in one tunnel node — one session each. The list
+# replaces the three variables above when it is not empty.
+# tun_gateways:
+#   - server: gw1.example.com:9001
+#     token: dev
+#     name: local
+#   - server: gw2.example.com:9001
+#     token: dev
+#     name: local

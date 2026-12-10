@@ -460,8 +460,8 @@ pub struct PidConfig {
     /// Where the PID file lives.
     ///
     /// `None` (default) → derived from the configuration file's own
-    /// path, exactly as the tun derives its pin file (`tun.yml` →
-    /// `tun.pins`).
+    /// path, exactly as the tun derives its pin file (a name derived
+    /// from `tun.yml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_file: Option<PathBuf>,
 }
