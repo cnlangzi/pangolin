@@ -4,9 +4,17 @@
 # Schema MUST match `tun::config::TunConfig` in
 # crates/tun/src/config.rs. The top level of this file is the list of
 # `gateways` the tunnel node connects to — one entry per gateway, each
-# with its own session. The role deploys one gateway; add a second
-# entry by hand (or extend the role) when the node has to serve more
-# than one gateway.
+# with its own session.
+#
+# The role renders the gateways from the `tun_gateways` list var; with
+# that var empty it renders the single gateway the `tun_server` /
+# `tun_token` / `tun_name` vars describe. Set `tun_gateways` in the
+# inventory to give the node several gateways.
+#
+# NOTE: this file is re-rendered on every deploy — an entry added to
+# it by hand is gone again after the next `make play-tun`. Use
+# `PLAY_TUN_CONFIG=skip make play-tun` to keep the file as it is, or
+# put the entries in the `tun_gateways` var.
 #
 # Required fields (validated at load — startup fails fast if invalid):
 #   server     ngx address (e.g. "ngx.example.com:8080")
@@ -25,10 +33,20 @@
 # system service (no `XDG_RUNTIME_DIR`), and `/tmp` is shared with
 # every other user on the machine.
 
+{% set single_gateway = [
+  {
+    'server': tun_server | default('ngx.example.com:8080'),
+    'token': tun_token | default(''),
+    'name': tun_name | default('default'),
+  }
+] %}
+{% set gateways = tun_gateways | default([], true) or single_gateway %}
 gateways:
-  - server: {{ tun_server | default('ngx.example.com:8080') }}
-    token: "{{ tun_token | default('') }}"
-    name: {{ tun_name | default('default') }}
+{% for gateway in gateways %}
+  - server: {{ gateway.server }}
+    token: "{{ gateway.token }}"
+    name: {{ gateway.name }}
+{% endfor %}
 lock_dir: /usr/local/pangolin/lock
 
 log:

@@ -19,10 +19,16 @@
 #   TUN_GATEWAYS='[{server="gw.example.com:9001",token="abc123",name="office"}]'
 #   TUN_LOG__LEVEL=debug          # overrides `log.level`
 #   TUN_LOG__FILE=/var/log/tun.log
+#
 # The loader is figment-based, so env override is value-level — the
 # YAML text is never re-scanned for `$VAR` placeholders. File
 # permissions (0600) on this file are the canonical protection for
 # the token.
+#
+# The flat format's TUN_SERVER / TUN_TOKEN / TUN_NAME / TUN_TRANSPORT
+# address nothing any more — the gateway list replaced them. The
+# loader drops an unknown key without a word, so the tun says so in
+# its log when it finds one of them set.
 #
 # The full field reference is
 # https://github.com/cnlangzi/pangolin/blob/main/docs/configuration.md

@@ -13,6 +13,7 @@
 //! `tun::instance_lock` and
 //! [`docs/design/tunnel.md`](../../../docs/design/tunnel.md).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -45,12 +46,26 @@ async fn main() -> Result<()> {
     let tun_cfg = TunConfig::from_file(&args.config)?;
     init_logger(&tun_cfg.log);
 
+    // The variables the flat format used address nothing any more,
+    // and the loader drops them without a word.  The logger is up by
+    // now, so this is the first moment the warning can be seen.
+    for key in config::stale_env_keys() {
+        log::warn!(
+            "{key} addresses nothing any more — the gateway list is one variable: \
+             TUN_GATEWAYS='[{{server=\"gw:9001\",token=\"t\",name=\"office\"}}]'"
+        );
+    }
+
     // One tun per node per machine (issue #290).  The lock is taken
     // after the configuration is loaded and validated and before the
     // client connects; the guard lives until the process exits, so
     // the lock covers the whole run.
     let lock_dir = tun_cfg.resolved_lock_dir();
-    let (settings, _locks) = prepare_gateways(&tun_cfg, &args.config, &lock_dir)?;
+    let Prepared { settings, locks } = prepare_gateways(&tun_cfg, &args.config, &lock_dir)?;
+    // The locks belong to the process, not to a session: they are
+    // held until the process exits, so a session that ends does not
+    // release them.
+    let _locks = locks;
 
     // The tunnel's protocol and its client live in the published
     // `pangolin-tun` crate (issue #159); this binary owns the
@@ -64,22 +79,51 @@ async fn main() -> Result<()> {
     // owns that backoff — and the other sessions do not notice.
     let mut sessions = Vec::new();
     for settings in settings {
+        // The label travels with the task: a session that ends has to
+        // say which gateway it was.
+        let label = format!("'{}' (tun name '{}')", settings.server, settings.name);
         let client = TunnelClient::new(settings);
-        sessions.push(tokio::spawn(async move {
-            client.run().await;
-        }));
+        sessions.push((
+            label,
+            tokio::spawn(async move {
+                client.run().await;
+            }),
+        ));
     }
 
     // `run()` never returns: a session that cannot connect retries
-    // with a backoff, forever. The process therefore runs until it
-    // is asked to stop.
-    for session in sessions {
+    // with a backoff, forever. The process therefore runs until it is
+    // asked to stop — unless a session *ends*, which the crate's
+    // client only does by panicking. A dead session leaves that
+    // gateway's tunnel down for good, so the process exits non-zero
+    // and the supervisor restarts it.
+    let mut dead = 0usize;
+    for (label, session) in sessions {
         if let Err(err) = session.await {
-            log::error!("a tunnel session ended unexpectedly: {err}");
+            dead += 1;
+            log::error!("the tunnel session for the gateway {label} ended unexpectedly: {err}");
         }
+    }
+    if dead > 0 {
+        anyhow::bail!(
+            "{dead} tunnel session(s) ended unexpectedly — the process exits so the supervisor restarts it"
+        );
     }
 
     Ok(())
+}
+
+/// The gateways that are going to run, and the locks they hold.
+#[derive(Debug)]
+struct Prepared {
+    /// One settings set per gateway that may run.
+    settings: Vec<TunSettings>,
+    /// The instance locks, held for as long as this value lives.
+    ///
+    /// They belong to the *process*, not to a session: the caller
+    /// keeps them alive for the whole run, so a session that ends does
+    /// not release them.
+    locks: Vec<InstanceLock>,
 }
 
 /// Take the instance lock of every gateway entry and build the
@@ -104,13 +148,11 @@ async fn main() -> Result<()> {
 /// up. The locks are returned next to the settings: they belong to
 /// the process, not to a session, and have to be held until the
 /// process exits.
-fn prepare_gateways(
-    config: &TunConfig,
-    config_path: &Path,
-    lock_dir: &Path,
-) -> Result<(Vec<TunSettings>, Vec<InstanceLock>)> {
+fn prepare_gateways(config: &TunConfig, config_path: &Path, lock_dir: &Path) -> Result<Prepared> {
     let mut settings = Vec::new();
     let mut locks = Vec::new();
+    let mut contended = 0usize;
+    let mut unusable = 0usize;
     for entry in &config.gateways {
         match instance_lock::acquire(lock_dir, &entry.lock_key()) {
             Ok(lock) => {
@@ -118,6 +160,7 @@ fn prepare_gateways(
                 settings.push(entry.settings(config_path));
             }
             Err(err @ LockError::Contended { .. }) => {
+                contended += 1;
                 log::error!(
                     "local duplicate start: the gateway '{}' (tun name '{}') is already served by another process: {err}",
                     entry.server,
@@ -133,6 +176,7 @@ fn prepare_gateways(
                 settings.push(entry.settings(config_path));
             }
             Err(err @ LockError::InvalidName { .. }) => {
+                unusable += 1;
                 log::error!(
                     "the instance lock of the gateway '{}' (tun name '{}') cannot be used: {err}",
                     entry.server,
@@ -142,12 +186,56 @@ fn prepare_gateways(
         }
     }
     if settings.is_empty() {
+        // The two reasons mean different things to the operator, so
+        // the message names both instead of guessing.
+        let mut because = Vec::new();
+        if contended > 0 {
+            because.push(format!(
+                "{contended} of them {} already served by another process",
+                if contended == 1 { "is" } else { "are" }
+            ));
+        }
+        if unusable > 0 {
+            because.push(format!(
+                "{unusable} of them cannot take their instance lock"
+            ));
+        }
         anyhow::bail!(
-            "none of the {} configured gateways could be started — every one of them is already served by another process",
-            config.gateways.len()
+            "none of the {} configured gateways could be started — {}",
+            config.gateways.len(),
+            because.join(" and ")
         );
     }
-    Ok((settings, locks))
+    // Two gateways must not share a state file.  The pin file is a
+    // trust boundary: one file for two gateways would accept a
+    // certificate one of them presented for the other, and the tun
+    // would then hand that gateway's token to a host it never meant
+    // to talk to.  The derived names cannot collide — they carry the
+    // tun's name and the address's hash — so this catches an explicit
+    // path that points at another entry's file.
+    let mut pins: HashMap<PathBuf, &str> = HashMap::new();
+    let mut quic_failures: HashMap<PathBuf, &str> = HashMap::new();
+    for entry in &config.gateways {
+        let pin = entry.resolved_pin_path(config_path);
+        if let Some(previous) = pins.insert(pin.clone(), entry.server.as_str()) {
+            anyhow::bail!(
+                "the gateways '{}' and '{}' would share the pin file '{}' — the pin file is a trust boundary, so every gateway needs its own",
+                previous,
+                entry.server,
+                pin.display()
+            );
+        }
+        let failure = entry.resolved_quic_failure_path(config_path);
+        if let Some(previous) = quic_failures.insert(failure.clone(), entry.server.as_str()) {
+            anyhow::bail!(
+                "the gateways '{}' and '{}' would share the QUIC-failure record '{}' — every gateway needs its own",
+                previous,
+                entry.server,
+                failure.display()
+            );
+        }
+    }
+    Ok(Prepared { settings, locks })
 }
 
 #[cfg(test)]
@@ -186,9 +274,11 @@ mod tests {
             let _holder = instance_lock::acquire(dir.path(), &config.gateways[0].lock_key())
                 .expect("the other tun takes the lock");
 
-            let (settings, locks) =
+            let prepared =
                 prepare_gateways(&config, Path::new("/etc/pangolin/tun.yml"), dir.path())
                     .expect("the free gateway still runs");
+            let settings = prepared.settings;
+            let locks = prepared.locks;
 
             assert_eq!(
                 settings.len(),
@@ -239,14 +329,47 @@ mod tests {
             let blocker = dir.path().join("blocker");
             std::fs::write(&blocker, b"not a directory").expect("the blocker is written");
 
-            let (settings, locks) = prepare_gateways(
+            let prepared = prepare_gateways(
                 &config,
                 Path::new("/etc/pangolin/tun.yml"),
                 &blocker.join("locks"),
             )
             .expect("a system failure must not stop the tunnel");
+            let settings = prepared.settings;
+            let locks = prepared.locks;
             assert_eq!(settings.len(), 2, "both gateways keep running");
             assert!(locks.is_empty(), "no lock was taken");
+            Ok(())
+        });
+    }
+
+    /// Two gateways may not end up with one pin file.
+    ///
+    /// The pin file is a trust boundary: a certificate one gateway
+    /// presented would be accepted for the other, and the tun would
+    /// then hand that gateway's token to a host it never meant to
+    /// talk to. The derived names cannot collide, so this is about an
+    /// explicit path that points at another entry's file.
+    #[test]
+    fn two_gateways_may_not_share_one_pin_file() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            let dir = tempdir().expect("a temporary directory");
+            let config_path = Path::new("/etc/pangolin/tun.yml");
+            let mut config = TunConfig::from_str(TWO_GATEWAYS).expect("the configuration loads");
+            // Point the second gateway's pin file at the first one's
+            // *derived* path. The loader cannot see that collision —
+            // the derived paths only exist once the configuration
+            // file's own directory is known — so the startup has to.
+            let first_pin = config.gateways[0].resolved_pin_path(config_path);
+            config.gateways[1].pin_path = Some(first_pin);
+
+            let err = prepare_gateways(&config, config_path, dir.path())
+                .expect_err("two gateways may not share a pin file");
+            assert!(
+                err.to_string().contains("trust boundary"),
+                "the refusal must name the reason: {err}"
+            );
             Ok(())
         });
     }
@@ -260,9 +383,10 @@ mod tests {
             let dir = tempdir().expect("a temporary directory");
             let config = TunConfig::from_str(TWO_GATEWAYS).expect("the configuration loads");
 
-            let (settings, _locks) =
+            let prepared =
                 prepare_gateways(&config, Path::new("/etc/pangolin/tun.yml"), dir.path())
                     .expect("both gateways run");
+            let settings = prepared.settings;
 
             assert_eq!(settings.len(), 2);
             assert_eq!(settings[0].server, "gw1.example.com:9001");

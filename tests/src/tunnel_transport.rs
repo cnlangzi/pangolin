@@ -29,7 +29,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 
-use crate::harness::{NgxProcess, TunProcess, init_pangolin_db};
+use crate::harness::{Gateway, NgxProcess, TunProcess, init_pangolin_db};
 use crate::real_e2e::seed_cert;
 
 // ---------------------------------------------------------------------------
@@ -457,6 +457,135 @@ async fn real_e2e_tunnel_quic_http_request() {
 
     // The gateway must report that the session came up over QUIC.
     assert_log_contains(&ngx.log, "gateway", "connected over quic").await;
+}
+
+/// One tunnel node, two gateways, two live sessions — and one of the
+/// gateways going away leaves the other one alone.
+///
+/// The tun opens one session per `gateways:` entry, and the sessions
+/// are independent: a gateway that dies takes only its own session
+/// down.  This is the headline of the multi-gateway support (issue
+/// #298); the orchestration tests in `crates/tun` only build the
+/// settings, so the property needs a real gateway on each side.
+///
+/// The two gateways use the same tun name on purpose: a node's
+/// identity is the `(server, name)` pair, so the same name on two
+/// gateways is two different nodes.
+#[tokio::test]
+async fn real_e2e_one_tun_serves_two_gateways() {
+    let backend_a = EchoBackend::start().await;
+    let backend_b = EchoBackend::start().await;
+    let addr_a = backend_a.addr().to_string();
+    let addr_b = backend_b.addr().to_string();
+
+    let mut ngx_a = NgxProcess::start(move |db_path| {
+        init_pangolin_db(db_path);
+        let conn = Connection::open(db_path).expect("open db");
+        seed_tun(&conn, "office", true);
+        seed_site(&conn, "site-a", &format!("office:http://{addr_a}"));
+        seed_domain(&conn, "a.test", "site-a");
+    })
+    .await;
+
+    let ngx_b = NgxProcess::start(move |db_path| {
+        init_pangolin_db(db_path);
+        let conn = Connection::open(db_path).expect("open db");
+        seed_tun(&conn, "office", true);
+        seed_site(&conn, "site-b", &format!("office:http://{addr_b}"));
+        seed_domain(&conn, "b.test", "site-b");
+    })
+    .await;
+
+    // One tun process, one entry per gateway.
+    let tun = TunProcess::start_with_gateways(
+        vec![
+            Gateway::of(&ngx_a, "office", "test-token"),
+            Gateway::of(&ngx_b, "office", "test-token"),
+        ],
+        "quic",
+    )
+    .await;
+
+    // Both gateways have to have registered their session before a
+    // request is routed: the gateway answers the tun's AUTH *before*
+    // it registers the session, and a request in that window sees the
+    // tun as offline.
+    assert_log_contains(&ngx_a.log, "gateway", "connected over quic").await;
+    assert_log_contains(&ngx_b.log, "gateway", "connected over quic").await;
+
+    // Both gateways carry traffic through the one tun.
+    let (status, body) = raw_request(
+        &format!("127.0.0.1:{}", ngx_a.http_port),
+        "a.test",
+        "GET",
+        "/a",
+        b"",
+    )
+    .await;
+    assert_eq!(
+        status,
+        200,
+        "the first gateway must serve through the tun, got {status} (body={body:?})\nngx log:\n{}\ntun log:\n{}",
+        ngx_a.log_string(),
+        tun.log_string()
+    );
+
+    let (status, body) = raw_request(
+        &format!("127.0.0.1:{}", ngx_b.http_port),
+        "b.test",
+        "GET",
+        "/b",
+        b"",
+    )
+    .await;
+    assert_eq!(
+        status,
+        200,
+        "the second gateway must serve through the same tun, got {status} (body={body:?})\nngx log:\n{}\ntun log:\n{}",
+        ngx_b.log_string(),
+        tun.log_string()
+    );
+
+    assert_eq!(
+        backend_a.seen().await.len(),
+        1,
+        "the first backend should have seen exactly one request"
+    );
+    assert_eq!(
+        backend_b.seen().await.len(),
+        1,
+        "the second backend should have seen exactly one request"
+    );
+
+    // The first gateway dies.  Its session goes down and the tun
+    // reconnects it in the background — but the *other* session is
+    // untouched and keeps carrying traffic.
+    if let Some(child) = ngx_a.child.as_mut() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (status, body) = raw_request(
+        &format!("127.0.0.1:{}", ngx_b.http_port),
+        "b.test",
+        "GET",
+        "/b-again",
+        b"",
+    )
+    .await;
+    assert_eq!(
+        status,
+        200,
+        "the surviving gateway must keep serving, got {status} (body={body:?})\nngx log:\n{}\ntun log:\n{}",
+        ngx_b.log_string(),
+        tun.log_string()
+    );
+    assert_eq!(
+        backend_b.seen().await.len(),
+        2,
+        "the surviving backend should have seen the second request"
+    );
 }
 
 /// A tunnelled backend whose URL carries a **path prefix** must get

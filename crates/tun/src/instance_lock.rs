@@ -56,7 +56,12 @@ const PID_RECORD_WIDTH: usize = 10;
 /// a hash of the address. 128 characters leave room for a
 /// full-length name and a full-length address while keeping the lock
 /// file's name well inside the 255 bytes a path component may have.
-const MAX_LOCK_KEY: usize = 128;
+///
+/// The configuration module builds the keys and budgets them against
+/// this constant — it is public so that there is one bound and not
+/// two that can drift apart. A key that does not fit is refused by
+/// [`acquire`], and a refused key takes its gateway out of the run.
+pub const MAX_LOCK_KEY: usize = 128;
 
 /// The lock file a tun node uses inside `dir`.
 ///
@@ -83,7 +88,7 @@ fn key_is_usable(key: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-/// The per-name instance lock, held for as long as this value lives.
+/// The per-node instance lock, held for as long as this value lives.
 ///
 /// The kernel owns the lock, so it is released when the guard is
 /// dropped *and* when the process dies however it dies — a crash and
@@ -144,6 +149,10 @@ pub enum LockError {
     /// The configuration loader derives the key and guarantees it
     /// matches the rule; the lock refuses it too, because a key that
     /// escaped the lock directory would put the lock somewhere else.
+    ///
+    /// The variant keeps its name from the flat configuration, where
+    /// the key was the tun's name; renaming it would break the `tun`
+    /// library's public API for no gain.
     InvalidName {
         /// The key that was refused.
         key: String,

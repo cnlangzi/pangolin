@@ -482,7 +482,10 @@ fallback session that silently happened.
 
 A **node** is the pair `(server, name)`: the name is the primary key of
 one gateway's `tun` table, so the same name on two gateways is two
-different nodes. Two `pangolin-tun` processes for the same node on
+different nodes. The address is compared canonically — a host name is
+case-insensitive and a trailing dot names the same host — so one node
+cannot be listed twice under two spellings, and two spellings cannot
+end up with two locks for it. Two `pangolin-tun` processes for the same node on
 one machine fight over the same tunnel. The gateway refuses the second
 one — it keeps the first session and records a `duplicate_name` error
 against the tun row — but that is a *remote* symptom: the operator sees
@@ -561,7 +564,10 @@ The sessions are independent:
   process has nothing left to do and exits non-zero;
 - each entry carries its own transport, its own pin file and its own
   QUIC-failure record, because a gateway's UDP reachability and its
-  certificate are facts about that gateway alone.
+  certificate are facts about that gateway alone. Two entries must
+  not name the same pin file — the loader refuses a configuration
+  that does: the pin file is a trust boundary, and a shared one would
+  accept a certificate one gateway presented for the other.
 
 The wire protocol does not change: the gateway already serves any
 number of tun clients, and one client connecting twice is two

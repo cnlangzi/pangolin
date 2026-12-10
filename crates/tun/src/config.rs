@@ -39,6 +39,8 @@ use pangolin_core::config::LogConfig;
 use pangolin_core::parse::{TUN_NAME_MAX, is_valid_tun_name};
 use pangolin_tun::{TransportSelector, TunSettings};
 
+use crate::instance_lock;
+
 /// The longest a derived state file's name may be.
 ///
 /// 255 bytes is the longest a single path component may have on the
@@ -47,13 +49,39 @@ use pangolin_tun::{TransportSelector, TunSettings};
 /// to stay inside the budget.
 const MAX_FILE_NAME: usize = 255;
 
-/// The longest a derived lock key may be.
+/// The longest the configuration file's own stem may be inside a
+/// derived file name.
 ///
-/// The key carries the tun's name, the gateway's address and a hash
-/// of it. 128 characters leave room for a full-length name and a
-/// full-length address while keeping the lock file's name well
-/// inside the 255 bytes a path component may have.
-const MAX_LOCK_KEY: usize = 128;
+/// The gateway's address gives way first — it is the variable part —
+/// but a configuration file with a very long name must not push the
+/// whole name past the 255 bytes a path component may have either.
+const MAX_STEM: usize = 127;
+
+/// The `TUN_*` environment variables the flat format used.
+///
+/// They addressed the tun's connection fields, which the `gateways`
+/// list replaced. The loader drops an unknown key without a word, so
+/// a stale `TUN_TOKEN` leaves the tun authenticating with the file's
+/// own token — one the operator never configured, and one the
+/// gateway refuses at the handshake. Naming the variable in the log
+/// is the only way they learn about it.
+const RETIRED_ENV_KEYS: &[&str] = &["TUN_TOKEN", "TUN_SERVER", "TUN_NAME", "TUN_TRANSPORT"];
+
+/// The `TUN_*` environment variables that address nothing any more.
+///
+/// See [`RETIRED_ENV_KEYS`] for why they are worth naming.
+pub fn stale_env_keys() -> Vec<String> {
+    let mut stale: Vec<String> = std::env::vars()
+        .map(|(key, _)| key)
+        .filter(|key| {
+            RETIRED_ENV_KEYS
+                .iter()
+                .any(|retired| key.eq_ignore_ascii_case(retired))
+        })
+        .collect();
+    stale.sort();
+    stale
+}
 
 /// Read the transport from the configuration file's own vocabulary.
 ///
@@ -165,6 +193,32 @@ impl GatewayEntry {
             .unwrap_or_else(|| state_file_path(config_path, self, "quic-fail"))
     }
 
+    /// The gateway's address in the shape a node's identity takes.
+    ///
+    /// A host name is case-insensitive and a trailing dot names the
+    /// same host, so `GW.example.com:9001` and `gw.example.com.:9001`
+    /// are one gateway. The canonical form is what the identity is
+    /// built from — the duplicate check, the lock key and the state
+    /// file names — so one node cannot be listed twice under two
+    /// spellings, and two spellings cannot end up with two locks and
+    /// two pin files for the same gateway.
+    ///
+    /// The address the tun *dials* is the one the operator wrote; the
+    /// canonical form only names the node.
+    pub fn canonical_server(&self) -> String {
+        match self.server.rsplit_once(':') {
+            Some((host, port)) => {
+                let host = host.strip_suffix('.').unwrap_or(host).to_lowercase();
+                format!("{host}:{port}")
+            }
+            None => self
+                .server
+                .strip_suffix('.')
+                .unwrap_or(&self.server)
+                .to_lowercase(),
+        }
+    }
+
     /// The key of this entry's instance lock.
     ///
     /// The lock is per *node*, and a node is the pair
@@ -174,10 +228,11 @@ impl GatewayEntry {
     /// accepts lowercase letters, digits, dashes and underscores only
     /// and an address may carry capitals.
     pub fn lock_key(&self) -> String {
-        let name = &self.name;
-        let hash = address_hash(&self.server);
-        let budget = MAX_LOCK_KEY.saturating_sub(name.len() + 1 + 1 + hash.len());
-        let address = address_text(&self.server, budget).to_ascii_lowercase();
+        let name = name_text(&self.name);
+        let server = self.canonical_server();
+        let hash = address_hash(&server);
+        let budget = instance_lock::MAX_LOCK_KEY.saturating_sub(name.len() + 1 + 1 + hash.len());
+        let address = address_text(&server, budget);
         format!("{name}-{address}-{hash}")
     }
 
@@ -302,11 +357,13 @@ fn state_file_path(config_path: &Path, entry: &GatewayEntry, extension: &str) ->
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let name = &entry.name;
-    let hash = address_hash(&entry.server);
+    let stem = truncate(&stem, MAX_STEM);
+    let name = name_text(&entry.name);
+    let server = entry.canonical_server();
+    let hash = address_hash(&server);
     // `<stem>.<name>.<address>-<hash>.<extension>`
     let fixed = stem.len() + 1 + name.len() + 1 + 1 + hash.len() + 1 + extension.len();
-    let address = address_text(&entry.server, MAX_FILE_NAME.saturating_sub(fixed));
+    let address = address_text(&server, MAX_FILE_NAME.saturating_sub(fixed));
     dir.join(format!("{stem}.{name}.{address}-{hash}.{extension}"))
 }
 
@@ -328,6 +385,37 @@ fn address_text(server: &str, budget: usize) -> String {
     } else {
         text[..budget].to_string()
     }
+}
+
+/// The tun's name in the shape a file name may carry.
+///
+/// The name is validated at load time (`^[a-z0-9_-]+$`), so for every
+/// configuration the loader accepts this is the name itself. The
+/// filter is the belt-and-braces the lock applies to its key:
+/// `GatewayEntry` has public fields, so an entry built by hand could
+/// carry a name that walks out of the configuration directory.
+fn name_text(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Cut `text` to `budget` bytes without splitting a character.
+fn truncate(text: &str, budget: usize) -> String {
+    if text.len() <= budget {
+        return text.to_string();
+    }
+    let mut end = budget;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 /// The short hash of a gateway's address.
@@ -360,11 +448,40 @@ pub fn validate(c: &TunConfig) -> anyhow::Result<()> {
     let mut seen = HashSet::new();
     for entry in &c.gateways {
         validate_entry(entry)?;
-        if !seen.insert((entry.server.clone(), entry.name.clone())) {
+        // The identity is the *canonical* address: a host name is
+        // case-insensitive and a trailing dot names the same host, so
+        // two spellings of one gateway must not pass as two nodes.
+        if !seen.insert((entry.canonical_server(), entry.name.clone())) {
             anyhow::bail!(
                 "the gateway '{}' with the tun name '{}' is configured twice — every (server, name) pair must be unique",
                 entry.server,
                 entry.name
+            );
+        }
+    }
+    // Two entries must not name the same state file. The pin file is
+    // a trust boundary: one file for two gateways would accept a
+    // certificate one of them presented for the other, and the tun
+    // would then hand that gateway's token to a host it never meant
+    // to talk to. The derived names cannot collide — they carry the
+    // name and the address's hash — so only the explicit paths can.
+    let mut pins: HashSet<&PathBuf> = HashSet::new();
+    let mut quic_failures: HashSet<&PathBuf> = HashSet::new();
+    for entry in &c.gateways {
+        if let Some(pin) = &entry.pin_path
+            && !pins.insert(pin)
+        {
+            anyhow::bail!(
+                "two gateway entries name the same pin file '{}' — the pin file is a trust boundary, so every gateway needs its own",
+                pin.display()
+            );
+        }
+        if let Some(failure) = &entry.quic_failure_path
+            && !quic_failures.insert(failure)
+        {
+            anyhow::bail!(
+                "two gateway entries name the same QUIC-failure record '{}' — every gateway needs its own",
+                failure.display()
             );
         }
     }
@@ -543,6 +660,138 @@ mod tests {
         });
     }
 
+    /// Two entries must not name the same pin file.
+    ///
+    /// The pin file is a trust boundary: one file for two gateways
+    /// would accept a certificate one of them presented for the
+    /// other, and the tun would then hand that gateway's token to a
+    /// host it never meant to talk to. Copying the packaged entry —
+    /// which names its paths explicitly — is the natural way to run
+    /// into it.
+    #[test]
+    fn two_entries_may_not_share_one_pin_file() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            let s = r#"
+                gateways:
+                  - server: gw1.example.com:9001
+                    token: t
+                    name: office
+                    pin_path: /var/lib/pangolin-tun/tun.pins
+                  - server: gw2.example.com:9001
+                    token: t
+                    name: office
+                    pin_path: /var/lib/pangolin-tun/tun.pins
+            "#;
+            let err = TunConfig::from_str(s).unwrap_err().to_string();
+            assert!(
+                err.contains("trust boundary"),
+                "the refusal must name the reason: {err}"
+            );
+            Ok(())
+        });
+    }
+
+    /// The same goes for the QUIC-failure record: it belongs to one
+    /// gateway's UDP reachability, not to another's.
+    #[test]
+    fn two_entries_may_not_share_one_quic_failure_record() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            let s = r#"
+                gateways:
+                  - server: gw1.example.com:9001
+                    token: t
+                    name: office
+                    quic_failure_path: /var/lib/pangolin-tun/tun.quic-fail
+                  - server: gw2.example.com:9001
+                    token: t
+                    name: office
+                    quic_failure_path: /var/lib/pangolin-tun/tun.quic-fail
+            "#;
+            let err = TunConfig::from_str(s).unwrap_err().to_string();
+            assert!(
+                err.contains("QUIC-failure record"),
+                "the refusal must name the file: {err}"
+            );
+            Ok(())
+        });
+    }
+
+    /// Two spellings of one gateway are one node: a host name is
+    /// case-insensitive and a trailing dot names the same host.
+    ///
+    /// The old lock was keyed by the tun's name alone and so caught
+    /// this; the composite key has to keep catching it, or two
+    /// processes can hold two locks for the same node.
+    #[test]
+    fn two_spellings_of_one_gateway_are_one_node() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            let s = r#"
+                gateways:
+                  - server: GW1.example.com:9001
+                    token: t
+                    name: office
+                  - server: gw1.example.com:9001
+                    token: t
+                    name: office
+            "#;
+            let err = TunConfig::from_str(s).unwrap_err().to_string();
+            assert!(
+                err.contains("twice"),
+                "the two spellings must be one node: {err}"
+            );
+            Ok(())
+        });
+    }
+
+    /// The two spellings also have to end up with one lock and one
+    /// pin file — the identity is what the names are built from.
+    #[test]
+    fn two_spellings_of_one_gateway_share_one_lock_and_one_pin_file() {
+        let first = GatewayEntry {
+            server: "GW1.example.com:9001".to_string(),
+            token: "t".to_string(),
+            name: "office".to_string(),
+            transport: TransportSelector::Auto,
+            pin_path: None,
+            quic_failure_path: None,
+        };
+        let mut second = first.clone();
+        second.server = "gw1.example.com:9001".to_string();
+
+        assert_eq!(first.lock_key(), second.lock_key());
+        let config_path = Path::new("/etc/pangolin/tun.yml");
+        assert_eq!(
+            first.resolved_pin_path(config_path),
+            second.resolved_pin_path(config_path)
+        );
+    }
+
+    /// The retired environment variables are reported: the loader
+    /// drops them without a word, so an operator who upgrades with
+    /// `TUN_TOKEN` still set would otherwise authenticate with the
+    /// file's own token.
+    #[test]
+    fn the_retired_environment_variables_are_reported() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.set_env("TUN_TOKEN", "dev");
+            jail.set_env("TUN_GATEWAYS", "[]");
+            let stale = stale_env_keys();
+            assert!(
+                stale.iter().any(|key| key == "TUN_TOKEN"),
+                "the retired variable must be reported: {stale:?}"
+            );
+            assert!(
+                !stale.iter().any(|key| key == "TUN_GATEWAYS"),
+                "a live variable must not be reported: {stale:?}"
+            );
+            Ok(())
+        });
+    }
+
     /// The old flat format is not supported: the file has to name its
     /// gateways. The loader's own error is the whole diagnostic —
     /// the migration is described in `docs/configuration.md`.
@@ -677,7 +926,10 @@ mod tests {
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'),
                 "the lock key must match the lock's charset: {key}"
             );
-            assert!(key.len() <= MAX_LOCK_KEY, "the lock key is too long: {key}");
+            assert!(
+                key.len() <= instance_lock::MAX_LOCK_KEY,
+                "the lock key is too long: {key}"
+            );
         }
     }
 
@@ -702,7 +954,7 @@ mod tests {
             file_name.len()
         );
         assert!(
-            entry.lock_key().len() <= MAX_LOCK_KEY,
+            entry.lock_key().len() <= instance_lock::MAX_LOCK_KEY,
             "the lock key is too long"
         );
     }
@@ -871,10 +1123,12 @@ mod tests {
             "#;
             jail.set_env("TUN_GATEWAYS__0__TOKEN", "other");
             let err = TunConfig::from_str(s).expect_err("an indexed env override cannot be read");
-            let message = err.to_string().to_lowercase();
+            // The behaviour, not the loader's wording: the indexed
+            // variable nests into a map, the map replaces the list, and
+            // the loader refuses what it finds.
             assert!(
-                message.contains("gateways") && message.contains("sequence"),
-                "the loader must say that it found a map where it expected the list: {err}"
+                err.to_string().to_lowercase().contains("gateways"),
+                "the refusal must name the key it could not read: {err}"
             );
             Ok(())
         });

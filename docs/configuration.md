@@ -723,7 +723,19 @@ alone.** The name is the primary key of one gateway's `tun` table, so
 the same name on two gateways is two different nodes — with their own
 sessions, their own instance locks and their own pin files. Two
 entries that share *both* halves are a duplicate and are refused at
-load time.
+load time. The address is compared canonically — a host name is
+case-insensitive and a trailing dot names the same host — so
+`GW.example.com:9001` and `gw.example.com:9001` are one node, not
+two, and they share one lock and one pin file.
+
+**Every gateway needs its own state files.** Two entries must not
+name the same pin file or the same QUIC-failure record, and the loader
+refuses a configuration that does. The pin file is a trust boundary: a
+file shared by two gateways would accept a certificate one of them
+presented for the other, and the tun would then hand that gateway's
+token to a host it never meant to talk to. Copying a packaged entry
+— which names its paths explicitly — is the natural way to run into
+it, so name a path per gateway.
 
 ### Migrating from the flat format
 
@@ -756,6 +768,16 @@ lock_dir: /var/lib/pangolin-tun/lock
 
 `lock_dir` and `[log]` stay at the top level: the lock directory is a
 property of the *process*, and so is the log routing.
+
+**The environment variables move too.** `TUN_SERVER`, `TUN_TOKEN`,
+`TUN_NAME` and `TUN_TRANSPORT` addressed the flat format's fields and
+address **nothing** now — the whole gateway list is one variable,
+`TUN_GATEWAYS`. The loader drops an unknown key without a word, so a
+unit file or a container environment that still carries `TUN_TOKEN`
+would leave the tun authenticating with the token in the file — one
+the operator never configured, and one the gateway refuses at the
+handshake. The tun names the retired variable in its log when it
+finds one set, but the fix belongs in the deployment.
 
 **The state files and the lock file move.** The pin file, the
 QUIC-failure record and the instance lock are named after the gateway
