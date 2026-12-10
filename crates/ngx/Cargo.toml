@@ -131,7 +131,7 @@ tempfile = "3"
 # names the crate — it reads the instance from `App`.
 badbots.workspace = true
 bytes = "1"
-http-body = "0.4"
+http-body = "1.0"
 http-body-util = "0.1"
 hyper = { version = "1.10", features = ["http1"] }
 # `test-util` is what `#[tokio::test(start_paused = true)]` needs: it
