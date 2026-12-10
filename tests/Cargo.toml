@@ -78,7 +78,7 @@ tokio-util.workspace = true
 # WebSocket (for Sec-WebSocket-Accept in tests + client side of ws/wss e2e)
 sha1.workspace = true
 base64 = "0.23"
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 # Manual TLS connector for wss:// tests where we drive a custom
 # rustls ClientConfig (trusting a per-test self-signed cert).
 tokio-rustls = "0.26"
