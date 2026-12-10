@@ -8,7 +8,7 @@ fields.
 | Binary   | Config file   | Top-level purpose                                       |
 | -------- | ------------- | ------------------------------------------------------- |
 | `ngx`    | `ngx.yml`     | Reverse-proxy listen sockets + orthogonal features       |
-| `tun`    | `tun.yml`     | Connection target, auth token, node name + log routing  |
+| `tun`    | `tun.yml`     | The gateways to connect to (address, token, node name) + log routing |
 
 ## File lookup
 
@@ -51,9 +51,9 @@ gateway's. See
 
 Both config files are loaded with `figment`, which means the YAML
 file is the base and any matching env var wins on top. Use this to
-keep secrets out of the file (run a tun on a separate host with a
-shared `TUN_TOKEN` env var) and to vary per-deploy values
-(listen ports, log levels) without editing the file.
+keep secrets out of the file (run a tun on a separate host with the
+gateway list in a `TUN_GATEWAYS` env var) and to vary per-deploy
+values (listen ports, log levels) without editing the file.
 
 Env-var name → config key mapping:
 
@@ -67,6 +67,12 @@ Env-var name → config key mapping:
 - **Type**: the env-var value is parsed through the same `serde`
   path the YAML uses, so `TUN_LOG__LEVEL=debug` lands in `log.level`
   as a `String`, and `NGX_WORKERS=4` lands in `workers` as `Option<usize>`.
+- **Lists**: a list is overridden **as a whole**, because an env var
+  cannot address one element of it. `TUN_GATEWAYS` therefore takes
+  the whole gateway list of `tun.yml` — written as a TOML-ish
+  literal — and replaces it. `TUN_GATEWAYS__0__TOKEN` does *not*
+  work: the loader nests it into a *map* under `gateways`, and the
+  map replaces the list with something the loader cannot read.
 - **Unset env vars do nothing** — the YAML value stands. There is
   no `${VAR}` substitution in the YAML text.
 
@@ -74,8 +80,9 @@ The loader never scans YAML comments or text outside the parsed
 structure, so it is safe to write `${EXAMPLE}` in a comment.
 
 ```bash
-# tun with token + name coming from env (server stays in the file)
-TUN_TOKEN=abc123 TUN_NAME=office ./pangolin-tun
+# tun with its whole gateway list coming from env (the file's list is
+# replaced — a list cannot be overridden element by element)
+TUN_GATEWAYS='[{server="gw.example.com:9001",token="abc123",name="office"}]' ./pangolin-tun
 
 # ngx: override public port + log level without editing the file
 NGX_ADDR__HTTP=":8080" NGX_LOG__LEVEL=info ./pangolin-ngx
@@ -132,7 +139,7 @@ allows it.
 
 | Field       | Type     | Default          | Required | Notes |
 | ----------- | -------- | ---------------- | -------- | ----- |
-| `tunnel.addr` | `string` | `0.0.0.0:9001` | no | Full `host:port` string for the tun listener. Default `0.0.0.0:9001` accepts tun clients on any interface (the normal multi-host deploy). Override to `127.0.0.1:9001` to force tun-on-this-host-only semantics. **The tun client's `tun.yml: server:` field must resolve to this listener** — if `addr` is `0.0.0.0:9001`, use the gateway's public hostname or IP + port 9001 in `server`. The port is used for **both** TCP (WebSocket fallback) and UDP (QUIC); a failure to bind the UDP port is logged as a warning and the gateway keeps serving the WebSocket/TCP tunnel. |
+| `tunnel.addr` | `string` | `0.0.0.0:9001` | no | Full `host:port` string for the tun listener. Default `0.0.0.0:9001` accepts tun clients on any interface (the normal multi-host deploy). Override to `127.0.0.1:9001` to force tun-on-this-host-only semantics. **The tun client's `tun.yml: gateways[].server:` field must resolve to this listener** — if `addr` is `0.0.0.0:9001`, use the gateway's public hostname or IP + port 9001 in `server`. The port is used for **both** TCP (WebSocket fallback) and UDP (QUIC); a failure to bind the UDP port is logged as a warning and the gateway keeps serving the WebSocket/TCP tunnel. |
 | `ws_path`   | `string` | `/tunnel`        | no       | Parsed, but **not read by the gateway** — the tunnel upgrade path is hardcoded to `/tunnel` (`crates/ngx/src/tunnel.rs`), so a different value changes nothing. A path-aware reverse proxy in front of the tunnel port has to rewrite the request path to `/tunnel`. |
 
 The gateway generates a self-signed certificate for its QUIC endpoint
@@ -461,7 +468,7 @@ not go through systemd.
 
 | Field      | Type            | Default | Required | Notes |
 | ---------- | --------------- | ------- | -------- | ----- |
-| `pid_file` | path (string)   | derived from the configuration file's path | no | Where the PID file lives. Without it the path is derived from the **configuration file's own path** — `./ngx.yml` → `./ngx.pid` — the same convention the tun uses for its pin file (`tun.yml` → `tun.pins`). The packaged deployments name the path explicitly, because their configuration lives in `/etc/pangolin/`, which the service user cannot write to, while `/var/lib/pangolin/` is theirs. |
+| `pid_file` | path (string)   | derived from the configuration file's path | no | Where the PID file lives. Without it the path is derived from the **configuration file's own path** — `./ngx.yml` → `./ngx.pid` — the same convention the tun uses for its pin file (a name derived from `tun.yml`). The packaged deployments name the path explicitly, because their configuration lives in `/etc/pangolin/`, which the service user cannot write to, while `/var/lib/pangolin/` is theirs. |
 
 The gateway writes the file **after** it has read its configuration
 and **before** it binds any listener — the file says "this process
@@ -677,26 +684,103 @@ so it is never a link the operator can follow by accident.
 
 ### Top-level fields
 
-`server`, `token` and `name` must be present and non-empty — the
-loader validates them at parse time and refuses to start on any
-violation. `transport` is optional and defaults to `auto`.
+| Field      | Type     | Default | Required | Validation |
+| ---------- | -------- | ------- | -------- | ---------- |
+| `gateways` | `list`   | —       | **yes**  | The list of the gateways the tun connects to — one entry per gateway. It must not be empty, and every entry must be valid; see below. |
+| `lock_dir` | `string` | platform runtime dir | no       | Where the single-instance lock files live. Absent, the locks land in `$XDG_RUNTIME_DIR` (`/tmp` when that variable is not set) on Unix and in `%LOCALAPPDATA%\Pangolin\lock` (`%TEMP%\Pangolin\lock` when `LOCALAPPDATA` is not set) on Windows. The directory is created when it does not exist. The packaged deployment names it explicitly (`/var/lib/pangolin-tun/lock`): the default falls back to `/tmp` for a system service, and `/tmp` is shared with every other user on the machine. See [the single-instance lock file](#the-single-instance-lock-file). |
+| `log`      | `[log]`  | —       | no       | Log routing. Same schema as the `ngx` `[log]` section. |
+
+### The `gateways` list
+
+Each entry of `gateways` describes **one gateway**: where to reach
+it, the token that authenticates the tunnel and the name the gateway
+knows the node by. The tun opens one tunnel session per entry, and
+the sessions are independent — a gateway that goes away takes only
+its own session down, and the client reconnects it on its own.
+
+```yaml
+gateways:
+  - server: gw1.example.com:9001   # the gateway's `tunnel.addr`
+    token: "your-tun-token-here"
+    name: office
+    transport: auto
+  - server: gw2.example.com:9001
+    token: "another-tun-token"
+    name: office                    # the same name on another gateway is fine
+```
 
 | Field      | Type     | Default | Required | Validation |
 | ---------- | -------- | ------- | -------- | ---------- |
 | `server`   | `string` | —       | **yes**  | Non-empty. Format `host:port` (or `ip:port`); the `port` must match the port of `tunnel.addr` in `ngx.yml`. |
-| `token`    | `string` | —       | **yes**  | Non-empty. Hashed with SHA-256 and matched against `tun.token_hash` in the gateway's `tun` table (the v2 schema has no separate `tokens` table). Write the real token directly in this file, or override at runtime with `TUN_TOKEN=…` (see "Environment variable override" above). |
-| `name`     | `string` | —       | **yes**  | `^[a-z0-9_-]+$`, 1–32 chars, **not purely numeric**. The name is the tun's primary key on the ngx side; the validator refuses to start if the name collides with another online tun or violates the rule. |
-| `transport` | `string` | `auto`  | no       | `auto`, `quic` or `tcp`. `auto` (the default) tries QUIC first with a five-second handshake timeout and falls back to the WebSocket/TCP transport; after a failed QUIC attempt it does not probe QUIC again for ten minutes. `quic` and `tcp` pin the tun to one transport. Override at runtime with `TUN_TRANSPORT=quic`. |
-| `pin_path` | `string` | derived | no       | Where the trust-on-first-use pin file lives. Absent, the path is derived from the configuration file's own path (`tun.yml` → `tun.pins`). Name it explicitly when the configuration file sits in a directory the tun cannot write to — which is the case for the packaged deployment, whose configuration lives in `/etc/pangolin/` and whose state lives in `/var/lib/pangolin-tun/`. |
-| `quic_failure_path` | `string` | derived | no       | Where the record of the last failed QUIC attempt lives. Absent, the path is derived from the configuration file's own path (`tun.yml` → `tun.quic-fail`). Same reason as `pin_path`. |
-| `lock_dir` | `string` | platform runtime dir | no       | Where the single-instance lock file lives. Absent, the lock lands in `$XDG_RUNTIME_DIR` (`/tmp` when that variable is not set) on Unix and in `%LOCALAPPDATA%\Pangolin\lock` (`%TEMP%\Pangolin\lock` when `LOCALAPPDATA` is not set) on Windows. The directory is created when it does not exist. The packaged deployment names it explicitly (`/var/lib/pangolin-tun/lock`): the default falls back to `/tmp` for a system service, and `/tmp` is shared with every other user on the machine. See [the single-instance lock file](#the-single-instance-lock-file). |
+| `token`    | `string` | —       | **yes**  | Non-empty. Hashed with SHA-256 and matched against `tun.token_hash` in the gateway's `tun` table (the v2 schema has no separate `tokens` table). Write the real token directly in this file, or override the whole list at runtime with `TUN_GATEWAYS=…` (see "Environment variable override" above). |
+| `name`     | `string` | —       | **yes**  | `^[a-z0-9_-]+$`, 1–32 chars, **not purely numeric**. The name is the tun's primary key on that gateway's side; the validator refuses to start if the name collides with another online tun or violates the rule. |
+| `transport` | `string` | `auto`  | no       | `auto`, `quic` or `tcp`. `auto` (the default) tries QUIC first with a five-second handshake timeout and falls back to the WebSocket/TCP transport; after a failed QUIC attempt it does not probe QUIC again for ten minutes. `quic` and `tcp` pin the tunnel to one transport. The transport is per entry because a gateway's UDP reachability is a fact about that gateway. |
+| `pin_path` | `string` | derived | no       | Where the trust-on-first-use pin file of this entry lives. Absent, the path is derived from the configuration file's own path and the entry's identity — see [State files next to `tun.yml`](#state-files-next-to-tunyml). Name it explicitly when the configuration file sits in a directory the tun cannot write to — which is the case for the packaged deployment, whose configuration lives in `/etc/pangolin/` and whose state lives in `/var/lib/pangolin-tun/`. |
+| `quic_failure_path` | `string` | derived | no | Where the record of the last failed QUIC attempt of this entry lives. Absent, the path is derived from the configuration file's own path and the entry's identity. Same reason as `pin_path`. |
+
+**A node's identity is the `(server, name)` pair, not the name
+alone.** The name is the primary key of one gateway's `tun` table, so
+the same name on two gateways is two different nodes — with their own
+sessions, their own instance locks and their own pin files. Two
+entries that share *both* halves are a duplicate and are refused at
+load time.
+
+### Migrating from the flat format
+
+The flat format — `server`, `token` and `name` at the top level of
+the file — is **not** supported any more. A file that still carries it
+is refused with the loader's own error (`missing field gateways`); the
+loader does not try to guess what the operator meant.
+
+The migration is a move, not a rewrite: the three top-level keys
+become one entry of the `gateways` list.
+
+```yaml
+# before
+server: gw1.example.com:9001
+token: "your-tun-token-here"
+name: office
+transport: auto
+lock_dir: /var/lib/pangolin-tun/lock
+```
+
+```yaml
+# after
+gateways:
+  - server: gw1.example.com:9001
+    token: "your-tun-token-here"
+    name: office
+    transport: auto
+lock_dir: /var/lib/pangolin-tun/lock
+```
+
+`lock_dir` and `[log]` stay at the top level: the lock directory is a
+property of the *process*, and so is the log routing.
+
+**The state files and the lock file move.** The pin file, the
+QUIC-failure record and the instance lock are named after the gateway
+now, so a tun that connects to one gateway sees them change name —
+`tun.pins` becomes `tun.office.gw1-example-com-9001-<hash>.pins` next
+to the configuration file, and `pangolin-tun-office.lock` becomes
+`pangolin-tun-office-gw1-example-com-9001-<hash>.lock`.
+
+The old files are left alone (nothing reads them, and nothing deletes
+them). The new pin file starts empty: the QUIC certificate of the
+gateway is **pinned again on the first connection**, exactly as it
+was the first time. Both ends log the fingerprint, so the operator can
+compare it with the one the old file held.
+
+The lock file's new name means that a tun left over from the old
+format does not block the new one — they hold different locks. The
+gateway still refuses the second session for the same `(server, name)`
+pair, so stop the old tun before starting the new one.
 
 ### State files next to `tun.yml`
 
-The tun writes two files next to its configuration file — or next to
-the paths `pin_path` and `quic_failure_path` name, when the
-configuration sets them. They are state, not configuration — do not
-edit them by hand except to re-pin.
+The tun writes two files per gateway entry — or next to the paths
+`pin_path` and `quic_failure_path` name, when the configuration sets
+them. They are state, not configuration — do not edit them by hand
+except to re-pin.
 
 **The directory has to be writable by the tun's user.** The tun
 cannot record a pin it cannot write, and a trust failure is fatal by
@@ -704,16 +788,34 @@ design (it never falls back to the unencrypted transport), so an
 unwritable directory means the tun cannot use QUIC at all. The log
 says so explicitly.
 
+The derived name of a state file is
+`<stem>.<name>.<address>-<hash>.<extension>`, next to the
+configuration file:
+
+| Part        | What it is |
+| ----------- | ---------- |
+| `<stem>`    | the configuration file's own stem — `tun.yml` → `tun` |
+| `<name>`    | the tun's name — `office` |
+| `<address>` | the gateway's address with every character outside `[A-Za-z0-9]` replaced by a dash — `gw1.example.com:9001` → `gw1-example-com-9001` (the colon is illegal in a Windows file name) |
+| `<hash>`    | the first eight hex characters of the SHA-256 of the address — the same address always yields the same name, and two addresses that sanitize to the same text do not collide |
+| `<extension>` | `pins` or `quic-fail` |
+
+The hash is what keeps two gateways apart: a tun that connects to two
+gateways under the same name gets **two pin files**, so a certificate
+one gateway presented is never accepted for the other one. The
+address is truncated when the name would otherwise be longer than the
+255 bytes a path component may have; the hash keeps it unique.
+
 | File | Written by | Purpose |
 | ---- | ---------- | ------- |
-| `tun.pins` | the tun | The SHA-256 fingerprints of the gateway certificates this tun trusts, one per line. The first successful QUIC connection pins the certificate it presented; a later connection that presents a different fingerprint is refused — and the tun does **not** fall back to the unencrypted transport, because that would send the bearer token in cleartext. Delete a line to stop trusting that gateway, add a line to trust another one. |
-| `tun.quic-fail` | the tun | The Unix timestamp of the last failed QUIC attempt. The tun skips the QUIC probe for ten minutes after a failure, so a network that blocks UDP does not pay the handshake timeout on every reconnect. |
+| `tun.<name>.<address>-<hash>.pins` | the tun | The SHA-256 fingerprints of the gateway certificates this tunnel trusts, one per line. The first successful QUIC connection pins the certificate it presented; a later connection that presents a different fingerprint is refused — and the tun does **not** fall back to the unencrypted transport, because that would send the bearer token in cleartext. Delete a line to stop trusting that gateway, add a line to trust another one. |
+| `tun.<name>.<address>-<hash>.quic-fail` | the tun | The Unix timestamp of the last failed QUIC attempt. The tun skips the QUIC probe for ten minutes after a failure, so a network that blocks UDP does not pay the handshake timeout on every reconnect. |
 
 ### The single-instance lock file
 
 Before it connects, the tun takes an **operating-system lock** on a
-per-name lock file and holds it for as long as it runs. Two tun
-processes with the same `name` on one machine would fight over the
+lock file per gateway entry and holds it for as long as it runs. Two
+tun processes for the same node on one machine would fight over the
 same tunnel, and the gateway refuses the second one: it keeps the
 first session and records a `duplicate_name` error against the tun
 row. That refusal is right, but it is a *remote* symptom — the
@@ -721,11 +823,20 @@ operator sees a tun that connects and is dropped, over and over. The
 local lock turns it into a local one: the second process refuses to
 start and says which process holds the lock.
 
-The lock file is `pangolin-tun-<name>.lock` and lives in `lock_dir`:
-`$XDG_RUNTIME_DIR` on Unix (`/tmp` when that variable is not set) and
-`%LOCALAPPDATA%\Pangolin\lock` on Windows (`%TEMP%\Pangolin\lock`
-when `LOCALAPPDATA` is not set). The directory is created when it does
-not exist.
+The lock file is `pangolin-tun-<name>-<address>-<hash>.lock` and
+lives in `lock_dir`: `$XDG_RUNTIME_DIR` on Unix (`/tmp` when that
+variable is not set) and `%LOCALAPPDATA%\Pangolin\lock` on Windows
+(`%TEMP%\Pangolin\lock` when `LOCALAPPDATA` is not set). The
+directory is created when it does not exist. The `<name>`,
+`<address>` and `<hash>` are the same parts the state files carry, so
+the lock of a node and the pin file of that node can be told apart at
+a glance.
+
+**A lock that is already held only takes that one entry down.** The
+gateway it belongs to is skipped with an error in the log, and the
+other entries of the file keep running — a duplicate start is a local
+fact about one node, not about the whole process. When *every* entry
+is held, the process has nothing left to do and exits non-zero.
 
 The lock is a *file lock*, not a *lock file*: the kernel decides who
 holds it. Three consequences follow, and they are the point of the
@@ -755,13 +866,13 @@ same.
 tuns fall back to it do not contend for one lock: the second one
 either cannot open the lock file — it belongs to the first user — and
 runs *without* the lock, or, if the file is writable, contends for it
-and is refused. Neither is the "one tun per name per machine" the
+and is refused. Neither is the "one tun per node per machine" the
 lock is for; a shared `lock_dir` is what makes that true.
 
-A lock that cannot be taken for a **system** reason — an unwritable
-directory, a missing permission — does not stop the tunnel: the tun
+**A lock that cannot be taken for a *system* reason — an unwritable
+directory, a missing permission — does not stop the tunnel:** the tun
 logs a warning and runs without the single-instance guarantee. Only a
-lock that is **already held** stops it.
+lock that is **already held** takes its entry out of the run.
 
 ### `[log]`
 
@@ -807,9 +918,10 @@ log:
 
 ```yaml
 # tun.yml — local dev
-server: 127.0.0.1:9001
-token: "dev-token-abc"
-name: dev-laptop
+gateways:
+  - server: 127.0.0.1:9001
+    token: "dev-token-abc"
+    name: dev-laptop
 
 log:
   level: debug
@@ -863,9 +975,10 @@ with network reachability to this gateway):
 
 ```yaml
 # tun.yml — co-located or remote tun
-server: gateway.example.com:9001   # match tunnel.addr
-token: "your-tun-token-here"        # written directly in the file
-name: office
+gateways:
+  - server: gateway.example.com:9001   # match tunnel.addr
+    token: "your-tun-token-here"        # written directly in the file
+    name: office
 
 log:
   level: info
@@ -884,9 +997,10 @@ a different machine):
 
 ```yaml
 # tun.yml @ home
-server: gateway.example.com:9001
-token: "home-tun-token"
-name: home
+gateways:
+  - server: gateway.example.com:9001
+    token: "home-tun-token"
+    name: home
 
 log:
   level: info
@@ -895,9 +1009,10 @@ log:
 
 ```yaml
 # tun.yml @ office
-server: gateway.example.com:9001
-token: "office-tun-token"
-name: office
+gateways:
+  - server: gateway.example.com:9001
+    token: "office-tun-token"
+    name: office
 
 log:
   level: info
@@ -906,9 +1021,10 @@ log:
 
 ```yaml
 # tun.yml @ vps-eu
-server: gateway.example.com:9001
-token: "vps-eu-tun-token"
-name: vps-eu
+gateways:
+  - server: gateway.example.com:9001
+    token: "vps-eu-tun-token"
+    name: vps-eu
 
 log:
   level: info
@@ -918,6 +1034,39 @@ log:
 On the gateway, each `name` is registered in the `tun` table (via
 admin UI or first connection). `backend: home:http://192.168.x.x:port`
 in a site then routes traffic through the `home` tun.
+
+### D. One tun, several gateways (one process, several sessions)
+
+The mirror image of example C: **one** machine serves **several**
+gateways. The `gateways` list holds one entry per gateway, and the
+tun opens one tunnel session for each of them — no second process,
+no second service unit.
+
+```yaml
+# tun.yml — a node that serves two gateways
+gateways:
+  - server: gw1.example.com:9001
+    token: "gw1-tun-token"
+    name: office
+    transport: auto
+  - server: gw2.example.com:9001
+    token: "gw2-tun-token"
+    name: office          # the same name on another gateway is legal
+    transport: quic       # each gateway gets its own transport
+
+lock_dir: /var/lib/pangolin-tun/lock
+
+log:
+  level: info
+  file: /var/log/pangolin/tun.log
+```
+
+The two entries are independent down to their state files: each has
+its own pin file, its own QUIC-failure record and its own instance
+lock. A gateway that is down takes only its own session down, and the
+tun reconnects it on its own; the other session does not notice. The
+`(server, name)` pair is the node's identity, so the same `name` may
+appear on several gateways — but never twice for the same one.
 
 ## Gotchas
 

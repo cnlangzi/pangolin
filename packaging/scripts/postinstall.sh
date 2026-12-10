@@ -209,9 +209,11 @@ fi
 
 if unit_path "$TUN_UNIT" >/dev/null 2>&1; then
     say "edit /etc/pangolin/tun.yml before the first start:"
-    say "  - token is empty — it must match a (name, token) row in the"
-    say "    gateway's admin UI, or the handshake is rejected"
-    say "  - server must point at the gateway's tunnel.addr"
+    say "  - the gateways entry's token is empty — it must match a"
+    say "    (name, token) row in the gateway's admin UI, or the"
+    say "    handshake is rejected"
+    say "  - the gateways entry's server must point at the gateway's"
+    say "    tunnel.addr"
     say "then start the tunnel node:"
     say "  systemctl start pangolin-tun"
 fi

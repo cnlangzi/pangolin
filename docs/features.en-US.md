@@ -281,16 +281,22 @@ without any structured envelope:
   WebSocket/TCP after a 5-second handshake timeout, and does not probe QUIC
   again for 10 minutes;
 - QUIC uses a self-signed certificate the gateway generates itself and is
-  trusted **on first use**: the fingerprint lives in `tun.pins` next to
-  `tun.yml`, and both ends print the fingerprint in their logs so the two can
-  be compared;
+  trusted **on first use**: the fingerprint lives in the pin file next to
+  `tun.yml` — `tun.<name>.<address>-<hash>.pins`, one per gateway — and both
+  ends print the fingerprint in their logs so the two can be compared;
 - the **WebSocket/TCP fallback is not encrypted** — the tun's bearer token
   crosses the network in the clear on that path. On a restricted network, pin
   `transport` to `quic`;
 - authentication is `(name, token)`: the handshake hashes the token into a
   **SHA-256 digest** and compares it in a single SQL query (`SELECT enabled,
   expires_at FROM tun WHERE name = ? AND token_hash = ?`). No matching row is
-  `401`; a disabled row is `403`.
+  `401`; a disabled row is `403`;
+- **one tun process can connect to several gateways at once**: the
+  `gateways` list of `tun.yml` holds one entry per gateway, and each one
+  gets its own session — a gateway that goes down takes only its own session
+  down, and the others keep forwarding. A node's identity is the
+  `(server, name)` pair, so the same `name` on two gateways does not
+  collide.
 
 **What you see in the admin UI:** the `/certs` page shows the certificate
 status and the failure reason, and lets you upload a certificate by hand or

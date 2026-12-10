@@ -5,10 +5,12 @@
 //! been removed: the config file is the single source of truth, and
 //! keeping the surface tiny makes it obvious which knobs are tun's.
 //!
-//! Before it connects, the tun takes an operating-system lock on a
-//! per-name lock file and holds it until the process exits: two tun
-//! processes with the same name on one machine would fight over the
-//! same tunnel. See `tun::instance_lock` and
+//! The file names the **gateways** the tun connects to — one entry
+//! per gateway, each with its own session (issue #298). Before it
+//! connects, the tun takes an operating-system lock per entry and
+//! holds it until the process exits: two tun processes for the same
+//! node on one machine would fight over the same tunnel. See
+//! `tun::instance_lock` and
 //! [`docs/design/tunnel.md`](../../../docs/design/tunnel.md).
 
 use std::path::{Path, PathBuf};
@@ -43,111 +45,235 @@ async fn main() -> Result<()> {
     let tun_cfg = TunConfig::from_file(&args.config)?;
     init_logger(&tun_cfg.log);
 
-    // One tun per name per machine (issue #290).  The lock is taken
+    // One tun per node per machine (issue #290).  The lock is taken
     // after the configuration is loaded and validated and before the
     // client connects; the guard lives until the process exits, so
     // the lock covers the whole run.
     let lock_dir = tun_cfg.resolved_lock_dir();
-    let _instance_lock = take_instance_lock(&lock_dir, &tun_cfg.name)?;
+    let (settings, _locks) = prepare_gateways(&tun_cfg, &args.config, &lock_dir)?;
 
     // The tunnel's protocol and its client live in the published
     // `pangolin-tun` crate (issue #159); this binary owns the
     // configuration file and hands the crate typed values.
     //
-    // The trust-on-first-use pin file and the record of the last
-    // failed QUIC attempt live next to the configuration file — see
-    // `TunConfig::pin_path`.  A configuration that names the paths
-    // explicitly wins: the packaged deployment keeps its
-    // configuration in `/etc/pangolin/`, which the service user
-    // cannot write to.
-    //
-    // The paths are resolved before the settings are built, because
-    // building them moves the configuration's own fields out.
-    let pin_path = tun_cfg.resolved_pin_path(&args.config);
-    let quic_failure_path = tun_cfg.resolved_quic_failure_path(&args.config);
-    let client = TunnelClient::new(TunSettings {
-        server: tun_cfg.server,
-        token: tun_cfg.token,
-        name: tun_cfg.name,
-        transport: tun_cfg.transport,
-        pin_path,
-        quic_failure_path,
-    });
-    client.run().await;
+    // One client per gateway (issue #298): the crate's client is a
+    // plain value around its settings and the only process-wide
+    // state it has is the idempotent installation of the rustls
+    // crypto provider, so several of them run in one process. A
+    // session that drops reconnects on its own — the crate's client
+    // owns that backoff — and the other sessions do not notice.
+    let mut sessions = Vec::new();
+    for settings in settings {
+        let client = TunnelClient::new(settings);
+        sessions.push(tokio::spawn(async move {
+            client.run().await;
+        }));
+    }
+
+    // `run()` never returns: a session that cannot connect retries
+    // with a backoff, forever. The process therefore runs until it
+    // is asked to stop.
+    for session in sessions {
+        if let Err(err) = session.await {
+            log::error!("a tunnel session ended unexpectedly: {err}");
+        }
+    }
 
     Ok(())
 }
 
-/// Take the instance lock for this tun, or decide that the tunnel may
-/// run without it.
+/// Take the instance lock of every gateway entry and build the
+/// settings of the ones that may run.
 ///
-/// The two failures are not the same kind of news:
+/// The three outcomes of the lock are kept apart, because they mean
+/// different things to an operator:
 ///
-/// * a **held** lock means another tun for this name is already
-///   running on this machine — a local duplicate start. The tunnel
-///   must not start: two processes would fight over the same session.
+/// * a **held** lock means another tun for this node is already
+///   running on this machine — a local duplicate start. That gateway
+///   is skipped; the other gateways of the same file are untouched.
 /// * a **system** failure (an unwritable directory, a missing
-///   permission) says nothing about other processes. The tunnel keeps
-///   running; only the single-instance guarantee is lost, and a
+///   permission) says nothing about other processes. The gateway
+///   keeps running; only the single-instance guarantee is lost, and a
 ///   tunnel without it beats no tunnel at all.
-fn take_instance_lock(dir: &Path, name: &str) -> Result<Option<InstanceLock>> {
-    match instance_lock::acquire(dir, name) {
-        Ok(lock) => Ok(Some(lock)),
-        Err(err @ LockError::Contended { .. }) => {
-            log::error!("local duplicate start: {err}");
-            Err(err.into())
-        }
-        Err(err @ LockError::System { .. }) => {
-            log::warn!("{err} — the tunnel runs without the single-instance lock");
-            Ok(None)
-        }
-        // Unreachable from the binary: the configuration loader
-        // refuses a name the lock cannot use, before the lock is
-        // taken. It is a configuration error, so the tunnel must not
-        // start.
-        Err(err @ LockError::InvalidName { .. }) => {
-            log::error!("{err}");
-            Err(err.into())
+/// * an **unusable key** cannot happen — the key is derived from the
+///   entry — but it is a configuration error, so the gateway is
+///   skipped rather than started unprotected.
+///
+/// Every skipped gateway is named in the log with its address and its
+/// tun name, so an operator can tell which one of them did not come
+/// up. The locks are returned next to the settings: they belong to
+/// the process, not to a session, and have to be held until the
+/// process exits.
+fn prepare_gateways(
+    config: &TunConfig,
+    config_path: &Path,
+    lock_dir: &Path,
+) -> Result<(Vec<TunSettings>, Vec<InstanceLock>)> {
+    let mut settings = Vec::new();
+    let mut locks = Vec::new();
+    for entry in &config.gateways {
+        match instance_lock::acquire(lock_dir, &entry.lock_key()) {
+            Ok(lock) => {
+                locks.push(lock);
+                settings.push(entry.settings(config_path));
+            }
+            Err(err @ LockError::Contended { .. }) => {
+                log::error!(
+                    "local duplicate start: the gateway '{}' (tun name '{}') is already served by another process: {err}",
+                    entry.server,
+                    entry.name
+                );
+            }
+            Err(err @ LockError::System { .. }) => {
+                log::warn!(
+                    "{err} — the tunnel to the gateway '{}' (tun name '{}') runs without the single-instance lock",
+                    entry.server,
+                    entry.name
+                );
+                settings.push(entry.settings(config_path));
+            }
+            Err(err @ LockError::InvalidName { .. }) => {
+                log::error!(
+                    "the instance lock of the gateway '{}' (tun name '{}') cannot be used: {err}",
+                    entry.server,
+                    entry.name
+                );
+            }
         }
     }
+    if settings.is_empty() {
+        anyhow::bail!(
+            "none of the {} configured gateways could be started — every one of them is already served by another process",
+            config.gateways.len()
+        );
+    }
+    Ok((settings, locks))
 }
 
 #[cfg(test)]
 mod tests {
+    // `figment::Jail` returns `Result<(), figment::Error>` from its
+    // closure; the Err variant is large, but it's test-only code so we
+    // silence the lint.
+    #![allow(clippy::result_large_err)]
     use super::*;
     use clap::CommandFactory;
     use tempfile::tempdir;
 
-    /// A lock that is already held stops the tunnel: that is a local
-    /// duplicate start, and two processes would fight over the same
-    /// session.
+    /// The configuration of two gateways that share a tun name — the
+    /// case the multi-gateway support exists for.
+    const TWO_GATEWAYS: &str = r#"
+        gateways:
+          - server: gw1.example.com:9001
+            token: t
+            name: office
+          - server: gw2.example.com:9001
+            token: t
+            name: office
+    "#;
+
+    /// A gateway whose lock another process holds is skipped; the
+    /// other gateways of the same file keep running.
+    ///
+    /// A duplicate start is a local fact about one node — the other
+    /// gateways have nothing to do with it.
     #[test]
-    fn a_held_lock_stops_the_tunnel() {
-        let dir = tempdir().expect("a temporary directory");
-        let _holder =
-            instance_lock::acquire(dir.path(), "office").expect("the first tun takes the lock");
-        let err = take_instance_lock(dir.path(), "office")
-            .expect_err("a duplicate start must stop the tunnel");
-        let message = err.to_string();
-        assert!(
-            message.contains("office"),
-            "the error must name the tun: {message}"
-        );
+    fn a_held_lock_skips_only_that_gateway() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            let dir = tempdir().expect("a temporary directory");
+            let config = TunConfig::from_str(TWO_GATEWAYS).expect("the configuration loads");
+            let _holder = instance_lock::acquire(dir.path(), &config.gateways[0].lock_key())
+                .expect("the other tun takes the lock");
+
+            let (settings, locks) =
+                prepare_gateways(&config, Path::new("/etc/pangolin/tun.yml"), dir.path())
+                    .expect("the free gateway still runs");
+
+            assert_eq!(
+                settings.len(),
+                1,
+                "only the gateway whose lock is free may run"
+            );
+            assert_eq!(settings[0].server, "gw2.example.com:9001");
+            assert_eq!(locks.len(), 1, "the running gateway holds its lock");
+            Ok(())
+        });
+    }
+
+    /// When every gateway of the file is already served by another
+    /// process, the process has nothing left to do and exits with a
+    /// non-zero code.
+    #[test]
+    fn every_gateway_held_stops_the_process() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            let dir = tempdir().expect("a temporary directory");
+            let config = TunConfig::from_str(TWO_GATEWAYS).expect("the configuration loads");
+            let _first =
+                instance_lock::acquire(dir.path(), &config.gateways[0].lock_key()).expect("held");
+            let _second =
+                instance_lock::acquire(dir.path(), &config.gateways[1].lock_key()).expect("held");
+
+            let err = prepare_gateways(&config, Path::new("/etc/pangolin/tun.yml"), dir.path())
+                .expect_err("a process with nothing to run must fail");
+            assert!(
+                err.to_string().contains("gateway"),
+                "the error must say that no gateway could be started: {err}"
+            );
+            Ok(())
+        });
     }
 
     /// A lock that cannot be taken for a system reason does **not**
-    /// stop the tunnel: an unusable lock directory must not take a
+    /// stop the gateway: an unusable lock directory must not take a
     /// working tunnel down.
     #[test]
-    fn a_system_failure_does_not_stop_the_tunnel() {
-        let dir = tempdir().expect("a temporary directory");
-        // A regular file cannot be a directory, so the lock
-        // directory below it cannot be created.
-        let blocker = dir.path().join("blocker");
-        std::fs::write(&blocker, b"not a directory").expect("the blocker is written");
-        let lock = take_instance_lock(&blocker.join("locks"), "office")
+    fn a_system_failure_does_not_stop_the_gateway() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            let dir = tempdir().expect("a temporary directory");
+            let config = TunConfig::from_str(TWO_GATEWAYS).expect("the configuration loads");
+            // A regular file cannot be a directory, so the lock
+            // directory below it cannot be created.
+            let blocker = dir.path().join("blocker");
+            std::fs::write(&blocker, b"not a directory").expect("the blocker is written");
+
+            let (settings, locks) = prepare_gateways(
+                &config,
+                Path::new("/etc/pangolin/tun.yml"),
+                &blocker.join("locks"),
+            )
             .expect("a system failure must not stop the tunnel");
-        assert!(lock.is_none(), "the tunnel runs without the lock");
+            assert_eq!(settings.len(), 2, "both gateways keep running");
+            assert!(locks.is_empty(), "no lock was taken");
+            Ok(())
+        });
+    }
+
+    /// Every gateway of the file gets its own settings, and the state
+    /// files of two gateways that share a tun name stay apart.
+    #[test]
+    fn every_gateway_gets_its_own_settings() {
+        figment::Jail::expect_with(|jail| {
+            jail.clear_env();
+            let dir = tempdir().expect("a temporary directory");
+            let config = TunConfig::from_str(TWO_GATEWAYS).expect("the configuration loads");
+
+            let (settings, _locks) =
+                prepare_gateways(&config, Path::new("/etc/pangolin/tun.yml"), dir.path())
+                    .expect("both gateways run");
+
+            assert_eq!(settings.len(), 2);
+            assert_eq!(settings[0].server, "gw1.example.com:9001");
+            assert_eq!(settings[1].server, "gw2.example.com:9001");
+            assert_ne!(
+                settings[0].pin_path, settings[1].pin_path,
+                "two gateways must not share one pin file"
+            );
+            assert_ne!(settings[0].quic_failure_path, settings[1].quic_failure_path);
+            Ok(())
+        });
     }
 
     /// The release workflow gates the upload on `--version` printing

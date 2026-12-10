@@ -1152,22 +1152,24 @@ impl TunProcess {
         // gateway's tunnel port — or a proxy in front of it — never
         // the admin port.
         let tmpdir = tempfile::tempdir().expect("tempdir for tun config");
-        // The tun takes an operating-system lock per name and refuses
-        // to start when another process holds it (issue #290).  The
-        // suite runs its tests in parallel and several of them start
-        // a tun with the same name, each against its own gateway —
-        // they are separate deployments, not a duplicate start, so
-        // each tun gets its own lock directory.  The directory goes
-        // through the environment rather than the file: a path in a
-        // YAML scalar is a quoting question, and the loader's
-        // `TUN_*` override is the same knob.
+        // The tun takes an operating-system lock per node — the
+        // `(server, name)` pair — and refuses to start when another
+        // process holds it (issue #290).  The suite runs its tests in
+        // parallel and several of them start a tun with the same
+        // name, each against its own gateway — they are separate
+        // deployments, not a duplicate start, so each tun gets its
+        // own lock directory.  The directory goes through the
+        // environment rather than the file: a path in a YAML scalar
+        // is a quoting question, and the loader's `TUN_*` override is
+        // the same knob.
         let lock_dir = tmpdir.path().join("lock");
         let tun_config = format!(
             r#"
-server: {server}
-name: {name}
-token: {token}
-transport: {transport}
+gateways:
+  - server: {server}
+    name: {name}
+    token: {token}
+    transport: {transport}
 log:
   level: debug
 "#,

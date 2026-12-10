@@ -43,8 +43,8 @@ The real differences are these three:
 3. **A self-hosted tunnel with QUIC and fingerprint pinning.** The gateway runs
    on your own machine, the tunnel protocol is published as a crate, and the
    traffic never leaves your infrastructure. The QUIC channel is trusted on
-   first use, with the fingerprint pinned in `tun.pins`, so a man in the
-   middle is caught.
+   first use, with the fingerprint pinned in the tun's per-gateway pin file,
+   so a man in the middle is caught.
 
 How each capability is used and which admin page it lives on is in
 [features.en-US.md](./features.en-US.md); the installation and go-live

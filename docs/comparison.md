@@ -27,6 +27,6 @@
 
 1. **服务端采集，看得见爬虫和 API 客户端。** Cloudflare Web Analytics 靠 JavaScript beacon，不执行 JS 的爬虫对它不可见，纯 API 客户端也不可见。Pangolin 在网关侧记录，爬虫、API 客户端、浏览器一视同仁 —— 这对做 SEO 审计的人是本质区别。
 2. **按站点归因，落成你自己拥有的文件。** 引荐记录按站点分组，写成 `referer-YYYY-MM-DD.jsonl`。文件在你手里，`jq` 和 DuckDB 直接就能查；它不是别人的控制台里的一个图表。
-3. **隧道自托管 + QUIC + 指纹固定。** 网关跑在你自己那台机器上，隧道协议以 crate 形式公开发布，流量不出你自己的基础设施；QUIC 通道走首次连接信任，指纹固定在 `tun.pins` 里，可以挡住中间人。
+3. **隧道自托管 + QUIC + 指纹固定。** 网关跑在你自己那台机器上，隧道协议以 crate 形式公开发布，流量不出你自己的基础设施；QUIC 通道走首次连接信任，指纹固定在 tun 按网关命名的 pin 文件里，可以挡住中间人。
 
 各条能力怎么用、分别对应管理界面的哪一页，见 [features.md](./features.md)；安装与上线清单见 [getting-started.md](./getting-started.md)。

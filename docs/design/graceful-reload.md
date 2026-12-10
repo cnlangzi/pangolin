@@ -242,8 +242,8 @@ pid:
 
 Without that key the path is derived from the **configuration file's
 own path**: `./ngx.yml` → `./ngx.pid`. The same convention the tun
-uses for its pin file (`tun.yml` → `tun.pins`), so the side files of
-a configuration live next to it.
+uses for its pin file (a name derived from `tun.yml`), so the side
+files of a configuration live next to it.
 
 The packaged deployments name the path explicitly, because their
 configuration lives in a directory the service user cannot write to

@@ -306,10 +306,12 @@ the rest is yours, item by item — each with its reason:
   number** — one over UDP, one over TCP. A firewall rule that opens only TCP
   makes the QUIC handshake fail, and the tunnel falls back to the unencrypted
   path.
-- [ ] **`tun.yml`'s `server`, `token` and `name` — change all three.** The
-  archive ships `127.0.0.1:9001`, `dev` and `local`. `server` must point at the
-  gateway's `tunnel.addr`; `token` must be a real token; `name` is this tunnel
-  node's name.
+- [ ] **`tun.yml`'s `server`, `token` and `name` — change all three.** They
+  live in the entry of the `gateways` list; the archive ships
+  `127.0.0.1:9001`, `dev` and `local`. `server` must point at the gateway's
+  `tunnel.addr`; `token` must be a real token; `name` is this tunnel node's
+  name. To reach more than one gateway, add another entry to the list — each
+  gateway gets its own session.
 - [ ] **Create the matching `(name, token)` row in the admin UI.** The gateway
   does **not** auto-register tunnel nodes — a handshake that finds no matching
   row is refused. The row has to exist before the tun connects; only then can
@@ -339,14 +341,17 @@ override the YAML **field by field**:
 
 - prefix: `NGX_` for `ngx.yml`, `TUN_` for `tun.yml`;
 - the nested-key separator is a **double underscore** `__`;
-- variable names are matched to configuration keys in lower case.
+- variable names are matched to configuration keys in lower case;
+- a **list** is overridden as a whole — an env var cannot address one
+  element of it, so the tun's `gateways` list is replaced by
+  `TUN_GATEWAYS`.
 
 ```bash
 NGX_ADDR__HTTP=":8080" ./pangolin-ngx
 NGX_ADMIN__PASSWORD=secret ./pangolin-ngx
 NGX_ACME__CERT_DIR=/etc/pangolin/certs ./pangolin-ngx
-TUN_TOKEN=abc123 TUN_NAME=office ./pangolin-tun
-TUN_TRANSPORT=quic ./pangolin-tun
+TUN_GATEWAYS='[{server="gw.example.com:9001",token="abc123",name="office"}]' ./pangolin-tun
+TUN_LOG__LEVEL=debug ./pangolin-tun
 ```
 
 Precedence: environment variables already exported in the shell > the `.env`

@@ -2,7 +2,7 @@
 //!
 //! Re-exports the public API: `TunConfig`, the `config` module
 //! (loaded from `tun.yml`), the `instance_lock` module (the
-//! per-name single-instance lock, issue #290) and the transport
+//! per-node single-instance lock, issue #290) and the transport
 //! selector the configuration uses.
 //!
 //! The tunnel's wire protocol and the client itself live in the
@@ -13,5 +13,5 @@
 pub mod config;
 pub mod instance_lock;
 
-pub use config::TunConfig;
+pub use config::{GatewayEntry, TunConfig};
 pub use pangolin_tun::TransportSelector;

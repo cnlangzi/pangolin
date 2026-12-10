@@ -356,21 +356,23 @@ fn the_tunnel_config_template_parses_with_the_real_parser() {
     tun::config::validate(&config)
         .expect("the packaged tun.yml must be valid once the token is filled in");
 
-    assert_eq!(config.server, "127.0.0.1:9001");
-    assert_eq!(config.name, "local");
+    assert_eq!(config.gateways.len(), 1);
+    let gateway = &config.gateways[0];
+    assert_eq!(gateway.server, "127.0.0.1:9001");
+    assert_eq!(gateway.name, "local");
     assert_eq!(
-        config.transport,
+        gateway.transport,
         pangolin_tun::TransportSelector::Auto,
         "the packaged tunnel node prefers QUIC and falls back to the TCP transport"
     );
     assert_eq!(
-        config.pin_path,
+        gateway.pin_path,
         Some(PathBuf::from("/var/lib/pangolin-tun/tun.pins")),
         "the pin file has to live under /var/lib — the derived path would put it in \
          /etc/pangolin, which the service user cannot write to"
     );
     assert_eq!(
-        config.quic_failure_path,
+        gateway.quic_failure_path,
         Some(PathBuf::from("/var/lib/pangolin-tun/tun.quic-fail"))
     );
     assert_eq!(
@@ -429,11 +431,13 @@ fn every_path_in_the_config_templates_is_absolute() {
         ngx.log.referer.dir.clone(),
         PathBuf::from(&ngx.cache.dir),
     ];
-    if let Some(pin) = &tun.pin_path {
-        paths.push(pin.clone());
-    }
-    if let Some(quic) = &tun.quic_failure_path {
-        paths.push(quic.clone());
+    for gateway in &tun.gateways {
+        if let Some(pin) = &gateway.pin_path {
+            paths.push(pin.clone());
+        }
+        if let Some(quic) = &gateway.quic_failure_path {
+            paths.push(quic.clone());
+        }
     }
     if let Some(lock) = &tun.lock_dir {
         paths.push(lock.clone());
