@@ -1,5 +1,6 @@
 use super::{
-    AliyunDnsProvider, TencentDnsProvider, chain_message, is_zone_not_on_account, scrub_url_query,
+    AliyunDnsProvider, CloudflareDnsProvider, TencentDnsProvider, chain_message,
+    is_zone_not_on_account, scrub_url_query,
 };
 use hickory_resolver::config::ProtocolConfig;
 use std::collections::HashMap;
@@ -56,7 +57,8 @@ fn aliyun_signature_is_unchanged_by_the_digest_0_11_migration() {
         "test-access-key-id".to_string(),
         "test-access-key-secret".to_string(),
         "cn-hangzhou".to_string(),
-    );
+    )
+    .expect("the Aliyun provider builds");
     provider.sign(&mut params);
 
     assert_eq!(
@@ -75,7 +77,8 @@ fn aliyun_signature_is_unchanged_by_the_digest_0_11_migration() {
 #[test]
 fn tencent_tc3_signature_is_unchanged_by_the_digest_0_11_migration() {
     let provider =
-        TencentDnsProvider::new("test-secret-id".to_string(), "test-secret-key".to_string());
+        TencentDnsProvider::new("test-secret-id".to_string(), "test-secret-key".to_string())
+            .expect("the DNSPod provider builds");
     let signature = provider.sign_tc3(
         "2026-01-02",
         1767322445,
@@ -242,4 +245,128 @@ fn classifier_keeps_real_errors_as_fatal() {
     ] {
         assert!(!is_zone_not_on_account(msg), "must be fatal: {msg}");
     }
+}
+
+// ──────────────────────────────────────────────────────────────────
+// The outbound client of the DNS providers (issue #308).
+//
+// Their requests carry the operator's credentials, so the client has
+// to verify the server's certificate — a client that skips the check
+// hands the credentials to whoever sits in the middle.
+// ──────────────────────────────────────────────────────────────────
+
+/// Spawn a TLS server whose certificate nobody signed, and return its
+/// port.
+///
+/// The certificate is self-signed for `127.0.0.1`, so the handshake
+/// fails at every client that verifies: the trust store does not
+/// know the issuer. The server is a real TLS endpoint — it answers
+/// `200` to a client that accepts the certificate — so the test can
+/// tell "the certificate was refused" from "the server was never
+/// reached".
+fn spawn_untrusted_tls_server() -> u16 {
+    use openssl::asn1::Asn1Time;
+    use openssl::hash::MessageDigest;
+    use openssl::nid::Nid;
+    use openssl::pkey::PKey;
+    use openssl::ssl::{SslAcceptor, SslMethod};
+    use openssl::x509::extension::SubjectAlternativeName;
+    use openssl::x509::{X509Builder, X509NameBuilder};
+
+    let group =
+        openssl::ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).expect("the P-256 group");
+    let ec_key = openssl::ec::EcKey::generate(&group).expect("the EC key");
+    let key = PKey::from_ec_key(ec_key).expect("the PKey");
+
+    let mut name = X509NameBuilder::new().expect("the name builder");
+    name.append_entry_by_text("CN", "127.0.0.1")
+        .expect("the common name");
+    let name = name.build();
+
+    let mut builder = X509Builder::new().expect("the certificate builder");
+    builder.set_version(2).expect("the certificate version");
+    builder.set_subject_name(&name).expect("the subject");
+    builder.set_issuer_name(&name).expect("the issuer");
+    builder.set_pubkey(&key).expect("the public key");
+    let serial_number = openssl::bn::BigNum::from_u32(1).expect("the serial number");
+    let serial = serial_number.to_asn1_integer().expect("the serial number");
+    builder
+        .set_serial_number(&serial)
+        .expect("the serial number");
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).expect("the not-before"))
+        .expect("the not-before");
+    builder
+        .set_not_after(&Asn1Time::days_from_now(1).expect("the not-after"))
+        .expect("the not-after");
+    let mut san = SubjectAlternativeName::new();
+    san.ip("127.0.0.1");
+    let ctx = builder.x509v3_context(None, None);
+    builder
+        .append_extension(san.build(&ctx).expect("the subject alternative name"))
+        .expect("the subject alternative name");
+    builder
+        .sign(&key, MessageDigest::sha256())
+        .expect("the signature");
+    let cert = builder.build();
+
+    // The setters take `&mut self` and return `()`, so they cannot be
+    // chained — the builder is filled in step by step.
+    let mut acceptor =
+        SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).expect("the acceptor builder");
+    acceptor.set_private_key(&key).expect("the private key");
+    acceptor.set_certificate(&cert).expect("the certificate");
+    let acceptor = std::sync::Arc::new(acceptor.build());
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the TLS server");
+    let port = listener.local_addr().expect("the server address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let acceptor = acceptor.clone();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                if let Ok(mut tls) = acceptor.accept(stream) {
+                    // Read the request head first: a client that
+                    // accepts the certificate has to get a real
+                    // answer back, so the test can tell "the
+                    // certificate was refused" from "the server
+                    // answered".
+                    let mut head = [0u8; 1024];
+                    let _ = tls.read(&mut head);
+                    let _ = tls.write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    );
+                    let _ = tls.flush();
+                }
+            });
+        }
+    });
+    port
+}
+
+/// The DNS providers' client verifies the server's certificate.
+///
+/// The regression this pins: the providers used to build their own
+/// client with `danger_accept_invalid_certs(true)` (issue #308), so
+/// a man in the middle could take the Cloudflare token, the Tencent
+/// `SecretId` or the Aliyun access key out of the request. The
+/// client is the shared one now, and it trusts the system's
+/// certificate store — a certificate nobody signed is refused.
+#[tokio::test]
+async fn the_dns_provider_client_refuses_an_untrusted_certificate() {
+    let port = spawn_untrusted_tls_server();
+    let provider =
+        CloudflareDnsProvider::new("test-api-token".to_string()).expect("the provider builds");
+    let error = provider
+        .client
+        .get(format!("https://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .expect_err("an untrusted certificate has to be refused");
+    let message = format!("{error:?}");
+    assert!(
+        message.to_lowercase().contains("certificate"),
+        "the refusal has to name the certificate: {message}"
+    );
 }
