@@ -131,6 +131,17 @@ breaks a contract an operator already depends on.
    of asking the catalog for it.
    ([i18n](docs/admin/i18n.md))
 
+18. **A unit test lives in its own `tests.rs`,** never inline: the module
+    `foo` (`src/foo.rs` or `src/foo/mod.rs`) → `src/foo/tests.rs`, a crate root
+    (`src/main.rs`) → `src/tests.rs`; the module declares `#[cfg(test)] mod tests;`.
+    ([development](docs/development.md#where-a-unit-test-lives))
+
+19. **CodeQL excludes the test paths** (`**/tests.rs`, `**/tests/**`,
+    `**/*.test.js`) — it can only drop whole files, never a `#[cfg(test)]` block,
+    which is why rule 18 exists. Production code must not live under a `tests/`
+    directory or be named `tests.rs`: it would leave the scan without a word.
+    ([codeql](.github/workflows/codeql.yml))
+
 ## Documentation Rules
 
 1. **The document is the source of truth, the code follows it.** A behaviour
