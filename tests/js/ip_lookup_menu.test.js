@@ -124,13 +124,13 @@ function toggleButton(ip, rect) {
 }
 
 /// The panel and its four entries — the markup the layout renders.
-function menu({ width = 0 } = {}) {
+function menu({ width = 0, sites = SITES } = {}) {
   const panel = makeEl({
     classes: ['hidden'],
     matches: ['data-ip-menu-panel'],
     width,
   });
-  const entries = SITES.map(([template]) => {
+  const entries = sites.map(([template]) => {
     const entry = makeEl({
       attrs: {
         'data-url-template': template,
@@ -156,9 +156,10 @@ function loadApp({
   withPanel = true,
   panelWidth = 0,
   innerWidth = 1024,
+  sites = SITES,
 } = {}) {
   const handlers = {};
-  const { panel, entries } = menu({ width: panelWidth });
+  const { panel, entries } = menu({ width: panelWidth, sites });
 
   // The region htmx replaces wholesale every two seconds. The
   // panel is its sibling — a child of `<body>`, outside the region.
@@ -436,4 +437,35 @@ test('a page without the panel breaks nothing', () => {
   click(app, btn);
   click(app, btn);
   assert.equal(btn.getAttribute('aria-expanded'), 'false');
+});
+
+test('an entry whose template is not https gets no href', () => {
+  // The templates are constants of the markup, but the `href` is
+  // still built from a value that ends up in the DOM — so only an
+  // `https://` URL may become a link. `javascript:`,
+  // `data:` and a protocol-relative `//host` are not.
+  const btn = toggleButton('198.51.100.9');
+  const app = loadApp({
+    rows: [btn],
+    sites: [
+      ['javascript:alert(1)', 'injected'],
+      ['//evil.example/{ip}', 'protocol relative'],
+      ['https://ipinsights.io/ip/{ip}', 'ipinsights.io'],
+    ],
+  });
+  // The entry carries the `href` of an earlier opening — the guard
+  // has to drop it too.
+  app.entries[0].setAttribute('href', 'https://stale.example/');
+
+  click(app, btn);
+
+  // The panel still opens — a refused entry is not a broken menu.
+  assert.equal(app.panel.classList.contains('hidden'), false);
+  assert.equal(app.entries[0].getAttribute('href'), null);
+  assert.equal(app.entries[1].getAttribute('href'), null);
+  // The https entry is untouched.
+  assert.equal(
+    app.entries[2].getAttribute('href'),
+    'https://ipinsights.io/ip/198.51.100.9'
+  );
 });

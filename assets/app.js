@@ -717,7 +717,18 @@
     for (var i = 0; i < entries.length; i++) {
       var entry = entries[i];
       var template = entry.getAttribute('data-url-template') || '';
-      entry.setAttribute('href', template.replace('{ip}', ipPath(ip)));
+      var href = template.replace('{ip}', ipPath(ip));
+      // The template is a constant of the markup, but the `href`
+      // still has to be an `https://` URL: anything else
+      // (`javascript:`, `data:`, a protocol-relative `//host`)
+      // would turn the menu into a script-injection point. An entry
+      // whose template is not https gets no `href` at all — and an
+      // `href` left over from a previous opening is dropped too.
+      if (href.indexOf('https://') !== 0) {
+        entry.removeAttribute('href');
+        continue;
+      }
+      entry.setAttribute('href', href);
     }
     panel.setAttribute('data-ip', ip);
     // The panel sits under the caret: absolute coordinates taken
