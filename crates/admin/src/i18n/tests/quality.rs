@@ -44,7 +44,7 @@
 
 use crate::i18n::Lang;
 use crate::i18n::catalog::catalog_for;
-use crate::i18n::{crate_root, files_with_extension};
+use crate::i18n::tests::{crate_root, files_with_extension};
 
 /// The keys whose Chinese text is deliberately identical to the English
 /// one, and why.

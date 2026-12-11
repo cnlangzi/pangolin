@@ -69,6 +69,15 @@ jobs:
       with:
         languages: ${{ matrix.language }}
         build-mode: ${{ matrix.build-mode }}
+        # Test code carries no code-scanning requirement, and the alerts it
+        # produces bury the ones the production paths matter for. CodeQL can
+        # only exclude whole files, so the inline `#[cfg(test)]` modules live
+        # in their own `tests.rs` / `tests/` files and are excluded here.
+        config: |
+          paths-ignore:
+            - '**/tests.rs'
+            - '**/tests/**'
+            - '**/*.test.js'
         # If you wish to specify custom queries, you can do so here or in a config file.
         # By default, queries listed here will override any specified in a config file.
         # Prefix the list here with "+" to use these queries and those in the config file.

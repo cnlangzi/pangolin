@@ -383,7 +383,7 @@ the change needs:
 
 | Tier | Where it lives | What it needs |
 | --- | --- | --- |
-| Unit test | `#[cfg(test)] mod tests` in the same file, or a sibling test file | nothing — pure-logic functions, parsers, helpers, the shared `pangolin_core::is_streaming_request`-style heuristics |
+| Unit test | `#[cfg(test)] mod tests;` in the module under test, with the tests in a sibling `tests.rs` (see [Where a unit test lives](#where-a-unit-test-lives)) | nothing — pure-logic functions, parsers, helpers, the shared `pangolin_core::is_streaming_request`-style heuristics |
 | Integration test | `tests/src/<topic>.rs` | in-process only — the `harness.rs` helpers (`init_pangolin_db`, `seed_site`, …) without spawning the binary |
 | E2E test | `real_e2e_*` in `tests/src/` | the real `pangolin-ngx` / `pangolin-tun` binaries, real TCP, real ACME, real filesystem, real signal |
 | Client-side test | `tests/js/*.test.js` | node — the admin UI has no browser automation, so the test drives `assets/app.js` itself in a `vm` context with a DOM stub |
@@ -394,6 +394,40 @@ the change needs:
   dependencies, no `package.json`. `make test-js` skips it when node is
   missing, so a machine without node can still run `make lint`; CI
   installs node, so the tests are enforced there.
+
+### Where a unit test lives
+
+A unit test is **not** inline. The module under test declares
+
+```rust
+#[cfg(test)]
+mod tests;
+```
+
+and the tests live in a `tests.rs` of their own:
+
+| The module under test | Its test file |
+| --- | --- |
+| `crates/<crate>/src/foo.rs` | `crates/<crate>/src/foo/tests.rs` |
+| `crates/<crate>/src/foo/mod.rs` | `crates/<crate>/src/foo/tests.rs` |
+| `crates/<crate>/src/main.rs` | `crates/<crate>/src/tests.rs` |
+
+The module path does not change: a test in `src/foo/tests.rs` is still
+`foo::tests::<name>`, so the names `cargo test` reports are the same
+whether the tests are inline or in their own file. A test-only module
+that has to keep its own path (the admin catalog's `i18n::quality`
+module) declares it with `#[path = "tests/quality.rs"]`.
+
+The reason for the split is the scanner: CodeQL excludes whole files,
+not the `#[cfg(test)]` blocks inside them, so an inline test is scanned
+as if it were production code. Keeping the tests in their own files
+puts them behind the workflow's `paths-ignore` patterns (`**/tests.rs`,
+`**/tests/**`) and leaves the alerts on the paths an operator runs.
+
+A test-only helper — a method on a production type, or a function only
+the tests call — belongs in the same `tests.rs`, as an `impl` block of
+its own. It is then compiled only in the test build, and it is private
+to the test module unless another module's tests need it.
 
 Name the test so the regression it pins is obvious from the function
 name — `real_e2e_direct_sse_streams_through` is better than
