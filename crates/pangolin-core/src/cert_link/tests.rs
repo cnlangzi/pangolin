@@ -155,7 +155,7 @@ fn setup_db() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE TABLE domains (domain TEXT PRIMARY KEY);
-             CREATE TABLE certs (
+         CREATE TABLE certs (
              domain TEXT PRIMARY KEY,
              sans TEXT NOT NULL DEFAULT '[]',
              status TEXT NOT NULL DEFAULT 'issued'

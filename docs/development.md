@@ -415,8 +415,19 @@ and the tests live in a `tests.rs` of their own:
 The module path does not change: a test in `src/foo/tests.rs` is still
 `foo::tests::<name>`, so the names `cargo test` reports are the same
 whether the tests are inline or in their own file. A test-only module
-that has to keep its own path (the admin catalog's `i18n::quality`
-module) declares it with `#[path = "tests/quality.rs"]`.
+that has to keep its own path declares it with `#[path]`, next to the
+`#[cfg(test)]` that keeps it out of the production build:
+
+```rust
+#[cfg(test)]
+#[path = "tests/quality.rs"]
+mod quality;
+```
+
+The admin catalog has two such modules today — `i18n::quality` and
+`i18n::gate`, both under `crates/admin/src/i18n/tests/`. The `#[cfg(test)]`
+is not optional: without it the gates are compiled into the release build
+*and* the file comes back into CodeQL's scanned set.
 
 The reason for the split is the scanner: CodeQL excludes whole files,
 not the `#[cfg(test)]` blocks inside them, so an inline test is scanned
@@ -426,8 +437,11 @@ puts them behind the workflow's `paths-ignore` patterns (`**/tests.rs`,
 
 A test-only helper — a method on a production type, or a function only
 the tests call — belongs in the same `tests.rs`, as an `impl` block of
-its own. It is then compiled only in the test build, and it is private
-to the test module unless another module's tests need it.
+its own. It is then compiled only in the test build. An inherent `impl`
+written in `foo::tests` is private to `foo::tests` and its descendants,
+so another module's tests reach it only when the method is `pub(crate)`
+(or `pub(super)`) — the same treatment the test-only helper *modules*
+get, e.g. `pub(crate) mod tests;` in `crates/ngx/src/runtime.rs`.
 
 Name the test so the regression it pins is obvious from the function
 name — `real_e2e_direct_sse_streams_through` is better than

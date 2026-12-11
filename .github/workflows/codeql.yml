@@ -73,6 +73,19 @@ jobs:
         # produces bury the ones the production paths matter for. CodeQL can
         # only exclude whole files, so the inline `#[cfg(test)]` modules live
         # in their own `tests.rs` / `tests/` files and are excluded here.
+        #
+        # The patterns match on the *name*, not on "is this test code": a
+        # production module that lands in a `tests/` directory or is named
+        # `tests.rs` is excluded from the scan without a word. Keep
+        # production code out of those names.
+        #
+        # `**/*.test.js` is a guard, not a second rule: the JavaScript tests
+        # live under `tests/`, so `**/tests/**` already covers them. It is
+        # here so a test file added outside `tests/` is still excluded.
+        #
+        # `config` takes precedence over `config-file` in this action, so a
+        # config file added later would be ignored while this block stays —
+        # merge the two rather than adding a `config-file:` input.
         config: |
           paths-ignore:
             - '**/tests.rs'

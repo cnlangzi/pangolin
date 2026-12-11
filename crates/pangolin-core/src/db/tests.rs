@@ -46,7 +46,7 @@ fn the_api_config_migration_keeps_the_instance_id_and_drops_the_hash() {
     crate::embedded_migrations::run_migrations_up_to(&mut conn, 15).unwrap();
     conn.execute(
         "INSERT INTO api_config
-                 (id, instance_id, token_hash, dashboard_port, dashboard_ip, enabled, updated_at)
+             (id, instance_id, token_hash, dashboard_port, dashboard_ip, enabled, updated_at)
          VALUES (1, 'the-instance', 'deadbeef', 443, '10.0.0.1', 1, '2026-01-01T00:00:00Z')",
         [],
     )
