@@ -351,6 +351,15 @@ Shape of the `config` JSON per kind:
 - `aliyun`: `{"access_key_id": "...", "access_key_secret": "...", "region": "..."}`
 - `tencent`: `{"secret_id": "...", "secret_key": "..."}`
 
+The provider's API is called over HTTPS, and the **server's
+certificate is verified** against the system's own certificate store
+(`ca-certificates` — the packaged deb/rpm and container installs ship
+it). The requests carry the credentials above, so the check is never
+skipped — and there is no switch that turns it off. A host without a
+readable trust store cannot run DNS-01: every API call fails its
+verification and the issuance fails with the reason, while the
+gateway itself keeps running.
+
 ### `[log]`
 
 | Field                  | Type     | Default | Required | Notes |

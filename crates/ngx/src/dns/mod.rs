@@ -154,43 +154,33 @@ pub struct CloudflareDnsProvider {
     client: reqwest::Client,
 }
 
-/// Build a reqwest client for DNS provider API calls (Cloudflare,
-/// DNSPod, Aliyun).
+/// Build the HTTP client the DNS providers call their API with.
 ///
-/// **TLS verification is intentionally DISABLED.** The workspace uses
-/// `rustls-tls-manual-roots` (no CA bundle compiled in, no OS trust
-/// store reader) so the default reqwest client has zero trusted
-/// roots and rejects every public CA with `UnknownIssuer`. Loading
-/// roots would mean adding `webpki-roots` (bundled Mozilla CA) or
-/// `rustls-native-certs` (OS trust store) — both bring deployment
-/// complexity that the user explicitly declined: pangolin is
-/// deployed to a trusted server environment, the DNS provider hosts
-/// (`dnspod.tencentcloudapi.com` / `api.cloudflare.com` /
-/// `alidns.aliyuncs.com`) are themselves trusted infrastructure,
-/// and the operator owns both sides.
+/// The requests carry the operator's credentials — Cloudflare's
+/// bearer token, Tencent's `SecretId`, Aliyun's access key — so the
+/// server's certificate is **verified**: a client that skipped the
+/// check would hand them to whoever sits in the middle. The roots
+/// are the system's own certificate store, the same ones every other
+/// outbound HTTPS request of the gateway trusts (issue #308).
 ///
-/// A one-line WARN at construction makes the choice visible in the
-/// startup log so the next person reading it doesn't wonder why
-/// MITM doesn't trip an alert.
-fn build_dns_client(provider: &str) -> reqwest::Client {
-    log::warn!(
-        "DNS[{}] reqwest client: timeout=15s, TLS cert verification DISABLED \
-         (trusted environment — see crates/ngx/src/dns/mod.rs::build_dns_client)",
-        provider
-    );
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .danger_accept_invalid_certs(true)
-        .build()
-        .unwrap_or_else(|e| panic!("{} client builder: {}", provider, e))
+/// The failure is **fail-closed**: a trust store that cannot be read
+/// leaves the client with no roots at all, so the request fails its
+/// verification and the DNS-01 issuance fails with the reason. The
+/// gateway keeps running — a broken trust store must not take the
+/// node down.
+fn dns_api_client(provider: &str) -> Result<reqwest::Client> {
+    crate::http_client::build_request_client(Duration::from_secs(15))
+        .with_context(|| format!("build the {provider} DNS client"))
 }
 
 impl CloudflareDnsProvider {
-    pub fn new(api_token: String) -> Self {
-        Self {
+    /// Build the provider. Fails when the outbound client cannot be
+    /// built — the caller surfaces the reason to the operator.
+    pub fn new(api_token: String) -> Result<Self> {
+        Ok(Self {
             api_token,
-            client: build_dns_client("Cloudflare"),
-        }
+            client: dns_api_client("Cloudflare")?,
+        })
     }
 
     async fn zone_by_name(&self, name: &str) -> Result<Option<(String, String)>> {
@@ -344,8 +334,10 @@ pub struct AliyunDnsProvider {
 }
 
 impl AliyunDnsProvider {
-    pub fn new(access_key_id: String, access_key_secret: String, region: String) -> Self {
-        Self {
+    /// Build the provider. Fails when the outbound client cannot be
+    /// built — the caller surfaces the reason to the operator.
+    pub fn new(access_key_id: String, access_key_secret: String, region: String) -> Result<Self> {
+        Ok(Self {
             access_key_id,
             access_key_secret,
             region: if region.is_empty() {
@@ -353,8 +345,8 @@ impl AliyunDnsProvider {
             } else {
                 region
             },
-            client: build_dns_client("Aliyun"),
-        }
+            client: dns_api_client("Aliyun")?,
+        })
     }
 
     fn sign(&self, params: &mut HashMap<String, String>) {
@@ -502,12 +494,14 @@ pub struct TencentDnsProvider {
 }
 
 impl TencentDnsProvider {
-    pub fn new(secret_id: String, secret_key: String) -> Self {
-        Self {
+    /// Build the provider. Fails when the outbound client cannot be
+    /// built — the caller surfaces the reason to the operator.
+    pub fn new(secret_id: String, secret_key: String) -> Result<Self> {
+        Ok(Self {
             secret_id,
             secret_key,
-            client: build_dns_client("DNSPod"),
-        }
+            client: dns_api_client("DNSPod")?,
+        })
     }
 
     /// TC3-HMAC-SHA256 signing per Tencent Cloud API 3.0 spec.
@@ -935,9 +929,10 @@ pub async fn wait_for_txt_propagation(
 // ---------------------------------------------------------------------------
 
 /// Build a DNS provider from a kind + plaintext JSON config blob (read from
-/// the `dns_providers` table). Returns Err on unknown kind or unparseable
-/// config. The caller is responsible for surfacing the error to the admin UI
-/// (e.g. via the events log).
+/// the `dns_providers` table). Returns Err on unknown kind, unparseable
+/// config, or an outbound client that cannot be built. The caller is
+/// responsible for surfacing the error to the admin UI (e.g. via the events
+/// log).
 pub fn from_kind_config(kind: DnsProviderKind, config_json: &str) -> Result<Arc<dyn DnsProvider>> {
     let v: serde_json::Value = serde_json::from_str(config_json)
         .map_err(|e| anyhow!("invalid dns provider config JSON: {e}"))?;
@@ -951,7 +946,7 @@ pub fn from_kind_config(kind: DnsProviderKind, config_json: &str) -> Result<Arc<
             if token.is_empty() {
                 return Err(anyhow!("cloudflare 'api_token' is empty"));
             }
-            Ok(Arc::new(CloudflareDnsProvider::new(token)))
+            Ok(Arc::new(CloudflareDnsProvider::new(token)?))
         }
         DnsProviderKind::Aliyun => {
             let ak_id = v
@@ -974,7 +969,7 @@ pub fn from_kind_config(kind: DnsProviderKind, config_json: &str) -> Result<Arc<
                     "aliyun access_key_id and access_key_secret must be non-empty"
                 ));
             }
-            Ok(Arc::new(AliyunDnsProvider::new(ak_id, ak_secret, region)))
+            Ok(Arc::new(AliyunDnsProvider::new(ak_id, ak_secret, region)?))
         }
         DnsProviderKind::Tencent => {
             let secret_id = v
@@ -992,7 +987,7 @@ pub fn from_kind_config(kind: DnsProviderKind, config_json: &str) -> Result<Arc<
                     "tencent secret_id and secret_key must be non-empty"
                 ));
             }
-            Ok(Arc::new(TencentDnsProvider::new(secret_id, secret_key)))
+            Ok(Arc::new(TencentDnsProvider::new(secret_id, secret_key)?))
         }
     }
 }

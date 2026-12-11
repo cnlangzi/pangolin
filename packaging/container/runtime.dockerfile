@@ -41,7 +41,8 @@
 FROM debian:bookworm-slim AS base
 
 # `ca-certificates` is not optional: the gateway talks HTTPS to the
-# ACME directory and to the dashboard, and both need a CA bundle.
+# ACME directory, to the dashboard and to the DNS providers, and all
+# of them need a CA bundle.
 # The Debian slim image does not ship one.
 RUN apt-get update -y \
  && apt-get install -y --no-install-recommends ca-certificates \

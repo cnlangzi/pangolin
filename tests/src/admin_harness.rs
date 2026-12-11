@@ -25,10 +25,13 @@ impl AdminClient {
     /// Build the shared reqwest client used by `AdminClient`.
     /// Public so tests that need a raw client (e.g. unauth redirect
     /// tests) don't have to duplicate this builder.
+    ///
+    /// The client talks to the admin listener on `http://127.0.0.1`
+    /// only, so there is no certificate to verify — and no reason to
+    /// switch the check off (issue #308).
     pub fn build_http_client() -> Client {
         Client::builder()
             .cookie_store(true)
-            .danger_accept_invalid_certs(true)
             // Bound every request — a hung TCP connect or read would
             // otherwise keep the test thread alive past the e2e
             // job's overall timeout.
