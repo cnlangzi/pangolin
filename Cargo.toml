@@ -101,11 +101,13 @@ figment = { version = "0.10", features = ["yaml", "env", "toml"] }
 #
 # The lock file still carries a `digest 0.10` alongside `digest 0.11`,
 # but every edge into it is a third-party crate we do not control:
-# `pangolin-tun 0.4` (published), `fastwebsockets 0.10` and
-# `tungstenite 0.24` (sha1 0.10), `rust-embed-utils 8.11` (sha2
-# 0.10) and `pingora-cache`'s `blake2 0.10` (digest 0.10).  The two
-# `digest` versions never meet at a type boundary here — no public
-# API of ours mentions a digest type.
+# `pangolin-tun 0.4` (published) and `fastwebsockets 0.10` (sha1
+# 0.10), `rust-embed-utils 8.11` (sha2 0.10) and `pingora-cache`'s
+# `blake2 0.10` (digest 0.10).  `tungstenite 0.30` — the test suite's
+# WebSocket client — sits on sha1 0.11, the copy this workspace takes,
+# so it is not one of those edges.  The two `digest` versions never
+# meet at a type boundary here — no public API of ours mentions a
+# digest type.
 sha2 = "0.11"
 # The keyed hashing of the dashboard channel (issue #262): the node
 # signs its requests with HMAC-SHA256 under the shared token.  It
