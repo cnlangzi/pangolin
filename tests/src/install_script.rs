@@ -339,9 +339,14 @@ impl Sandbox {
     /// copies are refreshed and the run is repeated. A run that fails
     /// for any other reason is returned as it is.
     fn run(&self, base_url: &str, extra: &[(&str, &str)]) -> Output {
+        self.run_args(base_url, &[], extra)
+    }
+
+    /// Run the installer with positional arguments (`install.sh ngx|tun`).
+    fn run_args(&self, base_url: &str, args: &[&str], extra: &[(&str, &str)]) -> Output {
         const ATTEMPTS: usize = 3;
         for attempt in 1..=ATTEMPTS {
-            let output = self.run_once(base_url, extra);
+            let output = self.run_once_args(base_url, extra, args);
             if output.status.success() || attempt == ATTEMPTS || !is_text_file_busy(&output) {
                 return output;
             }
@@ -370,10 +375,16 @@ impl Sandbox {
         }
     }
 
-    /// One run of the installer.
+    /// One run of the installer with the sandbox's default component.
     fn run_once(&self, base_url: &str, extra: &[(&str, &str)]) -> Output {
+        self.run_once_args(base_url, extra, &[])
+    }
+
+    /// One run of the installer, with optional positional arguments.
+    fn run_once_args(&self, base_url: &str, extra: &[(&str, &str)], args: &[&str]) -> Output {
         let mut cmd = Command::new(host_tool("sh").expect("sh"));
         cmd.arg(repo_root().join("install.sh"))
+            .args(args)
             .current_dir(self.dir.path())
             .env("PATH", &self.bin)
             .env("HOME", self.dir.path())
@@ -393,6 +404,7 @@ impl Sandbox {
             .env("PANGOLIN_LATEST_URL", format!("{base_url}/releases/latest"))
             .env("PANGOLIN_INSTALL_DIR", &self.install_dir)
             .env("PANGOLIN_SYSTEMD_DIR", &self.systemd_dir)
+            .env("PANGOLIN_COMPONENT", "ngx")
             // The ambient proxy of a developer machine would swallow
             // the requests to the fake release.
             .env("NO_PROXY", "127.0.0.1,localhost")
@@ -1259,28 +1271,34 @@ fn install_script_sets_the_installed_permissions() {
         return;
     }
 
-    let release = FakeRelease::new();
-    let sandbox = Sandbox::new();
-    let output = sandbox.run(&release.base_url, &[("PANGOLIN_VERSION", "v1.2.3")]);
-    assert!(
-        output.status.success(),
-        "the install failed:\n{}{}",
-        stdout_of(&output),
-        stderr_of(&output)
-    );
-
-    for name in ["pangolin-ngx", "pangolin-tun"] {
-        assert_eq!(
-            mode_of(&sandbox.install_dir.join(name)),
-            0o755,
-            "{name} must be installed 0755"
+    for (component, binary, config) in [
+        ("ngx", "pangolin-ngx", "ngx.yml"),
+        ("tun", "pangolin-tun", "tun.yml"),
+    ] {
+        let release = FakeRelease::new();
+        let sandbox = Sandbox::new();
+        let output = sandbox.run(
+            &release.base_url,
+            &[
+                ("PANGOLIN_VERSION", "v1.2.3"),
+                ("PANGOLIN_COMPONENT", component),
+            ],
         );
-    }
-    for name in ["ngx.yml", "tun.yml"] {
+        assert!(
+            output.status.success(),
+            "the {component} install failed:\n{}{}",
+            stdout_of(&output),
+            stderr_of(&output)
+        );
         assert_eq!(
-            mode_of(&sandbox.install_dir.join(name)),
+            mode_of(&sandbox.install_dir.join(binary)),
+            0o755,
+            "{binary} must be installed 0755"
+        );
+        assert_eq!(
+            mode_of(&sandbox.install_dir.join(config)),
             0o600,
-            "{name} must be installed 0600 — it carries a secret"
+            "{config} must be installed 0600 — it carries a secret"
         );
     }
 }
@@ -1471,9 +1489,9 @@ fn install_script_derives_the_acme_email_from_the_host_name() {
 
 /// `tun.yml` carries the tunnel's connection target, its token and
 /// its name — the installer knows none of them, so the file must
-/// survive the install byte for byte.
+/// survive the tun install byte for byte.
 #[test]
-fn install_script_never_touches_tun_yml() {
+fn install_script_installs_tun_yml_untouched() {
     if !prerequisites_available() {
         eprintln!("sh or curl is missing — skipping");
         return;
@@ -1481,7 +1499,13 @@ fn install_script_never_touches_tun_yml() {
 
     let release = FakeRelease::new();
     let sandbox = Sandbox::new();
-    let output = sandbox.run(&release.base_url, &[("PANGOLIN_VERSION", "v1.2.3")]);
+    let output = sandbox.run(
+        &release.base_url,
+        &[
+            ("PANGOLIN_VERSION", "v1.2.3"),
+            ("PANGOLIN_COMPONENT", "tun"),
+        ],
+    );
     assert!(
         output.status.success(),
         "the install failed:\n{}{}",
@@ -1494,6 +1518,10 @@ fn install_script_never_touches_tun_yml() {
         installed,
         read_repo_file("tun.yml").into_bytes(),
         "tun.yml must be installed byte for byte"
+    );
+    assert!(
+        !sandbox.install_dir.join("ngx.yml").exists(),
+        "the tun component must not install ngx.yml"
     );
 }
 
@@ -1536,13 +1564,213 @@ fn install_script_starts_the_gateway_and_not_the_tunnel_node() {
         "the installer must not start the tunnel node, it called {calls:?}"
     );
 
-    // Both units are installed — the operator should not have to go
-    // looking for the file when they register a tunnel node later.
-    for unit in ["pangolin-ngx.service", "pangolin-tun.service"] {
-        let path = sandbox.systemd_dir.join(unit);
-        assert!(path.is_file(), "{unit} must be installed");
-        assert_eq!(mode_of(&path), 0o644, "{unit} must be installed 0644");
+    // Only the gateway's unit is installed; the tunnel node is a
+    // separate component for another host.
+    let path = sandbox.systemd_dir.join("pangolin-ngx.service");
+    assert!(path.is_file(), "pangolin-ngx.service must be installed");
+    assert_eq!(
+        mode_of(&path),
+        0o644,
+        "pangolin-ngx.service must be installed 0644"
+    );
+    assert!(
+        !sandbox.systemd_dir.join("pangolin-tun.service").exists(),
+        "the gateway install must not install the tunnel node's unit"
+    );
+    assert!(
+        !sandbox.install_dir.join("pangolin-tun").exists(),
+        "the gateway install must not install the tunnel node's binary"
+    );
+}
+
+/// The caller has to pick a component: the two halves belong on
+/// separate hosts, so the installer never guesses and never installs
+/// both at once.
+#[test]
+fn install_script_requires_a_component() {
+    if !prerequisites_available() {
+        eprintln!("sh or curl is missing — skipping");
+        return;
     }
+
+    let release = FakeRelease::new();
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(
+        &release.base_url,
+        &[("PANGOLIN_VERSION", "v1.2.3"), ("PANGOLIN_COMPONENT", "")],
+    );
+    assert!(
+        !output.status.success(),
+        "installing without a component must fail:\n{}",
+        stdout_of(&output)
+    );
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("choose what to install"),
+        "the error must say a component has to be chosen:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("ngx") && stderr.contains("tun"),
+        "the error must name both components:\n{stderr}"
+    );
+    assert!(
+        !sandbox.install_dir.exists(),
+        "a refused install must not create the install directory"
+    );
+}
+
+/// A typo in the component name is refused instead of silently
+/// installing the wrong half.
+#[test]
+fn install_script_rejects_an_unknown_component() {
+    if !prerequisites_available() {
+        eprintln!("sh or curl is missing — skipping");
+        return;
+    }
+
+    let release = FakeRelease::new();
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(
+        &release.base_url,
+        &[
+            ("PANGOLIN_VERSION", "v1.2.3"),
+            ("PANGOLIN_COMPONENT", "both"),
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "an unknown component must fail:\n{}",
+        stdout_of(&output)
+    );
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("unknown component") && stderr.contains("both"),
+        "the error must name the rejected component:\n{stderr}"
+    );
+}
+
+/// Installing the tunnel node must leave the gateway alone: another
+/// host, another install directory, no ngx files and no ngx service.
+#[test]
+fn install_script_tun_component_installs_only_the_tunnel_node() {
+    if !prerequisites_available() {
+        eprintln!("sh or curl is missing — skipping");
+        return;
+    }
+
+    let release = FakeRelease::new();
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(
+        &release.base_url,
+        &[
+            ("PANGOLIN_VERSION", "v1.2.3"),
+            ("PANGOLIN_COMPONENT", "tun"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "the tun install failed:\n{}{}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+
+    assert!(sandbox.install_dir.join("pangolin-tun").is_file());
+    assert!(sandbox.install_dir.join("tun.yml").is_file());
+    for absent in ["pangolin-ngx", "ngx.yml", "certs", "logs"] {
+        assert!(
+            !sandbox.install_dir.join(absent).exists(),
+            "the tun install must not create {absent}"
+        );
+    }
+
+    let tun_unit = sandbox.systemd_dir.join("pangolin-tun.service");
+    assert!(tun_unit.is_file(), "pangolin-tun.service must be installed");
+    assert_eq!(
+        mode_of(&tun_unit),
+        0o644,
+        "pangolin-tun.service must be installed 0644"
+    );
+    assert!(
+        !sandbox.systemd_dir.join("pangolin-ngx.service").exists(),
+        "the tun install must not install the gateway unit"
+    );
+
+    let calls = sandbox.calls();
+    assert!(
+        calls.iter().any(|call| call == "systemctl daemon-reload"),
+        "the installer must reload systemd, it called {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| {
+            call.starts_with("systemctl enable")
+                || call.starts_with("systemctl start")
+                || call.starts_with("systemctl restart")
+        }),
+        "the installer must not enable or start the tunnel node, it called {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.contains("pangolin-ngx")),
+        "the tun install must not touch the gateway service, it called {calls:?}"
+    );
+
+    let printed = stdout_of(&output);
+    assert!(
+        printed.contains("systemctl enable --now pangolin-tun"),
+        "the summary must tell the operator how to start the tunnel node:\n{printed}"
+    );
+    assert!(
+        !format!("{}{}", printed, stderr_of(&output)).contains("0.0.0.0:9081"),
+        "the tun install must not print the gateway's admin warning"
+    );
+}
+
+/// The component can be passed positionally, the way the README pipes
+/// the script: `curl ... | sudo sh -s -- tun`.
+#[test]
+fn install_script_accepts_the_component_as_an_argument() {
+    if !prerequisites_available() {
+        eprintln!("sh or curl is missing — skipping");
+        return;
+    }
+
+    let release = FakeRelease::new();
+    let sandbox = Sandbox::new();
+    let output = sandbox.run_args(
+        &release.base_url,
+        &["tun"],
+        &[("PANGOLIN_VERSION", "v1.2.3"), ("PANGOLIN_COMPONENT", "")],
+    );
+    assert!(
+        output.status.success(),
+        "the positional tun install failed:\n{}{}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+    assert!(sandbox.install_dir.join("pangolin-tun").is_file());
+    assert!(!sandbox.install_dir.join("pangolin-ngx").exists());
+
+    // An argument that contradicts the environment is refused instead
+    // of silently picking one of them.
+    let release = FakeRelease::new();
+    let sandbox = Sandbox::new();
+    let output = sandbox.run_args(
+        &release.base_url,
+        &["tun"],
+        &[
+            ("PANGOLIN_VERSION", "v1.2.3"),
+            ("PANGOLIN_COMPONENT", "ngx"),
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "conflicting components must fail:\n{}",
+        stdout_of(&output)
+    );
+    assert!(
+        stderr_of(&output).contains("conflicting components"),
+        "the error must say the components conflict:\n{}",
+        stderr_of(&output)
+    );
 }
 
 /// An existing `pangolin` user is kept — recreating it would change
@@ -2168,21 +2396,27 @@ fn the_release_units_are_the_repository_files() {
 
     // The unit the installer writes is the repository's file, with the
     // install directory folded in — nothing else is changed, so the two
-    // cannot drift apart.
-    let release = FakeRelease::new();
-    let sandbox = Sandbox::new();
-    let output = sandbox.run(&release.base_url, &[("PANGOLIN_VERSION", "v1.2.3")]);
-    assert!(
-        output.status.success(),
-        "the install failed:\n{}{}",
-        stdout_of(&output),
-        stderr_of(&output)
-    );
-
-    for (unit, original) in [
-        ("pangolin-ngx.service", &ngx_unit),
-        ("pangolin-tun.service", &tun_unit),
+    // cannot drift apart.  Each component is installed on its own.
+    for (component, unit, original) in [
+        ("ngx", "pangolin-ngx.service", &ngx_unit),
+        ("tun", "pangolin-tun.service", &tun_unit),
     ] {
+        let release = FakeRelease::new();
+        let sandbox = Sandbox::new();
+        let output = sandbox.run(
+            &release.base_url,
+            &[
+                ("PANGOLIN_VERSION", "v1.2.3"),
+                ("PANGOLIN_COMPONENT", component),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "the {component} install failed:\n{}{}",
+            stdout_of(&output),
+            stderr_of(&output)
+        );
+
         let installed =
             fs::read_to_string(sandbox.systemd_dir.join(unit)).expect("read the installed unit");
         let restored = installed.replace(

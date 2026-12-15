@@ -53,27 +53,36 @@ It is not another proxy that only forwards requests: before forwarding, it recog
 
 ## Running in 30 seconds
 
-On Linux, install it with the package manager (the project runs its own repository, the packages are signed, `apt upgrade` follows the version):
+**Preferred: the one-line installer**
+
+Each run installs exactly one component: `ngx` is the gateway and `tun` is the tunnel node. They normally run on separate servers.
 
 ```bash
-sudo apt install pangolin-ngx     # Debian / Ubuntu
-sudo dnf install pangolin-ngx     # RHEL / Rocky / Alma
+# on the gateway server
+curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+
+# on the tunnel-node server
+curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
-Add the source first (once):
+Installing `ngx` gives you:
+
+- binaries and configuration in `/usr/local/pangolin` (`ngx.yml` is mode `0600`);
+- on Linux, `pangolin-ngx` is registered and started as a systemd service on ports `80` / `443`;
+- the admin UI at `http://<host>:9081/`, with the default user `admin` and the default password `pangolin`.
+
+Installing `tun` only creates `pangolin-tun` and `tun.yml`, and does not start the service. Create a `(name, token)` row on the gateway's Tunnels page, edit `tun.yml`, then run `sudo systemctl enable --now pangolin-tun`.
+
+The installer detects the platform and component, downloads the matching archive, verifies it against `SHA256SUMS.txt`, creates the `pangolin` system user and installs the selected component. For `ngx` it also rewrites the production settings (ports, admin password, ACME address and log level) and starts the service; for `tun` it leaves the service stopped until you finish configuring it. **A failed checksum writes nothing**, so you can safely retry the command.
+
+**Change these after installing the gateway:** the default password `pangolin` is public, and the admin UI listens on `0.0.0.0:9081` (reachable from any interface). See the full checklist in [getting started](./docs/getting-started.en-US.md).
+
+**Next: RPM repository install (RHEL / Rocky / Alma)**
+
+The project hosts and signs its own repository, so future upgrades follow `dnf upgrade`. Add the repository first:
 
 ```bash
-# Debian / Ubuntu
-sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.gpg \
-  | sudo tee /etc/apt/keyrings/pangolin-archive-keyring.gpg > /dev/null
-echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://cnlangzi.github.io/pangolin stable main" \
-  | sudo tee /etc/apt/sources.list.d/pangolin.list
-sudo apt update
-```
-
-```ini
-# RHEL / Rocky / Alma — /etc/yum.repos.d/pangolin.repo
+sudo tee /etc/yum.repos.d/pangolin.repo > /dev/null <<'EOF'
 [pangolin]
 name=Pangolin
 baseurl=https://cnlangzi.github.io/pangolin/rpm/
@@ -81,47 +90,77 @@ enabled=1
 gpgcheck=1
 repo_gpgcheck=1
 gpgkey=https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.asc
+EOF
 ```
 
-The service is **not started** by the installation — change the configuration, then `sudo systemctl start pangolin-ngx`. The full procedure is in [packaging.en-US.md](./docs/packaging.en-US.md).
-
-macOS has no package manager; the one-line installer covers it (and Linux without root, offline, or without the appetite for packages):
+Install the gateway (it does not start automatically; edit the configuration, then run `sudo systemctl start pangolin-ngx`):
 
 ```bash
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh
+sudo dnf install pangolin-ngx
 ```
 
-When it finishes, the machine is a gateway that can face the internet:
-
-- the binaries are in `/usr/local/pangolin` (`0755`), the configuration next to them (`0600`);
-- on Linux `pangolin-ngx` runs as a systemd service, listening on `80` / `443`;
-- the admin UI is at `http://<host>:9081/`, with the default user `admin` and the password `pangolin`.
-
-The script works out the platform, downloads the matching release archive, verifies it against the release's `SHA256SUMS.txt`, rewrites the configuration for production (ports, admin password, ACME address, log level), creates the `pangolin` system user, installs the systemd units and starts the gateway. **A failed checksum leaves nothing behind** — the install directory is not touched until every download has been verified.
-
-**Two things have to change afterwards**: the admin password (the shipped `pangolin` is public) and the admin interface's listen address (`0.0.0.0:9081` exposes it to the whole network). The full checklist is in [getting-started.en-US.md](./docs/getting-started.en-US.md).
-
-Prefer a container over a package on the host?
+The tunnel node is a separate package, usually installed on the front CDN or another server:
 
 ```bash
-docker pull ghcr.io/cnlangzi/pangolin-ngx:v0.3.0
+sudo dnf install pangolin-tun
 ```
 
-The images are multi-architecture (`linux/amd64` / `linux/arm64`) and carry the same binary and the same configuration the deb package installs. The tunnel node is a second image, `ghcr.io/cnlangzi/pangolin-tun`. The volumes and the ports are in [getting-started.en-US.md](./docs/getting-started.en-US.md).
-
-Prefer to install by hand (or you are on Windows with the `.zip`)? `v0.3.0` below is an example; substitute the version you want:
+**Debian / Ubuntu (APT)** can use the same signed repository:
 
 ```bash
-VERSION=v0.3.0
-curl -LO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
-curl -LO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
-sha256sum -c SHA256SUMS.txt
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.gpg \
+  | sudo tee /etc/apt/keyrings/pangolin-archive-keyring.gpg > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://cnlangzi.github.io/pangolin stable main" \
+  | sudo tee /etc/apt/sources.list.d/pangolin.list
+sudo apt update
+sudo apt install pangolin-ngx
+sudo apt install pangolin-tun
+```
+
+`pangolin-tun` is likewise neither enabled nor started automatically. Create the `(name, token)` row on the gateway's Tunnels page, then edit `/etc/pangolin/tun.yml`: point `server` at the gateway's `tunnel.addr` (port `9001` by default) and use the same `token` and node `name`. Then run:
+
+```bash
+sudo systemctl enable --now pangolin-tun
+```
+
+Also open both TCP (WebSocket fallback) and UDP (QUIC) on that port at the gateway. See the full procedure in [installing with the package manager](./docs/packaging.en-US.md).
+
+**Then: Docker images** (when you would rather not install packages on the host)
+
+The images support multiple architectures (`linux/amd64` / `linux/arm64`) and contain the same binaries and configuration as the deb package:
+
+```bash
+# gateway
+docker pull ghcr.io/cnlangzi/pangolin-ngx:latest
+
+# tunnel node
+docker pull ghcr.io/cnlangzi/pangolin-tun:latest
+```
+
+To pin a version, replace `latest` with the matching release tag (for example `v0.0.4`). The volumes, port mappings and `tun.yml` setup are documented in [getting started](./docs/getting-started.en-US.md).
+
+**Fallback: manual archive install** (for pinned versions, offline hosts or Windows `.zip`)
+
+The example below uses `v0.0.4`; substitute the version you want:
+
+```bash
+VERSION=v0.0.4
+curl -fsSLO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
+curl -fsSLO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
+sha256sum --ignore-missing -c SHA256SUMS.txt
 sudo mkdir -p /usr/local/pangolin && sudo tar -xzf "pangolin_${VERSION}_linux_amd64.tar.gz" -C /usr/local/pangolin
 ```
 
-Unpack, `cd /usr/local/pangolin && ./pangolin-ngx`, and the admin UI is at `http://127.0.0.1:9081/` (the default user and password are both `admin`). The `ngx.yml` in the archive holds **development defaults** — the ports, the admin password, the paths and the token all have to change before production. The full installation procedure and the go-live checklist are in [getting-started.en-US.md](./docs/getting-started.en-US.md).
+To start the gateway:
 
-Prefer to build it yourself? You need Rust 1.96; clone the repository and run `make build` (which also builds the admin UI's CSS).
+```bash
+cd /usr/local/pangolin && ./pangolin-ngx
+```
+
+The admin UI is at `http://127.0.0.1:9081/` (the default user and password are both `admin`). The archive also contains `pangolin-tun` and `tun.yml`; after creating the `(name, token)` row and editing the configuration, start the tunnel node with `./pangolin-tun --config ./tun.yml`.
+
+The `ngx.yml` in the archive holds **development defaults**, so the ports, admin password and paths must be changed before production; replace the token in `tun.yml` with a real one as well. See [getting started](./docs/getting-started.en-US.md) for the full procedure and go-live checklist.
 
 ## How it differs from nginx and Cloudflare
 

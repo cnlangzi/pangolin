@@ -93,10 +93,12 @@ repository's `Release` file lists the hash of every `.deb` it serves,
 and the rpm repository's `repodata` does the same for the `.rpm`.
 
 `install.sh` is the repository's root `install.sh`, byte for byte — it
-is the one-liner every operator starts with:
+is the one-liner every operator starts with, and takes the component
+(`ngx` or `tun`) as its first argument:
 
 ```bash
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh
+curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
 `pangolin-ngx.service` and `pangolin-tun.service` are copies of

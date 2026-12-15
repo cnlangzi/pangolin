@@ -54,27 +54,36 @@ Pangolin 是一个反向代理网关：终结 HTTP/HTTPS，按域名把请求分
 
 ## 30 秒跑起来
 
-Linux 上用包管理器装（仓库自己托管，签名，`apt upgrade` 跟着版本走）：
+**首选：一键安装脚本**
+
+每次只安装一个组件：`ngx` 是网关，`tun` 是隧道节点，两者通常部署在不同服务器上。
 
 ```bash
-sudo apt install pangolin-ngx     # Debian / Ubuntu
-sudo dnf install pangolin-ngx     # RHEL / Rocky / Alma
+# 网关服务器
+curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+
+# 隧道节点服务器
+curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
-先加源（一次就够）：
+安装 `ngx` 后：
+
+- 程序位于 `/usr/local/pangolin`，配置放在同一目录（`ngx.yml` 权限为 `0600`）；
+- Linux 上 `pangolin-ngx` 会注册为 systemd 服务并启动，监听 `80` / `443`；
+- 管理界面位于 `http://<host>:9081/`，默认账号 `admin`，默认密码 `pangolin`。
+
+安装 `tun` 后，只会得到 `pangolin-tun` 和 `tun.yml`，且不会自动启动。请先在网关管理界面的 Tunnels 页面创建 `(name, token)`，修改 `tun.yml` 后再执行 `sudo systemctl enable --now pangolin-tun`。
+
+脚本会自动识别平台和组件、下载对应归档并按 `SHA256SUMS.txt` 校验摘要，然后创建 `pangolin` 系统用户并安装所选组件。安装 `ngx` 时还会改写生产配置（端口、管理密码、ACME 邮箱、日志级别）并启动服务；安装 `tun` 时会保持停止状态，等待你完成配置。**校验失败不会写入任何文件**，可以直接重试。
+
+**安装网关后务必修改**：默认密码 `pangolin` 是公开值，管理界面默认监听 `0.0.0.0:9081`（对整个网络开放）。完整清单见 [安装与上线](./docs/getting-started.md)。
+
+**其次：RPM 仓库安装（RHEL / Rocky / Alma）**
+
+仓库由项目托管并签名，后续可以通过 `dnf upgrade` 随版本升级。先添加仓库源：
 
 ```bash
-# Debian / Ubuntu
-sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.gpg \
-  | sudo tee /etc/apt/keyrings/pangolin-archive-keyring.gpg > /dev/null
-echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://cnlangzi.github.io/pangolin stable main" \
-  | sudo tee /etc/apt/sources.list.d/pangolin.list
-sudo apt update
-```
-
-```ini
-# RHEL / Rocky / Alma —— /etc/yum.repos.d/pangolin.repo
+sudo tee /etc/yum.repos.d/pangolin.repo > /dev/null <<'EOF'
 [pangolin]
 name=Pangolin
 baseurl=https://cnlangzi.github.io/pangolin/rpm/
@@ -82,47 +91,77 @@ enabled=1
 gpgcheck=1
 repo_gpgcheck=1
 gpgkey=https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.asc
+EOF
 ```
 
-装完**不会自动启动** —— 改完配置再 `sudo systemctl start pangolin-ngx`。完整步骤见 [用包管理器安装](./docs/packaging.md)。
-
-macOS 没有包管理器，走一键安装脚本（Linux 上没有 root、不联网或者不想装包时也走这条）：
+安装网关（安装后不会自动启动；修改配置后执行 `sudo systemctl start pangolin-ngx`）：
 
 ```bash
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh
+sudo dnf install pangolin-ngx
 ```
 
-跑完就是一台能直接对外服务的网关：
-
-- 二进制在 `/usr/local/pangolin`（`0755`），配置在同一个目录（`0600`）；
-- Linux 上 `pangolin-ngx` 已经作为 systemd 服务跑起来，监听 `80` / `443`；
-- 管理界面在 `http://<host>:9081/`，默认账号 `admin`、密码 `pangolin`。
-
-脚本会识别平台、下载对应的发布归档、按 release 的 `SHA256SUMS.txt` 校验摘要、改写生产配置（端口、管理密码、ACME 邮箱、日志级别）、建 `pangolin` 系统用户、装 systemd unit 并启动网关。**摘要校验不过就一个字节都不落盘**，失败可以直接重跑。
-
-**装完一定要改**：管理密码（默认的 `pangolin` 是公开的）和管理界面监听地址（默认 `0.0.0.0:9081`，等于对整个网络开放）。完整清单见 [安装与上线](./docs/getting-started.md)。
-
-想在容器里跑（不想在机器上装包）：
+隧道节点是独立软件包，通常安装在前置 CDN 或其他服务器上：
 
 ```bash
-docker pull ghcr.io/cnlangzi/pangolin-ngx:v0.3.0
+sudo dnf install pangolin-tun
 ```
 
-镜像是多架构的（`linux/amd64` / `linux/arm64`），里面跑的是和 deb 包一样的二进制和配置。隧道节点是另一个镜像 `ghcr.io/cnlangzi/pangolin-tun`。要挂哪些 volume、暴露哪些端口，见 [安装与上线](./docs/getting-started.md)。
-
-想手动装（或者用 Windows 的 `.zip`）——下面以 `v0.3.0` 为例，换成你要装的版本号即可：
+**Debian / Ubuntu（APT）** 也可以使用同一个签名仓库：
 
 ```bash
-VERSION=v0.3.0
-curl -LO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
-curl -LO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
-sha256sum -c SHA256SUMS.txt
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.gpg \
+  | sudo tee /etc/apt/keyrings/pangolin-archive-keyring.gpg > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://cnlangzi.github.io/pangolin stable main" \
+  | sudo tee /etc/apt/sources.list.d/pangolin.list
+sudo apt update
+sudo apt install pangolin-ngx
+sudo apt install pangolin-tun
+```
+
+`pangolin-tun` 安装后同样不会自动启用或启动。请先在网关管理界面的 Tunnels 页面创建 `(name, token)`，再编辑 `/etc/pangolin/tun.yml`：`server` 填写网关的 `tunnel.addr`（默认端口 `9001`），并填入相同的 `token` 和节点 `name`，然后执行：
+
+```bash
+sudo systemctl enable --now pangolin-tun
+```
+
+同时请在网关防火墙放行该端口的 TCP（WebSocket 回退）和 UDP（QUIC）。完整步骤见 [用包管理器安装](./docs/packaging.md)。
+
+**再次：Docker 镜像**（适合不想在主机上安装软件包的情况）
+
+镜像支持多架构（`linux/amd64` / `linux/arm64`），包含与 deb 包相同的二进制和配置：
+
+```bash
+# 网关
+docker pull ghcr.io/cnlangzi/pangolin-ngx:latest
+
+# 隧道节点
+docker pull ghcr.io/cnlangzi/pangolin-tun:latest
+```
+
+如需固定版本，请把 `latest` 换成对应的 release tag（例如 `v0.0.4`）。需要挂载哪些 volume、映射哪些端口以及如何配置 `tun.yml`，见 [安装与上线](./docs/getting-started.md)。
+
+**备选：手动归档安装**（适合指定版本、离线环境或 Windows `.zip`）
+
+以下以 `v0.0.4` 为例，按需替换版本号：
+
+```bash
+VERSION=v0.0.4
+curl -fsSLO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
+curl -fsSLO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
+sha256sum --ignore-missing -c SHA256SUMS.txt
 sudo mkdir -p /usr/local/pangolin && sudo tar -xzf "pangolin_${VERSION}_linux_amd64.tar.gz" -C /usr/local/pangolin
 ```
 
-解包后 `cd /usr/local/pangolin && ./pangolin-ngx` 即可启动，管理界面在 `http://127.0.0.1:9081/`（默认账号密码都是 `admin`）。归档自带的 `ngx.yml` 是**开发默认值**，端口、管理密码、路径、token 上线前都得改 —— 完整安装步骤和上线清单见 [安装与上线](./docs/getting-started.md)。
+解包后启动网关：
 
-想从源码构建：需要 Rust 1.96，`git clone` 之后跑 `make build` 即可（会顺带构建管理界面的 CSS）。
+```bash
+cd /usr/local/pangolin && ./pangolin-ngx
+```
+
+管理界面位于 `http://127.0.0.1:9081/`（默认账号和密码均为 `admin`）。归档里也包含 `pangolin-tun` 和 `tun.yml`；创建 `(name, token)` 并修改配置后，用 `./pangolin-tun --config ./tun.yml` 启动隧道节点。
+
+归档自带的 `ngx.yml` 是**开发默认配置**，上线前需要修改端口、管理密码和路径；`tun.yml` 中的 token 也要替换为真实值。完整步骤和上线清单见 [安装与上线](./docs/getting-started.md)。
 
 ## 和 nginx / Cloudflare 差在哪
 
