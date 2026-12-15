@@ -26,7 +26,7 @@
 //! nor root, nor Docker: the renderer is plain `sh` and the
 //! assertions are made on the files it writes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -864,6 +864,225 @@ fn the_release_workflow_has_the_package_and_deploy_repo_jobs() {
             "the release must attach {pattern}"
         );
     }
+}
+
+/// Every workflow of the repository, by file name.
+fn workflows() -> Vec<(String, String)> {
+    let dir = repo_root().join(".github/workflows");
+    let mut files: Vec<(String, String)> = fs::read_dir(&dir)
+        .expect("the workflows directory")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                Some("yml") | Some("yaml")
+            )
+        })
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let text = fs::read_to_string(&path).expect("read the workflow");
+            (name, text)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// The `--flags` of a text.
+///
+/// A flag is a run of `--` followed by lowercase letters and dashes.
+/// The characters around it do not matter, so the same scan reads a
+/// shell command and a usage line.
+fn flags_in(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut flags = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '-' && chars.get(index + 1) == Some(&'-') {
+            let start = index;
+            index += 2;
+            while index < chars.len() && (chars[index].is_ascii_lowercase() || chars[index] == '-')
+            {
+                index += 1;
+            }
+            if index > start + 2 {
+                flags.push(chars[start..index].iter().collect());
+            }
+            continue;
+        }
+        index += 1;
+    }
+    flags
+}
+
+/// The long options the build script accepts.
+///
+/// The script's own `case "$1" in` is the truth: a flag that is not
+/// one of its branches makes the script exit 2.
+fn accepted_flags(script: &str) -> BTreeSet<String> {
+    let mut flags = BTreeSet::new();
+    let mut branches = false;
+    for line in script.lines() {
+        let trimmed = line.trim();
+        if !branches {
+            branches = trimmed.starts_with("case \"$1\" in");
+            continue;
+        }
+        if trimmed == "esac" {
+            break;
+        }
+        // A branch head: `--tag-version)` or `-h | --help)`.
+        for option in trimmed.trim_end_matches(')').split('|') {
+            let option = option.trim();
+            if option.starts_with("--") {
+                flags.insert(option.to_string());
+            }
+        }
+    }
+    flags
+}
+
+/// The flags the script's `usage()` names.
+fn usage_flags(script: &str) -> BTreeSet<String> {
+    let mut flags = BTreeSet::new();
+    let mut inside = false;
+    for line in script.lines() {
+        let trimmed = line.trim();
+        if !inside {
+            inside = trimmed.starts_with("usage() {");
+            continue;
+        }
+        if trimmed == "}" {
+            break;
+        }
+        for flag in flags_in(trimmed) {
+            flags.insert(flag);
+        }
+    }
+    flags
+}
+
+/// The `build-packages.sh` invocations of a workflow.
+///
+/// A command may be spread over several lines with a trailing
+/// backslash, so the invocation is collected up to the line that ends
+/// it.  Comment lines are skipped: they talk *about* the script
+/// without calling it.
+fn build_script_invocations(workflow: &str) -> Vec<String> {
+    let lines: Vec<&str> = workflow.lines().collect();
+    let mut commands = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let trimmed = lines[index].trim();
+        if trimmed.starts_with('#') || !trimmed.contains("build-packages.sh") {
+            index += 1;
+            continue;
+        }
+        let mut command = trimmed.to_string();
+        let mut next = index + 1;
+        loop {
+            let trimmed_command = command.trim_end().to_string();
+            if !trimmed_command.ends_with('\\') || next >= lines.len() {
+                command = trimmed_command;
+                break;
+            }
+            command = trimmed_command[..trimmed_command.len() - 1].to_string();
+            command.push(' ');
+            command.push_str(lines[next].trim());
+            next += 1;
+        }
+        commands.push(command);
+        index = next;
+    }
+    commands
+}
+
+/// The workflows only pass the build script the flags it accepts.
+///
+/// `packaging/build-packages.sh` exits 2 on a flag it does not know,
+/// so a workflow that passes one fails the release's `package` job —
+/// and the release job waits for the packages, so nothing is
+/// published at all.
+///
+/// The CI workflow and the release workflow call the same script, and
+/// nothing compared the two: the release one grew a flag the script
+/// never accepted, and only a tag could find it out.  The contract is
+/// therefore read out of the script's own argument parser, so the
+/// check follows the script instead of a list written out here.
+#[test]
+fn the_workflows_only_pass_flags_the_build_script_accepts() {
+    let script = read_repo_file("packaging/build-packages.sh");
+    let accepted = accepted_flags(&script);
+    let usage = usage_flags(&script);
+
+    assert!(
+        !accepted.is_empty(),
+        "the build script's argument parser was not found"
+    );
+
+    // The script's `usage()` has to name the flags it accepts, and
+    // only those: a flag that is accepted but not documented is a
+    // trap, and a flag that is documented but not accepted is a lie.
+    for flag in &accepted {
+        if flag == "--help" {
+            continue;
+        }
+        assert!(
+            usage.contains(flag),
+            "the build script accepts {flag} but its usage() does not name it: {usage:?}"
+        );
+    }
+    for flag in &usage {
+        assert!(
+            accepted.contains(flag),
+            "the build script's usage() names {flag}, which its argument parser does not accept"
+        );
+    }
+
+    let mut invocations = 0;
+    for (name, text) in workflows() {
+        // The rpm's own architecture name is nfpm's business: the
+        // workflow must not carry a second architecture value, and
+        // the matrix must not define one either.
+        assert!(
+            !text.contains("rpm-arch"),
+            "{name} names an rpm architecture of its own; nfpm derives it from --arch"
+        );
+
+        for command in build_script_invocations(&text) {
+            invocations += 1;
+            let flags = flags_in(&command);
+            for flag in &flags {
+                assert!(
+                    accepted.contains(flag),
+                    "{name} passes {flag} to build-packages.sh, which does not accept it: {command}"
+                );
+            }
+
+            // The architecture is given once: nfpm derives the rpm's
+            // own name from it, so a second architecture value would
+            // be a second place for the two to drift apart.
+            let architectures: Vec<&str> = flags
+                .iter()
+                .filter(|flag| flag.contains("arch"))
+                .map(|flag| flag.as_str())
+                .collect();
+            assert_eq!(
+                architectures,
+                vec!["--arch"],
+                "{name} must pass the architecture exactly once: {command}"
+            );
+        }
+    }
+
+    assert!(
+        invocations > 0,
+        "no workflow calls build-packages.sh — the check above is vacuous"
+    );
 }
 
 /// The repository job is the only one that may push, and it pushes
