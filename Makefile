@@ -247,12 +247,14 @@ download-ui-tools:
 	@# behind. Clear it so the next run starts clean (and so a
 	@# `git status` of `./bin/` doesn't show surprise half-files).
 	@rm -f bin/tailwindcss.tmp bin/esbuild.tmp
-	@# (All comments live BEFORE the multi-line shell block —
-	@# in-recipe `#` comments without a trailing `\` consume the
-	@# previous line's `\` continuation and split the block
-	@# across separate shell invocations, losing shell variables.
-	@# Platform detection / cache / symlink blocks all share one
-	@# shell so the variables set here are visible below.)
+	@# (All comments live BEFORE the multi-line shell block — a `#`
+	@# inside it is not portable, and the shell decides where it
+	@# ends. Platform detection / cache / symlink share one shell,
+	@# so the variables set here are visible below — see
+	@# docs/development.md#the-ui-tool-cache.)
+	@# Tier 1a — the `command -v` probes below: PATH first, so a
+	@# tool that is already installed is used as it is. See
+	@# docs/development.md#the-ui-tool-cache.
 	@OS=$$(uname -s | tr '[:upper:]' '[:lower:]'); \
 	ARCH=$$(uname -m); \
 	if [ "$$OS" = "darwin" ]; then \
@@ -278,14 +280,6 @@ download-ui-tools:
 	TAILWIND_CACHE="$(PANGOLIN_UI_CACHE)/tailwindcss-v$(TAILWIND_VERSION)-$$TAILWIND_PLATFORM"; \
 	ESBUILD_CACHE="$(PANGOLIN_UI_CACHE)/esbuild-v$(ESBUILD_VERSION)-$${ESBUILD_PACKAGE#@esbuild/}"; \
 	mkdir -p "$(PANGOLIN_UI_CACHE)"; \
-	# Tier 1a: PATH first. If a tailwindcss / esbuild binary is \
-	# already on $PATH (e.g. installed globally via npm or \
-	# copied to /usr/local/bin by the operator), use it directly \
-	# and skip the download + system cache entirely. Zero \
-	# bandwidth, zero disk. The operator can force a fresh \
-	# download with `make purge-ui-cache` followed by \
-	# `make download-ui-tools` if their PATH version drifts out \
-	# of sync with the pinned $(TAILWIND_VERSION) / $(ESBUILD_VERSION). \
 	TAILWIND_PATH=$$(command -v tailwindcss 2>/dev/null || true); \
 	if [ -x "$$TAILWIND_PATH" ]; then \
 		TAILWIND_BIN="$$TAILWIND_PATH"; \

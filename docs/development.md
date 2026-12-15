@@ -65,6 +65,39 @@ without network access that download fails, so **`sudo make
 install-ngx` cannot complete there**. Build the binary on a networked
 host and copy `bin/pangolin-ngx` over instead.
 
+### The UI tool cache
+
+`make download-ui-tools` puts the two CLIs into the tier-1 cache
+(`$PANGOLIN_UI_CACHE`, `~/.cache/pangolin-ui-tools` by default) and
+links them into `./bin/tailwindcss` and `./bin/esbuild`: one
+canonical copy per host and version, one symlink per checkout.
+
+It prefers a tool that is already installed (tier 1a): if a
+`tailwindcss` or an `esbuild` is on the `PATH` — a global npm
+install, or a copy the operator put in `/usr/local/bin` — the recipe
+links that one and skips the download and the cache entirely. Zero
+bandwidth, zero disk. To force a fresh download, run
+`make purge-ui-cache` and then `make download-ui-tools` again.
+
+The recipe is a single backslash-continued shell block, and **it must
+not carry a `#` comment inside that block**. The continued lines reach
+the shell as one command — GNU make 3.81 and 4.x hand it the very
+same text — and where such a comment ends is up to the shell's
+tokenizer: dash, bash and busybox ash end it at the comment's own
+newline, while a shell that ends it at the end of the *joined*
+command lets the `#` swallow the rest of the block. The download then
+becomes a silent no-op — the recipe exits 0 and prints nothing, and
+the build fails much later with `bin/tailwindcss: No such file or
+directory`. A `#` line without a trailing `\` is no better: it splits
+the block into separate shell invocations, and the shell variables the
+block shares are lost.
+
+So the comments live *before* the block, where they are make comments
+and not part of any command.
+`tests/src/download_ui_tools.rs` pins this for the whole Makefile:
+the assertion fails on every make version when a `#` creeps back into
+a continued block.
+
 ### The deploy targets
 
 `make play`, `make play-ngx` and `make play-tun` run Ansible against
