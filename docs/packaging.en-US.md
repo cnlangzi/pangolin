@@ -107,12 +107,12 @@ gpg --show-keys --with-fingerprint /etc/apt/keyrings/pangolin-archive-keyring.gp
 ```
 
 ```
-pub   rsa4096 2026-11-19 [SC]
-      F8D8 67A0 2599 91A2 6F7F  1CDD 5ECD F720 553C 84DF
+pub   rsa4096 2026-12-15 [SC]
+      8F20 3336 C201 90AA B01D  4C36 2181 D83D 6610 8B18
 uid                      Pangolin Archive Key <noreply@github.com>
 ```
 
-**Fingerprint: `F8D867A0259991A26F7F1CDD5ECDF720553C84DF`**
+**Fingerprint: `8F203336C20190AAB01D4C362181D83D66108B18`**
 
 This key signs nothing but the apt / rpm repository metadata. It does not sign the release archives, and it is unrelated to any personal key. How it is rotated is described in the [release procedure](./release.md#packages-and-the-repository).
 

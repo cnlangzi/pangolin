@@ -432,7 +432,7 @@ personal key.
 | Passphrase | the repository secret `PANGOLIN_REPO_SIGNING_PASSPHRASE` |
 | Public | `packaging/keys/pangolin-archive-keyring.asc`, committed, and deployed to the site root in both the armored (`.asc`) and the dearmored (`.gpg`) form |
 
-The fingerprint is **`F8D867A0259991A26F7F1CDD5ECDF720553C84DF`** —
+The fingerprint is **`8F203336C20190AAB01D4C362181D83D66108B18`** —
 it is written into [packaging.md](./packaging.md) so an operator can
 check the key they downloaded against the one the documentation
 names, offline.
