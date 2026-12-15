@@ -1,33 +1,39 @@
 #!/bin/sh
 #
-# One-line installer for the Pangolin release binaries.
+# One-line installer for one Pangolin component.  The gateway and the
+# tunnel node usually live on different hosts, so the installer installs
+# exactly one of them:
 #
-#   curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh
+#   curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+#   curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 #
 # What it does, in order:
 #
-#   1. works out the platform (Linux / macOS, x86_64 / arm64) and the
+#   1. works out the platform (Linux / macOS, x86_64 / arm64), the
 #      version to install (the latest stable release unless
-#      PANGOLIN_VERSION pins one);
-#   2. downloads the release archive, the checksum file and the two
-#      systemd units — and verifies every one of them against
+#      PANGOLIN_VERSION pins one) and the component to install;
+#   2. downloads the release archive, the checksum file and the selected
+#      component's systemd unit — and verifies every one of them against
 #      SHA256SUMS.txt BEFORE touching the install directory, so a failed
-#      install never leaves a half-written gateway behind;
-#   3. unpacks the archive into the install directory, with the
-#      binaries 0755 and the two configuration files 0600 (they carry
-#      the admin password and the tun's bearer token);
-#   4. rewrites the five gateway settings that have to change between a
-#      developer checkout and a production host;
-#   5. on Linux, creates the `pangolin` system user, installs the two
-#      systemd units and starts the gateway;
+#      install never leaves a half-written component behind;
+#   3. unpacks the archive into the install directory and installs only
+#      the selected component's binary (0755) and configuration (0600);
+#   4. for the gateway, rewrites the five gateway settings that have to
+#      change between a developer checkout and a production host;
+#   5. on Linux, creates the `pangolin` system user, installs the
+#      selected systemd unit and starts the gateway (the tunnel node is
+#      left stopped until its (name, token) row exists);
 #   6. prints what the operator still has to do.
 #
 # POSIX `sh` only.  macOS ships bash 3.2 and Linux bash 5.x, and a
 # bashism would break the installer on one of the two platforms it
 # exists to serve.
 #
-# Environment variables (all optional):
+# Environment variables (all optional except the component):
 #
+#   PANGOLIN_COMPONENT    what to install: `ngx` (gateway) or `tun`
+#                         (tunnel node).  Required unless passed as the
+#                         first argument (`sh -s -- ngx` / `sh -s -- tun`).
 #   PANGOLIN_VERSION      version to install, e.g. v0.3.0.  Unset means
 #                         "the latest stable release".
 #   PANGOLIN_INSTALL_DIR  where the gateway is installed.
@@ -51,6 +57,7 @@ base_url_default='https://github.com/cnlangzi/pangolin/releases/download'
 latest_url_default='https://github.com/cnlangzi/pangolin/releases/latest'
 systemd_dir_default='/etc/systemd/system'
 
+component="${PANGOLIN_COMPONENT:-}"
 version="${PANGOLIN_VERSION:-}"
 install_dir="${PANGOLIN_INSTALL_DIR:-$install_dir_default}"
 base_url="${PANGOLIN_BASE_URL:-$base_url_default}"
@@ -151,17 +158,68 @@ config_value() {
 # The command that prints the whole install procedure — used when the
 # script cannot do it itself (no systemd) and on macOS.
 print_manual_start() {
-    log ""
-    log "Start the gateway by hand:"
-    log "  cd $install_dir && ./pangolin-ngx --config $install_dir/ngx.yml"
-    log ""
-    log "The installed configuration binds $http_addr and $https_addr."
-    if [ "$http_port" -lt 1024 ] 2>/dev/null; then
-        log "Those are privileged ports: run the gateway as root, or grant it"
-        log 'CAP_NET_BIND_SERVICE, or change `addr.http` / `addr.https` back to'
-        log "the unprivileged 8000 / 8443."
+    if [ "$want_ngx" -eq 1 ]; then
+        log ""
+        log "Start the gateway by hand:"
+        log "  cd $install_dir && ./pangolin-ngx --config $install_dir/ngx.yml"
+        log ""
+        log "The installed configuration binds $http_addr and $https_addr."
+        if [ "$http_port" -lt 1024 ] 2>/dev/null; then
+            log "Those are privileged ports: run the gateway as root, or grant it"
+            log 'CAP_NET_BIND_SERVICE, or change `addr.http` / `addr.https` back to'
+            log "the unprivileged 8000 / 8443."
+        fi
+    else
+        log ""
+        log "Start the tunnel node by hand:"
+        log "  cd $install_dir && ./pangolin-tun --config $install_dir/tun.yml"
     fi
 }
+
+# ── the component ───────────────────────────────────────────────────────────
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        ngx|tun)
+            if [ -n "$component" ] && [ "$component" != "$1" ]; then
+                die "conflicting components: PANGOLIN_COMPONENT=$component and argument $1"
+            fi
+            component="$1"
+            shift
+            ;;
+        --component)
+            [ "$#" -ge 2 ] || die "--component needs a value (ngx or tun)"
+            component="$2"
+            shift 2
+            ;;
+        --component=*)
+            component="${1#--component=}"
+            shift
+            ;;
+        -h|--help)
+            log "usage: install.sh ngx|tun"
+            log "  ngx  install the gateway (pangolin-ngx)"
+            log "  tun  install the tunnel node (pangolin-tun)"
+            exit 0
+            ;;
+        *)
+            die "unknown argument '$1' — usage: install.sh ngx|tun"
+            ;;
+    esac
+done
+
+case "$component" in
+    ngx) want_ngx=1; want_tun=0 ;;
+    tun) want_ngx=0; want_tun=1 ;;
+    '')
+        die "choose what to install: ngx (gateway) or tun (tunnel node).
+  curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+  curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun"
+        ;;
+    *)
+        die "unknown component '$component' — choose ngx (gateway) or tun (tunnel node)"
+        ;;
+esac
 
 # ── the platform ────────────────────────────────────────────────────────────
 
@@ -212,7 +270,9 @@ case "$install_dir" in
     *) die "PANGOLIN_INSTALL_DIR must be an absolute path, got '$install_dir'" ;;
 esac
 
-print_admin_warning
+if [ "$want_ngx" -eq 1 ]; then
+    print_admin_warning
+fi
 
 # ── the version ─────────────────────────────────────────────────────────────
 
@@ -264,6 +324,13 @@ unit_ngx_name='pangolin-ngx.service'
 unit_tun_name='pangolin-tun.service'
 unit_ngx_url="$base_url/$version/$unit_ngx_name"
 unit_tun_url="$base_url/$version/$unit_tun_name"
+if [ "$want_ngx" -eq 1 ]; then
+    unit_name="$unit_ngx_name"
+    unit_url="$unit_ngx_url"
+else
+    unit_name="$unit_tun_name"
+    unit_url="$unit_tun_url"
+fi
 
 # ── the privilege check ─────────────────────────────────────────────────────
 
@@ -300,11 +367,16 @@ service_is_planned() {
 if ! is_root; then
     if [ ! -w "$(install_dir_parent "$install_dir")" ]; then
         die "$install_dir is not writable by $(id -un 2>/dev/null || printf 'this user') — re-run with sudo:
-  curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh"
+  curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- $component"
     fi
     if service_is_planned; then
-        die "installing the systemd units and starting the gateway needs root — re-run with sudo:
-  curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh"
+        if [ "$want_ngx" -eq 1 ]; then
+            die "installing the systemd unit and starting the gateway needs root — re-run with sudo:
+  curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx"
+        else
+            die "installing the systemd unit needs root — re-run with sudo:
+  curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun"
+        fi
     fi
 fi
 
@@ -344,17 +416,9 @@ fetch "$archive_url" "$work_dir/$archive_name"
 log "Downloading $sums_url"
 fetch "$sums_url" "$work_dir/$sums_name"
 
-log "Downloading $unit_ngx_url"
-if ! fetch_optional "$unit_ngx_url" "$work_dir/$unit_ngx_name"; then
-    die "release $version does not ship $unit_ngx_name — it predates the one-line installer.
-Only a release that ships the packaged configuration and the systemd units can be
-installed with it.  Install this one by hand:
-  https://github.com/cnlangzi/pangolin/blob/main/docs/getting-started.md"
-fi
-
-log "Downloading $unit_tun_url"
-if ! fetch_optional "$unit_tun_url" "$work_dir/$unit_tun_name"; then
-    die "release $version does not ship $unit_tun_name — it predates the one-line installer.
+log "Downloading $unit_url"
+if ! fetch_optional "$unit_url" "$work_dir/$unit_name"; then
+    die "release $version does not ship $unit_name — it predates the one-line installer.
 Only a release that ships the packaged configuration and the systemd units can be
 installed with it.  Install this one by hand:
   https://github.com/cnlangzi/pangolin/blob/main/docs/getting-started.md"
@@ -417,8 +481,7 @@ Nothing was installed — the download is corrupt or the mirror is wrong."
 
 log "Verifying the downloads against $sums_name"
 verify_digest "$work_dir/$archive_name" "$archive_name"
-verify_digest "$work_dir/$unit_ngx_name" "$unit_ngx_name"
-verify_digest "$work_dir/$unit_tun_name" "$unit_tun_name"
+verify_digest "$work_dir/$unit_name" "$unit_name"
 
 # ── the system user ─────────────────────────────────────────────────────────
 
@@ -473,8 +536,13 @@ tar -xzf "$work_dir/$archive_name" -C "$stage_dir"
 # holds the two binaries and nothing else.  There is no configuration
 # to install and nothing to rewrite, so such a release cannot be
 # installed by this script.
-if [ ! -f "$stage_dir/ngx.yml" ] || [ ! -f "$stage_dir/tun.yml" ]; then
-    die "release $version ships no packaged configuration (ngx.yml / tun.yml) — it
+if [ "$want_ngx" -eq 1 ]; then
+    required_config='ngx.yml'
+else
+    required_config='tun.yml'
+fi
+if [ ! -f "$stage_dir/$required_config" ]; then
+    die "release $version ships no packaged configuration ($required_config) — it
 predates the one-line installer.  Install this one by hand:
   https://github.com/cnlangzi/pangolin/blob/main/docs/getting-started.md"
 fi
@@ -511,22 +579,28 @@ install_config() {
 log "Installing into $install_dir"
 mkdir -p "$install_dir"
 
-install_binary "$stage_dir/pangolin-ngx" "$install_dir/pangolin-ngx"
-install_binary "$stage_dir/pangolin-tun" "$install_dir/pangolin-tun"
+if [ "$want_ngx" -eq 1 ]; then
+    install_binary "$stage_dir/pangolin-ngx" "$install_dir/pangolin-ngx"
+else
+    install_binary "$stage_dir/pangolin-tun" "$install_dir/pangolin-tun"
+fi
 
 # The flag is read before the call: `install_config` keeps an existing
 # file, and only a freshly installed one may be rewritten.
 ngx_installed=0
-if [ ! -e "$install_dir/ngx.yml" ]; then
-    ngx_installed=1
+if [ "$want_ngx" -eq 1 ]; then
+    if [ ! -e "$install_dir/ngx.yml" ]; then
+        ngx_installed=1
+    fi
+    install_config "$stage_dir/ngx.yml" "$install_dir/ngx.yml"
+    # The relative paths in the shipped configuration (./certs,
+    # ./logs/bots, ./logs/referers) resolve against the unit's working
+    # directory, so the directories have to exist before the gateway
+    # starts.
+    mkdir -p "$install_dir/certs" "$install_dir/logs/bots" "$install_dir/logs/referers"
+else
+    install_config "$stage_dir/tun.yml" "$install_dir/tun.yml"
 fi
-install_config "$stage_dir/ngx.yml" "$install_dir/ngx.yml"
-install_config "$stage_dir/tun.yml" "$install_dir/tun.yml"
-
-# The relative paths in the shipped configuration (./certs, ./logs/bots,
-# ./logs/referers) resolve against the unit's working directory, so the
-# directories have to exist before the gateway starts.
-mkdir -p "$install_dir/certs" "$install_dir/logs/bots" "$install_dir/logs/referers"
 
 # ── the configuration rewrite ───────────────────────────────────────────────
 
@@ -599,15 +673,17 @@ rewrite_ngx_config() {
     ' "$1" > "$2"
 }
 
-if [ "$ngx_installed" -eq 1 ]; then
-    rewrite_ngx_config "$install_dir/ngx.yml" "$work_dir/ngx.yml"
-    # The rewritten file carries the admin password — it is 0600
-    # before it is moved into place, never 0644.
-    chmod 0600 "$work_dir/ngx.yml"
-    mv "$work_dir/ngx.yml" "$install_dir/ngx.yml"
-    log "  rewrote addr.http/addr.https, admin.password, acme.email and log.level in ngx.yml"
-else
-    log "  ngx.yml was not rewritten — the existing configuration was kept"
+if [ "$want_ngx" -eq 1 ]; then
+    if [ "$ngx_installed" -eq 1 ]; then
+        rewrite_ngx_config "$install_dir/ngx.yml" "$work_dir/ngx.yml"
+        # The rewritten file carries the admin password — it is 0600
+        # before it is moved into place, never 0644.
+        chmod 0600 "$work_dir/ngx.yml"
+        mv "$work_dir/ngx.yml" "$install_dir/ngx.yml"
+        log "  rewrote addr.http/addr.https, admin.password, acme.email and log.level in ngx.yml"
+    else
+        log "  ngx.yml was not rewritten — the existing configuration was kept"
+    fi
 fi
 
 # ── the installed configuration ─────────────────────────────────────────────
@@ -615,24 +691,26 @@ fi
 # The summary and the manual start instructions report the configuration
 # that is actually installed — which is the operator's own file when
 # they kept one.
-admin_addr=$(config_value "$install_dir/ngx.yml" admin addr)
-admin_user=$(config_value "$install_dir/ngx.yml" admin username)
-admin_password=$(config_value "$install_dir/ngx.yml" admin password)
-http_addr=$(config_value "$install_dir/ngx.yml" addr http)
-https_addr=$(config_value "$install_dir/ngx.yml" addr https)
-tunnel_addr=$(config_value "$install_dir/ngx.yml" tunnel addr)
+if [ "$want_ngx" -eq 1 ]; then
+    admin_addr=$(config_value "$install_dir/ngx.yml" admin addr)
+    admin_user=$(config_value "$install_dir/ngx.yml" admin username)
+    admin_password=$(config_value "$install_dir/ngx.yml" admin password)
+    http_addr=$(config_value "$install_dir/ngx.yml" addr http)
+    https_addr=$(config_value "$install_dir/ngx.yml" addr https)
+    tunnel_addr=$(config_value "$install_dir/ngx.yml" tunnel addr)
 
-[ -n "$admin_addr" ] || admin_addr="$admin_addr_default"
-[ -n "$admin_user" ] || admin_user="$admin_user_default"
-[ -n "$admin_password" ] || admin_password="$admin_password_default"
-[ -n "$http_addr" ] || http_addr='0.0.0.0:80'
-[ -n "$https_addr" ] || https_addr='0.0.0.0:443'
-[ -n "$tunnel_addr" ] || tunnel_addr="$tunnel_addr_default"
+    [ -n "$admin_addr" ] || admin_addr="$admin_addr_default"
+    [ -n "$admin_user" ] || admin_user="$admin_user_default"
+    [ -n "$admin_password" ] || admin_password="$admin_password_default"
+    [ -n "$http_addr" ] || http_addr='0.0.0.0:80'
+    [ -n "$https_addr" ] || https_addr='0.0.0.0:443'
+    [ -n "$tunnel_addr" ] || tunnel_addr="$tunnel_addr_default"
 
-admin_port="${admin_addr##*:}"
-http_port="${http_addr##*:}"
-https_port="${https_addr##*:}"
-tunnel_port="${tunnel_addr##*:}"
+    admin_port="${admin_addr##*:}"
+    http_port="${http_addr##*:}"
+    https_port="${https_addr##*:}"
+    tunnel_port="${tunnel_addr##*:}"
+fi
 
 # ── the ownership ───────────────────────────────────────────────────────────
 
@@ -674,62 +752,65 @@ install_unit() {
 service_ok=1
 
 if service_is_planned; then
-    log "Installing the systemd units into $systemd_dir"
-    install_unit "$work_dir/$unit_ngx_name" "$unit_ngx_name"
-    install_unit "$work_dir/$unit_tun_name" "$unit_tun_name"
+    log "Installing the systemd unit into $systemd_dir"
+    install_unit "$work_dir/$unit_name" "$unit_name"
 
     if ! systemctl daemon-reload; then
         warn "systemctl daemon-reload failed — systemd may not know the new unit"
         service_ok=0
     fi
 
-    # `enable --now` starts the unit — but a unit that is already
-    # running is left alone, and then the binary that was just
-    # installed would not be the one serving.  Restart it in that case,
-    # the way the Ansible role's restart handler does.
-    if systemctl is-active --quiet pangolin-ngx; then
-        was_active=1
-    else
-        was_active=0
-    fi
+    if [ "$want_ngx" -eq 1 ]; then
+        # `enable --now` starts the unit — but a unit that is already
+        # running is left alone, and then the binary that was just
+        # installed would not be the one serving.  Restart it in that
+        # case, the way the Ansible role's restart handler does.
+        if systemctl is-active --quiet pangolin-ngx; then
+            was_active=1
+        else
+            was_active=0
+        fi
 
-    # The tunnel node is installed but NOT started: the gateway rejects
-    # a tun whose (name, token) row does not exist yet, so starting it
-    # now would only produce a restart loop.
-    if ! systemctl enable --now pangolin-ngx; then
-        warn "systemctl could not start the gateway — check 'systemctl status pangolin-ngx'"
-        service_ok=0
-    elif [ "$was_active" -eq 1 ]; then
-        log "  the gateway was already running — restarting it with the new binary"
-        if ! systemctl restart pangolin-ngx; then
-            warn "systemctl could not restart the gateway — check 'systemctl status pangolin-ngx'"
+        if ! systemctl enable --now pangolin-ngx; then
+            warn "systemctl could not start the gateway — check 'systemctl status pangolin-ngx'"
             service_ok=0
-        fi
-    else
-        # The start job is only enqueued at this point, so the unit may
-        # not be up yet.  Give it a moment before the summary claims it
-        # is running.
-        waited=0
-        while [ "$waited" -lt 5 ]; do
-            if systemctl is-active --quiet pangolin-ngx; then
-                break
+        elif [ "$was_active" -eq 1 ]; then
+            log "  the gateway was already running — restarting it with the new binary"
+            if ! systemctl restart pangolin-ngx; then
+                warn "systemctl could not restart the gateway — check 'systemctl status pangolin-ngx'"
+                service_ok=0
             fi
-            waited=$((waited + 1))
-            sleep 1
-        done
-        if [ "$waited" -ge 5 ]; then
-            warn "the gateway did not come up — check 'systemctl status pangolin-ngx'"
-            service_ok=0
+        else
+            # The start job is only enqueued at this point, so the unit
+            # may not be up yet.  Give it a moment before the summary
+            # claims it is running.
+            waited=0
+            while [ "$waited" -lt 5 ]; do
+                if systemctl is-active --quiet pangolin-ngx; then
+                    break
+                fi
+                waited=$((waited + 1))
+                sleep 1
+            done
+            if [ "$waited" -ge 5 ]; then
+                warn "the gateway did not come up — check 'systemctl status pangolin-ngx'"
+                service_ok=0
+            fi
         fi
+        log "  systemctl enable --now pangolin-ngx"
+    else
+        # The tunnel node is installed but NOT started: the gateway
+        # rejects a tun whose (name, token) row does not exist yet, so
+        # starting it now would only produce a restart loop.
+        log "  installed $unit_tun_name — not enabled or started; configure tun.yml first"
     fi
-    log "  systemctl enable --now pangolin-ngx"
 else
     if [ "$no_service" = '1' ]; then
         log "PANGOLIN_NO_SERVICE=1 — no system user, no systemd unit, no systemctl call."
     elif [ "$os_name" != 'Linux' ]; then
-        log "macOS has no systemd — the gateway is not registered as a service."
+        log "macOS has no systemd — the component is not registered as a service."
     else
-        warn "systemctl was not found — the gateway was not registered as a service."
+        warn "systemctl was not found — the component was not registered as a service."
     fi
     print_manual_start
 fi
@@ -740,36 +821,49 @@ host_name=$(hostname -s 2>/dev/null || printf 'this-host')
 
 log ""
 log "--------------------------------------------------------------------------"
-if [ "$service_ok" -eq 1 ]; then
-    log "Pangolin $version installed."
+if [ "$want_ngx" -eq 1 ]; then
+    if [ "$service_ok" -eq 1 ]; then
+        log "Pangolin gateway (pangolin-ngx) $version installed."
+    else
+        log "Pangolin gateway (pangolin-ngx) $version installed — but the gateway is not running."
+        log "Check 'systemctl status pangolin-ngx' and 'journalctl -u pangolin-ngx'."
+    fi
+    log ""
+    log "  install directory : $install_dir"
+    log "  version           : $version"
+    log "  admin UI          : http://$host_name:$admin_port/  (bound to $admin_addr)"
+    log "  admin credentials : $admin_user / $admin_password"
+    log "  database          : $install_dir/pangolin.db"
+    log ""
+    log "  Ports to open:"
+    log "    TCP $http_port            HTTP"
+    log "    TCP $https_port           HTTPS"
+    log "    TCP+UDP $tunnel_port      tunnel (QUIC on UDP, WebSocket/TCP fallback)"
+    log ""
+    log "  The tunnel node (pangolin-tun) is a separate install for another host:"
+    log "    curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun"
+    log ""
+    print_admin_warning
 else
-    log "Pangolin $version installed — but the gateway is not running."
-    log "Check 'systemctl status pangolin-ngx' and 'journalctl -u pangolin-ngx'."
+    log "Pangolin tunnel node (pangolin-tun) $version installed."
+    log ""
+    log "  install directory : $install_dir"
+    log "  version           : $version"
+    log "  configuration     : $install_dir/tun.yml"
+    log ""
+    log "  The tunnel node is NOT running yet.  To connect it:"
+    log "    1. create its (name, token) row in the admin UI (Tunnels page) —"
+    log "       the gateway does not register tunnel nodes on its own"
+    log "    2. put the same values into an entry under 'gateways' in"
+    log "       $install_dir/tun.yml (server, token, name)"
+    if service_is_planned; then
+        log "    3. systemctl enable --now pangolin-tun"
+    else
+        log "    3. start pangolin-tun by hand"
+    fi
+    log ""
+    log "  On the gateway side open TCP+UDP 9001 for the tunnel."
 fi
-log ""
-log "  install directory : $install_dir"
-log "  version           : $version"
-log "  admin UI          : http://$host_name:$admin_port/  (bound to $admin_addr)"
-log "  admin credentials : $admin_user / $admin_password"
-log "  database          : $install_dir/pangolin.db"
-log ""
-log "  Ports to open:"
-log "    TCP $http_port            HTTP"
-log "    TCP $https_port           HTTPS"
-log "    TCP+UDP $tunnel_port      tunnel (QUIC on UDP, WebSocket/TCP fallback)"
-log ""
-log "  The tunnel node is NOT running yet.  To register one:"
-log "    1. create its (name, token) row in the admin UI (Tunnels page) —"
-log "       the gateway does not register tunnel nodes on its own"
-log "    2. put the same values into an entry under 'gateways' in"
-log "       $install_dir/tun.yml (server, token, name)"
-if service_is_planned; then
-    log "    3. systemctl enable --now pangolin-tun"
-else
-    log "    3. start pangolin-tun by hand"
-fi
-log ""
-print_admin_warning
 
 # A gateway that did not come up is a failed install: the files are in
 # place, but the operator asked for a running gateway.

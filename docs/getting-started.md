@@ -121,37 +121,42 @@ make start-ngx
 
 ### 一键安装
 
-一条命令装好网关（Linux x86_64 / arm64、macOS Apple Silicon / Intel）：
+一键安装脚本按组件安装（支持 Linux x86_64 / arm64 和 macOS Apple Silicon / Intel）。网关和隧道节点通常部署在不同机器上，脚本每次只安装你指定的那个组件：
 
 ```bash
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh
+# 网关
+curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+
+# 隧道节点
+curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
-脚本做的事，按顺序：
+脚本按以下顺序执行：
 
-1. 识别平台（`uname -s` / `uname -m`），映射到发布归档的后缀；
-2. 解析版本 —— 默认取**最新稳定版**（跟随 `releases/latest` 的跳转地址），`PANGOLIN_VERSION=v0.3.0` 可以钉死版本；
-3. 下载归档、`SHA256SUMS.txt` 和两个 systemd unit，**逐个校验摘要**；
-4. 校验通过之后才落盘：解包到 `/usr/local/pangolin`，二进制 `0755`、配置 `0600`，建 `certs/`、`logs/bots/`、`logs/referers/`；
-5. 改写 `ngx.yml` 里的五个生产配置（端口、管理密码、ACME 邮箱、日志级别）；
-6. Linux 上建 `pangolin` 系统用户、装 systemd unit、启动网关。
+1. 识别平台（`uname -s` / `uname -m`）和组件（`ngx` / `tun`），确定对应的发布归档；
+2. 解析版本：默认跟随 `releases/latest` 使用**最新稳定版**，也可以通过 `PANGOLIN_VERSION=v0.3.0` 固定版本；
+3. 下载归档、`SHA256SUMS.txt` 和所选组件的 systemd unit，并逐一校验 SHA-256 摘要；
+4. 校验通过后才写入磁盘：解包到 `/usr/local/pangolin`，只安装所选组件的二进制（权限 `0755`）和配置（权限 `0600`）；安装网关时还会创建 `certs/`、`logs/bots/` 和 `logs/referers/` 目录；
+5. 安装网关时会改写 `ngx.yml` 中的五项生产配置（端口、管理密码、ACME 邮箱、日志级别）；`tun.yml` 保持原样；
+6. 在 Linux 上创建 `pangolin` 系统用户并安装所选组件的 systemd unit：网关会被启用并启动；隧道节点安装后保持停止，等配置好 `(name, token)` 和 `tun.yml` 后再执行 `systemctl enable --now pangolin-tun`。
 
-摘要对不上就在**动文件系统之前**退出，安装目录一个字节都不会留下；重跑脚本是安全的 —— 已有的 `ngx.yml` / `tun.yml` 原样保留，已有的二进制和 systemd unit 先改名成 `.bak` 再换新的，已经在跑的网关会被重启（换上新二进制）。
+如果摘要校验失败，脚本会在**写入任何文件之前**退出，安装目录不会留下残留文件。重复执行也是安全的：已有的 `ngx.yml` / `tun.yml` 会保留，旧二进制和 systemd unit 会先改名为 `.bak` 再替换；正在运行的网关会自动重启并切换到新二进制。
 
-装完 `/usr/local/pangolin` 里就是能跑的网关：Linux 上 `pangolin-ngx` 已经作为 systemd 服务起来，监听 `80` / `443`；管理界面在 `http://<host>:9081/`（默认账号 `admin`、密码 `pangolin`）。
+安装网关后，`/usr/local/pangolin` 下就是可以直接运行的网关：Linux 上 `pangolin-ngx` 已作为 systemd 服务启动，监听 `80` / `443`；管理界面位于 `http://<host>:9081/`（默认账号 `admin`，默认密码 `pangolin`）。
 
-脚本的环境变量：
+脚本支持的参数与环境变量：
 
-| 变量 | 默认值 | 作用 |
+| 参数 / 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `PANGOLIN_VERSION` | 空（= 最新稳定版） | 钉死目标版本，`0.3.0` 和 `v0.3.0` 都认。只有**带打包配置（`ngx.yml`）和 systemd unit 的版本**能这样装 —— 更早的版本请按下面的手工步骤装 |
+| 第一个参数 / `PANGOLIN_COMPONENT` | 必填 | 要安装的组件：`ngx`（网关）或 `tun`（隧道节点）。推荐写成 `... \| sudo sh -s -- ngx`，也可以设置环境变量 `PANGOLIN_COMPONENT=tun` |
+| `PANGOLIN_VERSION` | 空（最新稳定版） | 固定要安装的版本，`0.3.0` 和 `v0.3.0` 均可。仅支持**包含打包配置（`ngx.yml` / `tun.yml`）和 systemd unit 的版本**；更早的版本请参考下方的手动安装 |
 | `PANGOLIN_INSTALL_DIR` | `/usr/local/pangolin` | 安装目录（必须是绝对路径） |
-| `PANGOLIN_BASE_URL` | `https://github.com/cnlangzi/pangolin/releases/download` | 下载基址 |
-| `PANGOLIN_LATEST_URL` | `https://github.com/cnlangzi/pangolin/releases/latest` | 最新版解析地址 |
-| `PANGOLIN_NO_SERVICE` | 未设置 | 设为 `1` 时跳过建用户、装 unit、`systemctl` 全套 |
-| `PANGOLIN_SYSTEMD_DIR` | `/etc/systemd/system` | unit 装到哪儿 |
+| `PANGOLIN_BASE_URL` | `https://github.com/cnlangzi/pangolin/releases/download` | 下载地址前缀 |
+| `PANGOLIN_LATEST_URL` | `https://github.com/cnlangzi/pangolin/releases/latest` | 最新版本的解析地址 |
+| `PANGOLIN_NO_SERVICE` | 未设置 | 设为 `1` 时跳过创建系统用户、安装 unit 以及所有 `systemctl` 调用 |
+| `PANGOLIN_SYSTEMD_DIR` | `/etc/systemd/system` | systemd unit 的安装目录 |
 
-macOS 上没有 systemd：脚本只落盘、改配置，然后打印启动命令；`80` / `443` 是特权端口，要么用 root 跑，要么把 `addr.http` / `addr.https` 改回 `8000` / `8443`。
+macOS 没有 systemd：脚本只写入文件（安装网关时会改写配置），然后输出所选组件的启动命令。`80` / `443` 是特权端口，请以 root 运行网关，或将 `addr.http` / `addr.https` 改回 `8000` / `8443`。
 
 ### 手动安装
 

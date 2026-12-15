@@ -150,56 +150,42 @@ real traffic.**
 
 ### One-line installation
 
-One command installs the gateway (Linux x86_64 / arm64, macOS Apple Silicon /
-Intel):
+The one-line installer installs one component at a time (Linux x86_64 / arm64 and macOS Apple Silicon / Intel). The gateway and the tunnel node normally run on different machines, so each invocation installs only the component you specify:
 
 ```bash
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh
+# gateway
+curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+
+# tunnel node
+curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
-What the script does, in order:
+The script works in this order:
 
-1. works out the platform (`uname -s` / `uname -m`) and maps it to the
-   release archive's suffix;
-2. resolves the version — the **latest stable release** by default (it
-   follows the redirect of `releases/latest`); `PANGOLIN_VERSION=v0.3.0`
-   pins one;
-3. downloads the archive, `SHA256SUMS.txt` and the two systemd units, and
-   **verifies every digest**;
-4. only then touches the filesystem: unpacks into `/usr/local/pangolin` with
-   the binaries `0755` and the configuration `0600`, and creates `certs/`,
-   `logs/bots/` and `logs/referers/`;
-5. rewrites the five production settings in `ngx.yml` (ports, admin
-   password, ACME address, log level);
-6. on Linux, creates the `pangolin` system user, installs the systemd units
-   and starts the gateway.
+1. Detects the platform (`uname -s` / `uname -m`) and component (`ngx` / `tun`), and selects the matching release archive.
+2. Resolves the version: the **latest stable release** by default (following the `releases/latest` redirect), or a specific version pinned with `PANGOLIN_VERSION=v0.3.0`.
+3. Downloads the archive, `SHA256SUMS.txt` and the selected component's systemd unit, and verifies every SHA-256 digest.
+4. Writes files only after verification succeeds: unpacks into `/usr/local/pangolin` and installs only the selected component's binary (`0755`) and configuration (`0600`); the gateway install also creates `certs/`, `logs/bots/` and `logs/referers/`.
+5. For the gateway, rewrites five production settings in `ngx.yml` (ports, admin password, ACME email and log level); `tun.yml` is left untouched.
+6. On Linux, creates the `pangolin` system user and installs the selected systemd unit: the gateway is enabled and started, while the tunnel node stays stopped until `(name, token)` and `tun.yml` are configured and you run `systemctl enable --now pangolin-tun`.
 
-A digest that does not match aborts **before anything is written** — the
-install directory stays empty, and running the script again is safe: an
-existing `ngx.yml` / `tun.yml` is kept as it is, an existing binary or
-systemd unit is renamed to `.bak` before it is replaced, and a gateway
-that is already running is restarted with the new binary.
+If a digest does not match, the script exits **before writing anything**, leaving no files in the install directory. Re-running is safe: existing `ngx.yml` / `tun.yml` files are preserved, existing binaries and systemd units are renamed to `.bak` before replacement, and a running gateway is restarted with the new binary.
 
-When it finishes, `/usr/local/pangolin` holds a gateway that runs: on Linux
-`pangolin-ngx` is already up as a systemd service, listening on `80` / `443`;
-the admin UI is at `http://<host>:9081/` (default user `admin`, password
-`pangolin`).
+After installing the gateway, `/usr/local/pangolin` contains a ready-to-run gateway: on Linux `pangolin-ngx` is running as a systemd service on ports `80` / `443`, and the admin UI is available at `http://<host>:9081/` (default user `admin`, default password `pangolin`).
 
-The script's environment variables:
+Arguments and environment variables:
 
-| Variable | Default | What it does |
+| Argument / variable | Default | Description |
 | --- | --- | --- |
-| `PANGOLIN_VERSION` | empty (the latest stable release) | Pins the version; `0.3.0` and `v0.3.0` both work. Only a release that **ships the packaged configuration (`ngx.yml`) and the systemd units** can be installed this way — install an older one by hand |
-| `PANGOLIN_INSTALL_DIR` | `/usr/local/pangolin` | Where the gateway is installed (must be an absolute path) |
-| `PANGOLIN_BASE_URL` | `https://github.com/cnlangzi/pangolin/releases/download` | The download base |
-| `PANGOLIN_LATEST_URL` | `https://github.com/cnlangzi/pangolin/releases/latest` | Where the latest version is resolved from |
-| `PANGOLIN_NO_SERVICE` | unset | `1` skips the user, the units and every `systemctl` call |
-| `PANGOLIN_SYSTEMD_DIR` | `/etc/systemd/system` | Where the units are installed |
+| first argument / `PANGOLIN_COMPONENT` | required | Component to install: `ngx` (gateway) or `tun` (tunnel node). The recommended form is `... \| sudo sh -s -- ngx`; `PANGOLIN_COMPONENT=tun` also works |
+| `PANGOLIN_VERSION` | empty (latest stable release) | Pins the version; `0.3.0` and `v0.3.0` both work. Only releases that **include the packaged configuration (`ngx.yml` / `tun.yml`) and systemd units** are supported; install older releases by hand |
+| `PANGOLIN_INSTALL_DIR` | `/usr/local/pangolin` | Where the component is installed (must be an absolute path) |
+| `PANGOLIN_BASE_URL` | `https://github.com/cnlangzi/pangolin/releases/download` | Base URL for downloads |
+| `PANGOLIN_LATEST_URL` | `https://github.com/cnlangzi/pangolin/releases/latest` | URL used to resolve the latest version |
+| `PANGOLIN_NO_SERVICE` | unset | Set to `1` to skip the system user, unit installation and all `systemctl` calls |
+| `PANGOLIN_SYSTEMD_DIR` | `/etc/systemd/system` | Where the systemd unit is installed |
 
-macOS has no systemd: the script installs the files, rewrites the
-configuration and prints the start command. Ports `80` / `443` are privileged
-there — run the gateway as root, or put `addr.http` / `addr.https` back to
-`8000` / `8443`.
+macOS has no systemd: the script only writes the files (rewriting the gateway configuration when installing `ngx`) and then prints the start command for the selected component. Ports `80` / `443` are privileged — run the gateway as root, or change `addr.http` / `addr.https` back to `8000` / `8443`.
 
 ### Install by hand
 
