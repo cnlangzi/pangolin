@@ -1,0 +1,32 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: Pangolin
+Label: Pangolin
+Suite: stable
+Codename: stable
+Version: 0.0.4
+Architectures: amd64 arm64
+Components: main
+Date: Tue, 15 Dec 2026 13:17:10 +0000
+SHA256:
+ 0a0ca10b735b3e8bb4fc2e44719ffcc40958007f3e3ce6f71e5c49f3e67bd2af 1191 main/binary-amd64/Packages
+ 7bccd86cf83c130727725013189b128d34407b98461f00bf7af02b9fc0f70a78 597 main/binary-amd64/Packages.gz
+ 719b559cc875f77eba98acb33c02c738b27c945fc8bcba4910a604b71742affa 1191 main/binary-arm64/Packages
+ dce5edfa72856f99621d0007f279c222b79b48a0266731f7c54d721bbc8af1a6 597 main/binary-arm64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEjyAzNsIBkKqwHUw2IYHYPWYQixgFAmshPdYACgkQIYHYPWYQ
+ixgyJQ/6Asmkf8PHyQ1Oio77QQ6PqnrBBzCSxG5XDmQhaiCEPp8nZ1Vh+w7sstOa
+mcUjfMtupcwMt9gGNECX4GwctC3xYyNHMJEQMCI0L+wfTpPf5pHq4yn2Je9L6foj
+q8SU7O0ontCjBB1J6TK/3Sb7KIVl3P2fJcSdFd1ms6w9hquao+QNZIrg/TO5ztc9
+52wcWmH5E/GZrZ2PnOdNU5AmkDbXBYIhd1VqHezZPTq7UH+Kw0kRyATzOyvkuw5e
+BVsIFAZVH6y+qQ+oxb6rneYFI4Xn1wBVPw179WUVP2oULmM4d0YpZiDJYgNi6ZhN
+alakE3UtJ7ZoP3mpYUxj+ZR9zImX9KmL4eAHF/NJqBqRy++rTRg9VlqZt9P1frwH
+dHssiD/0uRjk2Nxd042tcrm1chz8QeriMA1KvXAlsjrT+3l6Mp5tXYQ0Lb43yCz4
+Rji8A5yadiSswQr2sLn6Ux30w7pv86YXxbkwkPYV9QH5D1y7l0Z/y+BiEJEcn05G
+C3bhbOTqj97ciXbYoIQdD4DXZKaSrUSiAT0SdDCDAi++MEI+ZLXViF3PATcEaBUw
+kVCFx/evYPzszr9jSg3MZDgRA+k8Rnd7iBybBbuFlPdXxYWyIlK9H45X5+4mRMKC
+sZAVXkYWDfSVlOh4TfwT01kA4eOlRUKhdDkBjxJB9ugy9nrsHV8=
+=mdzt
+-----END PGP SIGNATURE-----

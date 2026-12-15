@@ -1,0 +1,32 @@
+Package: pangolin-ngx
+Version: 0.0.4-1
+Architecture: arm64
+Maintainer: Pangolin maintainers <noreply@github.com>
+Installed-Size: 28924
+Depends: libc6 (>= 2.34), ca-certificates
+Filename: pool/main/p/pangolin-ngx/pangolin-ngx_0.0.4-1_arm64.deb
+Size: 13946206
+MD5sum: 57df2dc4bb29ee942d300a263a9a5706
+SHA1: 4d2096869203c12dc5fc7cf0e80e7f3eff6b077f
+SHA256: 62196de0ba1ed723e9a66c36046b289975b630f82982849052c2af97517c1a9a
+Section: net
+Priority: optional
+Homepage: https://github.com/cnlangzi/pangolin
+Description: Pangolin gateway — reverse proxy with crawler logging, rate limiting and referral attribution
+
+Package: pangolin-tun
+Version: 0.0.4-1
+Architecture: arm64
+Maintainer: Pangolin maintainers <noreply@github.com>
+Installed-Size: 4803
+Depends: libc6 (>= 2.34), ca-certificates
+Filename: pool/main/p/pangolin-tun/pangolin-tun_0.0.4-1_arm64.deb
+Size: 2371954
+MD5sum: 36f4866c434e25138f836b22fe00f561
+SHA1: 217cc26714eb6819ea086606d2f79e8029035c6c
+SHA256: 341ef15e87a6985156c849544d0debbef7a875a6a0151510453af6f09c00974b
+Section: net
+Priority: optional
+Homepage: https://github.com/cnlangzi/pangolin
+Description: Pangolin tunnel node — connects customer traffic to a Pangolin gateway
+
