@@ -97,6 +97,17 @@ mod db_lock_guard;
 #[cfg(all(test, unix))]
 mod install_script;
 
+// The tailwindcss CLI the release builds the admin UI's CSS with
+// (issue #311).  Like the installer tests above, these drive the
+// repository's own `build/download-tailwindcss.sh` against a local
+// HTTP server that impersonates the tailwindcss release, and assert
+// on the release workflow that calls it.
+//
+// Unix-only: the assertions are about file modes, symlinks and about a
+// POSIX shell script.
+#[cfg(all(test, unix))]
+mod ui_tools;
+
 // Packaging regression tests (the deb/rpm packages and the apt/rpm
 // repository, issue #176).  Like the installer tests above, these
 // need neither the `integration` feature nor a real binary: they

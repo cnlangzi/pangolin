@@ -217,7 +217,9 @@ serve the cross link, while openssl-src builds for whichever
 `--target` is passed. The macOS build runs `make build-css`
 instead of the full `make build` (which accepts neither `--features`
 nor `--target`), so the binary still embeds the minified
-`assets/app.css`.
+`assets/app.css`. The tailwindcss CLI that builds that CSS is
+fetched and verified by a step of its own, before it — see
+[The tailwindcss CLI](#the-tailwindcss-cli).
 
 Both Windows archives hold `pangolin-tun.exe` only and are built on
 `windows-latest`: amd64 natively, arm64 as a
@@ -249,6 +251,77 @@ uses `cargo build`, not `cargo check`: under a cross `--target`,
 (ring, rusqlite's bundled sqlite, the vendored OpenSSL) would slip
 through to release day.
 
+## The tailwindcss CLI
+
+The admin UI's CSS is built by the tailwindcss CLI, and the result
+(`assets/app.css`) is embedded in the published binary — so the CLI is
+a **build input**, not a convenience. The release workflow therefore
+fetches it itself, from the official tailwindcss release, and verifies
+it against the `sha256sums.txt` that release publishes before it is
+used:
+
+```sh
+build/download-tailwindcss.sh
+```
+
+The script is a step of its own in the `build` and in the `build-mac`
+job, and it runs before the CSS is built. Both platforms build the
+CSS, and both have to build it from a verified copy of the same
+release. The download is not left to `make`, because only the script
+verifies what it fetched — and on macOS there is nothing to fall back
+on: the runner's GNU Make 3.81 joins the `Makefile`'s
+backslash-continued download recipe into a single line, and the `#`
+comments inside that recipe turn the rest of it into a comment, so the
+recipe succeeds without downloading anything and `bin/tailwindcss` is
+never created.
+
+What the script does:
+
+- works out the platform (`macos-arm64`, `macos-x64`, `linux-arm64`,
+  `linux-x64`) and downloads that platform's CLI and the release's
+  `sha256sums.txt`;
+- computes the SHA-256 of the download and compares it with the entry
+  the checksum file records for that platform — **nothing is installed
+  before the two agree**, so a failed download leaves no half-installed
+  CLI behind and the step can simply be run again;
+- installs the CLI into the tier-1 UI cache
+  (`${PANGOLIN_UI_CACHE:-$HOME/.cache/pangolin-ui-tools}`) under the
+  name `tailwindcss-v<version>-<platform>` and links it into
+  `bin/tailwindcss`.
+
+That cache name is the one the `Makefile`'s `download-ui-tools` recipe
+looks for, so the Linux build — whose `make build` reaches
+`download-ui-tools` — finds the file the script just verified and
+skips its own download. The macOS build uses the `bin/tailwindcss`
+link the script left behind. Both platforms produce their CSS from the
+same verified file.
+
+The one thing that would break that is a `tailwindcss` already on the
+runner's `PATH`: the recipe prefers it over the cache, and the
+published binary would then be built with an unverified CLI. The
+hosted runners carry none, so the verified file is the one that is
+used.
+
+The rules the script obeys:
+
+- **The official release, and nothing else.** The CLI comes from
+  `https://github.com/tailwindlabs/tailwindcss/releases/download` and
+  is checked against the `sha256sums.txt` of that same release. A
+  third-party mirror cannot be verified this way.
+- **POSIX `sh`, not bash.** macOS ships bash 3.2 and Linux bash 5.x,
+  and a bashism breaks the script on one of the two platforms it exists
+  to serve. `sh -n build/download-tailwindcss.sh` has to pass, and
+  `[[`, `source`, arrays, `${var,,}`, `$RANDOM`, `mapfile` and
+  `readarray` must not appear in it. The regression test enforces this.
+- **The version is pinned twice.** The script carries the version it
+  downloads and the `Makefile` carries the version its own recipe
+  downloads; a test pins the two together, so a version bump has to
+  change both.
+
+The script needs nothing the runners do not ship (`curl`,
+`shasum`/`sha256sum`, `awk`, `ln` and the other coreutils) and writes
+only into the cache directory and the link directory.
+
 ## What the workflow does
 
 | Stage | Detail |
@@ -256,7 +329,7 @@ through to release day.
 | Assert | The tag must match `v<semver>`, and the version must be one cargo can parse — `v1.2.3-01` (a numeric pre-release identifier with a leading zero) is rejected here rather than in the build. A tag that does not fails the job before anything is compiled. |
 | Assert | The tagged commit must be an ancestor of `origin/main`. |
 | Set | The tag's version is written into `[workspace.package].version` in `Cargo.toml` — the table-scoped rewrite touches that one line and nothing else. The workflow reads the value back and fails if it is not the tag's version. This happens *after* the cargo cache step, so the cache key is computed from the unmodified manifest and stays identical across releases. |
-| Build | Three jobs, one per build shape, each with its own matrix. `build` (linux/amd64, linux/arm64) runs `make build` on the runner (native deps: `cmake`, `libssl-dev`, `pkg-config`). `build-mac` (macos/arm64, macos/x64) runs `make build-css` plus `cargo build --release -p ngx -p tun --features openssl/vendored`. `build-tun` (windows/amd64, windows/arm64) runs `cargo build --release -p tun`. All three regenerate or embed the minified `assets/app.css` that rust-embed snapshots into the binary, so the admin UI is styled — except the Windows build, whose tun binary serves no UI. |
+| Build | Three jobs, one per build shape, each with its own matrix. `build` (linux/amd64, linux/arm64) runs `make build` on the runner (native deps: `cmake`, `libssl-dev`, `pkg-config`). `build-mac` (macos/arm64, macos/x64) runs `make build-css` plus `cargo build --release -p ngx -p tun --features openssl/vendored`. `build-tun` (windows/amd64, windows/arm64) runs `cargo build --release -p tun`. The two jobs that build the admin UI's CSS fetch the tailwindcss CLI first, from the official release and verified against its checksum file — see [The tailwindcss CLI](#the-tailwindcss-cli). All three regenerate or embed the minified `assets/app.css` that rust-embed snapshots into the binary, so the admin UI is styled — except the Windows build, whose tun binary serves no UI. |
 | Assert | `--version` must report the tagged version on every binary the runner can execute — both Linux entries and macOS arm64 natively, macOS x64 under Rosetta 2, Windows amd64. A mismatched binary fails the job and is never uploaded. |
 | Package | One job per Linux architecture, on the runner of that architecture. It unpacks the binaries, measures the glibc floor, renders the nfpm configuration and builds the four packages of that architecture (a `.deb` and an `.rpm` for each of the two packages). nfpm names the files itself, so the name and the architecture inside the package cannot drift apart. Read-only permissions. |
 | Publish | The publishing job checks the repository out (it needs the installer and the two systemd units), copies them next to the archives, and attaches the six archives, the eight packages, `install.sh`, the two units and `SHA256SUMS.txt` to the GitHub Release of the tag, with GitHub-generated release notes (there is no `CHANGELOG.md` in the repository). |
