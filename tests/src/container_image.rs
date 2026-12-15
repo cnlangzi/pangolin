@@ -685,19 +685,182 @@ fn write_stub(path: &Path, body: &str) {
 /// workflow tries to flip the package to public and only warns when
 /// it cannot: a permission problem must not turn the whole release
 /// red, and the images are pushed either way.
+///
+/// The step is driven here, with a stubbed `curl`, the way Actions
+/// runs it: `bash -e`, with the script's own `set -uo pipefail`.  An
+/// API that cannot be read — a 404, a 403, a payload without a
+/// `visibility` field — has to end in a warning and a zero exit code,
+/// not in a step that kills the release.
 #[test]
 fn the_ghcr_packages_are_made_public_with_a_warning_only() {
     let workflow = read_repo_file(".github/workflows/release.yml");
-    let manifest = job(&workflow, "docker-manifest");
+    let script = step_script(&workflow, "Make the packages public");
+
+    // The API cannot be read: the payload has no `visibility` field,
+    // which is what a 404 or a 403 looks like.
+    let run = run_visibility_step(&script, "{\"message\":\"Not Found\"}");
 
     assert!(
-        manifest.contains("\"visibility\":\"public\""),
-        "the manifest job must ask for the packages to become public: {manifest}"
+        run.output.status.success(),
+        "a package whose visibility cannot be read must only warn, but the step failed:\n{}{}",
+        String::from_utf8_lossy(&run.output.stdout),
+        String::from_utf8_lossy(&run.output.stderr)
     );
+
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
     assert!(
-        manifest.contains("::warning::"),
-        "a package that stays private must only produce a warning: {manifest}"
+        stdout.contains("::warning::"),
+        "the step must warn about the package it could not make public: {stdout}"
     );
+    for image in IMAGES {
+        assert!(
+            stdout.contains(image),
+            "the warning must name the package {image}: {stdout}"
+        );
+    }
+}
+
+/// The GHCR packages are flipped to public when the API answers.
+///
+/// The warning path must not become the *only* path: a package that
+/// is private and can be flipped has to be flipped, and the step has
+/// to say that it did.
+#[test]
+fn the_ghcr_packages_are_flipped_to_public_when_the_api_answers() {
+    let workflow = read_repo_file(".github/workflows/release.yml");
+    let script = step_script(&workflow, "Make the packages public");
+
+    let run = run_visibility_step(&script, "{\"visibility\":\"private\"}");
+
+    assert!(
+        run.output.status.success(),
+        "the step must succeed when the API answers:\n{}{}",
+        String::from_utf8_lossy(&run.output.stdout),
+        String::from_utf8_lossy(&run.output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    for image in IMAGES {
+        assert!(
+            stdout.contains(&format!("{image} is public")),
+            "the step must report that it made {image} public: {stdout}"
+        );
+
+        // Exactly one PATCH per package, to the package's own
+        // endpoint, asking for the visibility the API expects.
+        let patches: Vec<&String> = run
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("PATCH") && call.contains(image))
+            .collect();
+        assert_eq!(
+            patches.len(),
+            1,
+            "the step must flip {image} exactly once: {patches:?}"
+        );
+        assert!(
+            patches[0].contains("{\"visibility\":\"public\"}"),
+            "the PATCH must ask for the package to become public: {patches:?}"
+        );
+        assert!(
+            patches[0].contains(&format!(
+                "https://api.github.com/orgs/{OWNER}/packages/container/{image}"
+            )),
+            "the PATCH must go to the package's endpoint: {patches:?}"
+        );
+    }
+}
+
+/// A stub of `curl` that answers like the GitHub packages API.
+///
+/// A `GET` returns the payload the test wrote; a `PATCH` flips the
+/// package it was asked about, and the `GET`s after it report *that*
+/// package as public — the visibility is per package, not per
+/// registry.  Every call is recorded, so the test can assert on the
+/// requests the step made.
+const CURL_STUB: &str = r#"#!/bin/sh
+method=GET
+body=""
+endpoint=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -X) method="$2"; shift 2 ;;
+    -d) body="$2"; shift 2 ;;
+    -H) shift 2 ;;
+    -*) shift ;;
+    *) endpoint="$1"; shift ;;
+  esac
+done
+printf '%s\t%s\t%s\n' "$method" "$endpoint" "$body" >> "$CURL_LOG"
+package=${endpoint##*/}
+if [ "$method" = "PATCH" ]; then
+  : > "$CURL_MARKER/$package"
+  printf '{"visibility":"public"}\n'
+  exit 0
+fi
+if [ -f "$CURL_MARKER/$package" ]; then
+  printf '{"visibility":"public"}\n'
+else
+  cat "$CURL_PAYLOAD"
+fi
+"#;
+
+/// What the visibility step did.
+struct VisibilityRun {
+    /// The step's own output.
+    output: Output,
+    /// The calls the stubbed `curl` received, one per line:
+    /// the method, the endpoint and the request body.
+    calls: Vec<String>,
+}
+
+/// Run the workflow's "Make the packages public" step with a stubbed
+/// `curl`.
+///
+/// The step is the workflow's own shell, run the way the runner runs
+/// it: `bash -e`, with the script's own `set -uo pipefail`.  Nothing
+/// else is stubbed — the extraction of the visibility, the PATCH and
+/// the decision to warn are the workflow's.
+fn run_visibility_step(script: &str, payload: &str) -> VisibilityRun {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let work = dir.path().join("work");
+    let stub_dir = work.join("stub");
+    fs::create_dir_all(&stub_dir).expect("the stub directory");
+
+    let log = work.join("curl.log");
+    let marker = work.join("curl.patched");
+    let body = work.join("curl.payload");
+    fs::create_dir_all(&marker).expect("the marker directory");
+    fs::write(&body, payload).expect("the payload the stub answers with");
+    write_stub(&stub_dir.join("curl"), CURL_STUB);
+
+    // The stubs come first on PATH, so the step finds them instead
+    // of the host's tools.
+    let path = format!(
+        "{}:{}",
+        stub_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(host_tool("bash").expect("bash"))
+        .arg("-e")
+        .arg("-c")
+        .arg(script)
+        .current_dir(&work)
+        .env("PATH", path)
+        .env("GH_TOKEN", "a-token")
+        .env("IMAGE_OWNER", OWNER)
+        .env("CURL_LOG", &log)
+        .env("CURL_MARKER", &marker)
+        .env("CURL_PAYLOAD", &body)
+        .output()
+        .expect("run the visibility step");
+
+    let calls = fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.to_string())
+        .collect();
+    VisibilityRun { output, calls }
 }
 
 /// The GitHub Release names the two container images.
