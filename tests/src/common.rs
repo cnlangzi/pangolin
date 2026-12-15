@@ -7,9 +7,18 @@
 //! message cannot leave one module silently stale — and so a member
 //! list is derived from the manifest instead of written out by hand
 //! in three places.
+//!
+//! The fake release server below is shared the same way: the installer
+//! (issue #175) and the tailwindcss CLI download (issue #311) both
+//! drive a repository script against a local HTTP server that
+//! impersonates a GitHub Release, and the two must not drift apart.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 /// The repository root — the parent of the `tests/` crate.
 pub fn repo_root() -> PathBuf {
@@ -109,4 +118,96 @@ pub fn dependency_tables<'a>(value: &'a toml::Value, out: &mut Vec<&'a toml::Val
         }
         dependency_tables(child, out);
     }
+}
+
+// ── the fake release server ─────────────────────────────────────────────────
+
+/// What the fake server answers with.
+pub enum Reply {
+    Body(Vec<u8>),
+    Redirect(String),
+    NotFound,
+}
+
+/// The answer for one request path.
+pub type Handler = Box<dyn Fn(&str) -> Reply + Send + Sync>;
+
+/// A one-thread HTTP server that answers with `handler` and records
+/// every path it was asked for.
+///
+/// The paths are the interesting part: the installer asks for exactly
+/// one archive, one checksum file and two units, and the *names* of
+/// those requests are what the platform and the version tests assert
+/// on.
+pub fn spawn_server(handler: Handler) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the fake release");
+    let addr = listener.local_addr().expect("the fake release's address");
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else { continue };
+            let Ok(clone) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(clone);
+
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            // Drain the headers — the answer does not depend on them,
+            // but the client waits for the request to be complete.
+            loop {
+                let mut header = String::new();
+                match reader.read_line(&mut header) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if header.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            let path = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            recorded.lock().expect("the request log").push(path.clone());
+
+            let head_and_body = match handler(&path) {
+                Reply::Body(body) => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let mut out = head.into_bytes();
+                    out.extend_from_slice(&body);
+                    out
+                }
+                Reply::Redirect(location) => format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    location
+                )
+                .into_bytes(),
+                Reply::NotFound => {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                }
+            };
+            let _ = stream.write_all(&head_and_body);
+            let _ = stream.flush();
+        }
+    });
+
+    (format!("http://{addr}"), requests)
+}
+
+/// The paths the fake release was asked for.
+pub fn requested_paths(requests: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    requests.lock().expect("the request log").clone()
 }

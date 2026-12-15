@@ -239,6 +239,19 @@ jobs:
           fi
           echo "[workspace.package].version is now $workspace_version"
 
+      - name: Download and verify the tailwindcss CLI
+        # The admin UI's CSS is built by the tailwindcss CLI and the
+        # result is embedded in the binary, so the CLI is a build
+        # input: it comes from the official tailwindcss release and is
+        # verified against the `sha256sums.txt` that release
+        # publishes before it is used.
+        #
+        # The script installs it into the tier-1 UI cache under the
+        # name `download-ui-tools` looks for, so the `make build`
+        # below reuses the file that was just verified instead of
+        # downloading an unverified one of its own.
+        run: build/download-tailwindcss.sh
+
       - name: make build
         run: make build
 
@@ -498,6 +511,16 @@ jobs:
             exit 1
           fi
           echo "[workspace.package].version is now $workspace_version"
+
+      - name: Download and verify the tailwindcss CLI
+        # The same contract as the `build` job: the CLI comes from the
+        # official tailwindcss release and is verified against the
+        # release's own `sha256sums.txt` before it is used.
+        #
+        # The script links it into `bin/tailwindcss`, which is where
+        # the `make build-css` below expects it — so both platforms
+        # build their CSS from a verified copy of the same release.
+        run: build/download-tailwindcss.sh
 
       - name: make build-css
         # The CSS half of `make build`: regenerates the minified
