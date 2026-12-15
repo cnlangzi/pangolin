@@ -247,25 +247,14 @@ download-ui-tools:
 	@# behind. Clear it so the next run starts clean (and so a
 	@# `git status` of `./bin/` doesn't show surprise half-files).
 	@rm -f bin/tailwindcss.tmp bin/esbuild.tmp
-	@# (All comments live BEFORE the multi-line shell block. A `#`
-	@# inside the block is not portable: the continued lines reach
-	@# the shell as one command, and where such a comment ends is
-	@# the shell's own decision — a shell that ends it at the end of
-	@# the joined command lets the `#` swallow the rest of the
-	@# block, and the download becomes a silent no-op. A `#` line
-	@# without a trailing `\` splits the block into separate shell
-	@# invocations instead, which loses the shell variables the
-	@# block shares. Platform detection / cache / symlink all share
-	@# one shell, so the variables set here are visible below.)
-	@# Tier 1a — the `command -v tailwindcss` / `command -v esbuild`
-	@# probes below: PATH first. If a tailwindcss / esbuild binary is
-	@# already on $$PATH (e.g. installed globally via npm or copied
-	@# to /usr/local/bin by the operator), use it directly and skip
-	@# the download + system cache entirely. Zero bandwidth, zero
-	@# disk. The operator can force a fresh download with `make
-	@# purge-ui-cache` followed by `make download-ui-tools` if their
-	@# PATH version drifts out of sync with the pinned
-	@# $(TAILWIND_VERSION) / $(ESBUILD_VERSION).
+	@# (All comments live BEFORE the multi-line shell block — a `#`
+	@# inside it is not portable, and the shell decides where it
+	@# ends. Platform detection / cache / symlink share one shell,
+	@# so the variables set here are visible below — see
+	@# docs/development.md#the-ui-tool-cache.)
+	@# Tier 1a — the `command -v` probes below: PATH first, so a
+	@# tool that is already installed is used as it is. See
+	@# docs/development.md#the-ui-tool-cache.
 	@OS=$$(uname -s | tr '[:upper:]' '[:lower:]'); \
 	ARCH=$$(uname -m); \
 	if [ "$$OS" = "darwin" ]; then \

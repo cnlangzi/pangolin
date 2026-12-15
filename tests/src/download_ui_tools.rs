@@ -111,14 +111,36 @@ fn comment_of(line: &str) -> Option<&str> {
     body.strip_prefix('#')
 }
 
+/// Every continued block of the whole Makefile.
+///
+/// A recipe is a run of tab-prefixed lines, and a run that ends in a
+/// `\` is continued — the shell receives the whole run as one
+/// command.
+fn makefile_blocks(makefile: &str) -> Vec<Vec<(usize, &str)>> {
+    let mut blocks = Vec::new();
+    let mut recipe: Vec<(usize, &str)> = Vec::new();
+
+    for (number, line) in makefile.lines().enumerate() {
+        if line.starts_with('\t') {
+            recipe.push((number + 1, line));
+            continue;
+        }
+        blocks.extend(continued_blocks(&recipe));
+        recipe.clear();
+    }
+    blocks.extend(continued_blocks(&recipe));
+
+    blocks
+}
+
 /// The recipe may not carry a comment inside its continued block.
 ///
 /// A one-line recipe is a shell invocation of its own, so a `#` there
 /// comments out that one command and nothing else.  A continued block
 /// is a different matter: the lines reach the shell as one command,
-/// and the shell decides where the comment ends — a shell that joins
-/// the lines before it parses them lets the `#` swallow the rest of
-/// the block, and the download becomes a silent no-op.  A `#` line
+/// and the shell decides where the comment ends — a shell that ends
+/// it at the end of the joined command lets the `#` swallow the rest
+/// of the block, and the download becomes a silent no-op.  A `#` line
 /// without a trailing `\` splits the block into separate shell
 /// invocations instead, which loses the shell variables the block
 /// shares.
@@ -143,10 +165,40 @@ fn download_ui_tools_recipe_has_no_comment_inside_a_continued_block() {
                 comment_of(line).is_none(),
                 "the `download-ui-tools` recipe must not carry a `#` comment inside a \
                  continued block (Makefile line {number}: {line:?}) — the continued \
-                 lines reach the shell as one command, and a shell that joins them \
-                 before it parses them lets the `#` swallow the rest of the block, \
-                 which turns the download into a silent no-op. Keep the comments \
-                 before the block."
+                 lines reach the shell as one command, and a shell that ends the \
+                 comment at the end of the joined command lets the `#` swallow the \
+                 rest of the block, which turns the download into a silent no-op. \
+                 Keep the comments before the block."
+            );
+        }
+    }
+}
+
+/// The rule holds for every recipe of the Makefile, not only for the
+/// one this issue is about.
+///
+/// The hazard is the same everywhere: a comment inside a continued
+/// block makes the block's fate depend on the shell that runs it, and
+/// a recipe that silently does nothing is worse than one that fails.
+/// So the pin is on the file, not on the recipe — see
+/// `docs/development.md#the-ui-tool-cache`.
+#[test]
+fn makefile_recipes_have_no_comment_inside_a_continued_block() {
+    let makefile = read_repo_file("Makefile");
+
+    for block in makefile_blocks(&makefile) {
+        if block.len() < 2 {
+            continue;
+        }
+        for (number, line) in &block {
+            assert!(
+                comment_of(line).is_none(),
+                "no recipe of the Makefile may carry a `#` comment inside a continued \
+                 block (Makefile line {number}: {line:?}) — the continued lines reach \
+                 the shell as one command, and a shell that ends the comment at the \
+                 end of the joined command lets the `#` swallow the rest of the \
+                 block, which turns the recipe into a silent no-op. Keep the \
+                 comments before the block."
             );
         }
     }
