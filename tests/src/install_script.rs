@@ -1279,7 +1279,10 @@ fn install_script_sets_the_installed_permissions() {
         let sandbox = Sandbox::new();
         let output = sandbox.run(
             &release.base_url,
-            &[("PANGOLIN_VERSION", "v1.2.3"), ("PANGOLIN_COMPONENT", component)],
+            &[
+                ("PANGOLIN_VERSION", "v1.2.3"),
+                ("PANGOLIN_COMPONENT", component),
+            ],
         );
         assert!(
             output.status.success(),
@@ -1498,7 +1501,10 @@ fn install_script_installs_tun_yml_untouched() {
     let sandbox = Sandbox::new();
     let output = sandbox.run(
         &release.base_url,
-        &[("PANGOLIN_VERSION", "v1.2.3"), ("PANGOLIN_COMPONENT", "tun")],
+        &[
+            ("PANGOLIN_VERSION", "v1.2.3"),
+            ("PANGOLIN_COMPONENT", "tun"),
+        ],
     );
     assert!(
         output.status.success(),
@@ -1562,7 +1568,11 @@ fn install_script_starts_the_gateway_and_not_the_tunnel_node() {
     // separate component for another host.
     let path = sandbox.systemd_dir.join("pangolin-ngx.service");
     assert!(path.is_file(), "pangolin-ngx.service must be installed");
-    assert_eq!(mode_of(&path), 0o644, "pangolin-ngx.service must be installed 0644");
+    assert_eq!(
+        mode_of(&path),
+        0o644,
+        "pangolin-ngx.service must be installed 0644"
+    );
     assert!(
         !sandbox.systemd_dir.join("pangolin-tun.service").exists(),
         "the gateway install must not install the tunnel node's unit"
@@ -1622,7 +1632,10 @@ fn install_script_rejects_an_unknown_component() {
     let sandbox = Sandbox::new();
     let output = sandbox.run(
         &release.base_url,
-        &[("PANGOLIN_VERSION", "v1.2.3"), ("PANGOLIN_COMPONENT", "both")],
+        &[
+            ("PANGOLIN_VERSION", "v1.2.3"),
+            ("PANGOLIN_COMPONENT", "both"),
+        ],
     );
     assert!(
         !output.status.success(),
@@ -1649,7 +1662,10 @@ fn install_script_tun_component_installs_only_the_tunnel_node() {
     let sandbox = Sandbox::new();
     let output = sandbox.run(
         &release.base_url,
-        &[("PANGOLIN_VERSION", "v1.2.3"), ("PANGOLIN_COMPONENT", "tun")],
+        &[
+            ("PANGOLIN_VERSION", "v1.2.3"),
+            ("PANGOLIN_COMPONENT", "tun"),
+        ],
     );
     assert!(
         output.status.success(),
@@ -1669,7 +1685,11 @@ fn install_script_tun_component_installs_only_the_tunnel_node() {
 
     let tun_unit = sandbox.systemd_dir.join("pangolin-tun.service");
     assert!(tun_unit.is_file(), "pangolin-tun.service must be installed");
-    assert_eq!(mode_of(&tun_unit), 0o644, "pangolin-tun.service must be installed 0644");
+    assert_eq!(
+        mode_of(&tun_unit),
+        0o644,
+        "pangolin-tun.service must be installed 0644"
+    );
     assert!(
         !sandbox.systemd_dir.join("pangolin-ngx.service").exists(),
         "the tun install must not install the gateway unit"
@@ -1736,7 +1756,10 @@ fn install_script_accepts_the_component_as_an_argument() {
     let output = sandbox.run_args(
         &release.base_url,
         &["tun"],
-        &[("PANGOLIN_VERSION", "v1.2.3"), ("PANGOLIN_COMPONENT", "ngx")],
+        &[
+            ("PANGOLIN_VERSION", "v1.2.3"),
+            ("PANGOLIN_COMPONENT", "ngx"),
+        ],
     );
     assert!(
         !output.status.success(),
@@ -2382,7 +2405,10 @@ fn the_release_units_are_the_repository_files() {
         let sandbox = Sandbox::new();
         let output = sandbox.run(
             &release.base_url,
-            &[("PANGOLIN_VERSION", "v1.2.3"), ("PANGOLIN_COMPONENT", component)],
+            &[
+                ("PANGOLIN_VERSION", "v1.2.3"),
+                ("PANGOLIN_COMPONENT", component),
+            ],
         );
         assert!(
             output.status.success(),
