@@ -107,12 +107,12 @@ gpg --show-keys --with-fingerprint /etc/apt/keyrings/pangolin-archive-keyring.gp
 ```
 
 ```
-pub   rsa4096 2026-11-19 [SC]
-      F8D8 67A0 2599 91A2 6F7F  1CDD 5ECD F720 553C 84DF
+pub   rsa4096 2026-12-15 [SC]
+      8F20 3336 C201 90AA B01D  4C36 2181 D83D 6610 8B18
 uid                      Pangolin Archive Key <noreply@github.com>
 ```
 
-**指纹：`F8D867A0259991A26F7F1CDD5ECDF720553C84DF`**
+**指纹：`8F203336C20190AAB01D4C362181D83D66108B18`**
 
 这把钥匙只用来签 apt / rpm 的仓库元数据，跟任何个人钥匙没有关系，也不签发布归档。轮换流程见 [release 流程](./release.md#包与仓库)。
 
