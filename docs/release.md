@@ -268,12 +268,12 @@ The script is a step of its own in the `build` and in the `build-mac`
 job, and it runs before the CSS is built. Both platforms build the
 CSS, and both have to build it from a verified copy of the same
 release. The download is not left to `make`, because only the script
-verifies what it fetched — and on macOS there is nothing to fall back
-on: the runner's GNU Make 3.81 joins the `Makefile`'s
-backslash-continued download recipe into a single line, and the `#`
-comments inside that recipe turn the rest of it into a comment, so the
-recipe succeeds without downloading anything and `bin/tailwindcss` is
-never created.
+verifies what it fetched — and the release does not fall back on the
+`Makefile`'s own `download-ui-tools` recipe: that recipe is one
+backslash-continued shell block, and a `#` comment inside such a
+block is not portable across shells (see
+[The UI tool cache](./development.md#the-ui-tool-cache)). Both
+platforms have to build the CSS from the same verified file.
 
 What the script does:
 

@@ -247,12 +247,25 @@ download-ui-tools:
 	@# behind. Clear it so the next run starts clean (and so a
 	@# `git status` of `./bin/` doesn't show surprise half-files).
 	@rm -f bin/tailwindcss.tmp bin/esbuild.tmp
-	@# (All comments live BEFORE the multi-line shell block —
-	@# in-recipe `#` comments without a trailing `\` consume the
-	@# previous line's `\` continuation and split the block
-	@# across separate shell invocations, losing shell variables.
-	@# Platform detection / cache / symlink blocks all share one
-	@# shell so the variables set here are visible below.)
+	@# (All comments live BEFORE the multi-line shell block. A `#`
+	@# inside the block is not portable: the continued lines reach
+	@# the shell as one command, and where such a comment ends is
+	@# the shell's own decision — a shell that ends it at the end of
+	@# the joined command lets the `#` swallow the rest of the
+	@# block, and the download becomes a silent no-op. A `#` line
+	@# without a trailing `\` splits the block into separate shell
+	@# invocations instead, which loses the shell variables the
+	@# block shares. Platform detection / cache / symlink all share
+	@# one shell, so the variables set here are visible below.)
+	@# Tier 1a — the `command -v tailwindcss` / `command -v esbuild`
+	@# probes below: PATH first. If a tailwindcss / esbuild binary is
+	@# already on $$PATH (e.g. installed globally via npm or copied
+	@# to /usr/local/bin by the operator), use it directly and skip
+	@# the download + system cache entirely. Zero bandwidth, zero
+	@# disk. The operator can force a fresh download with `make
+	@# purge-ui-cache` followed by `make download-ui-tools` if their
+	@# PATH version drifts out of sync with the pinned
+	@# $(TAILWIND_VERSION) / $(ESBUILD_VERSION).
 	@OS=$$(uname -s | tr '[:upper:]' '[:lower:]'); \
 	ARCH=$$(uname -m); \
 	if [ "$$OS" = "darwin" ]; then \
@@ -278,14 +291,6 @@ download-ui-tools:
 	TAILWIND_CACHE="$(PANGOLIN_UI_CACHE)/tailwindcss-v$(TAILWIND_VERSION)-$$TAILWIND_PLATFORM"; \
 	ESBUILD_CACHE="$(PANGOLIN_UI_CACHE)/esbuild-v$(ESBUILD_VERSION)-$${ESBUILD_PACKAGE#@esbuild/}"; \
 	mkdir -p "$(PANGOLIN_UI_CACHE)"; \
-	# Tier 1a: PATH first. If a tailwindcss / esbuild binary is \
-	# already on $PATH (e.g. installed globally via npm or \
-	# copied to /usr/local/bin by the operator), use it directly \
-	# and skip the download + system cache entirely. Zero \
-	# bandwidth, zero disk. The operator can force a fresh \
-	# download with `make purge-ui-cache` followed by \
-	# `make download-ui-tools` if their PATH version drifts out \
-	# of sync with the pinned $(TAILWIND_VERSION) / $(ESBUILD_VERSION). \
 	TAILWIND_PATH=$$(command -v tailwindcss 2>/dev/null || true); \
 	if [ -x "$$TAILWIND_PATH" ]; then \
 		TAILWIND_BIN="$$TAILWIND_PATH"; \

@@ -108,6 +108,18 @@ mod install_script;
 #[cfg(all(test, unix))]
 mod ui_tools;
 
+// The `download-ui-tools` recipe of the Makefile (issue #312).  Like
+// the installer tests above, these drive the repository's own
+// `Makefile` — with a stubbed `curl`, so nothing is downloaded — and
+// assert that the recipe carries no comment inside its continued
+// block: a `#` there is not portable across the shells that run it,
+// and it turns the download into a silent no-op.
+//
+// Unix-only: the assertions are about symlinks and about a POSIX
+// shell.
+#[cfg(all(test, unix))]
+mod download_ui_tools;
+
 // Packaging regression tests (the deb/rpm packages and the apt/rpm
 // repository, issue #176).  Like the installer tests above, these
 // need neither the `integration` feature nor a real binary: they
