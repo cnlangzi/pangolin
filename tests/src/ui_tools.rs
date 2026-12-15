@@ -143,6 +143,20 @@ case "$1" in
 esac
 "#;
 
+/// Where one run of the script reads and writes.
+struct Layout {
+    /// The script to run.
+    script: PathBuf,
+    /// The working directory of the run — a relative cache path is
+    /// resolved against it.
+    cwd: PathBuf,
+    /// The tier-1 UI cache the script installs into.
+    cache: PathBuf,
+    /// The directory the `tailwindcss` symlink goes into — `None`
+    /// leaves the script's own default in place.
+    link_dir: Option<PathBuf>,
+}
+
 /// The sandbox the script runs in: a private cache, a private link
 /// directory and a fake `uname` on a private `PATH`.
 struct Sandbox {
@@ -178,37 +192,37 @@ impl Sandbox {
     /// Run the script against `base_url`, as the platform `uname`
     /// reports.
     fn run(&self, base_url: &str, os: &str, arch: &str) -> Output {
-        self.run_with(base_url, os, arch, &script_path(), Some(&self.link_dir))
+        self.run_with(
+            base_url,
+            os,
+            arch,
+            Layout {
+                script: script_path(),
+                cwd: self.dir.path().to_path_buf(),
+                cache: self.cache.clone(),
+                link_dir: Some(self.link_dir.clone()),
+            },
+        )
     }
 
-    /// Run the script at `script`, with the link directory `link_dir` —
-    /// `None` leaves the script's own default in place.
-    ///
-    /// The copy in a temporary repository is how that default is
-    /// exercised.
-    fn run_with(
-        &self,
-        base_url: &str,
-        os: &str,
-        arch: &str,
-        script: &Path,
-        link_dir: Option<&Path>,
-    ) -> Output {
-        let mut cmd = Command::new(script);
-        cmd.env(
-            "PATH",
-            format!("{}:{}", self.fake_bin.display(), host_path()),
-        )
-        .env("HOME", self.dir.path())
-        .env("PANGOLIN_TAILWIND_BASE_URL", base_url)
-        .env("PANGOLIN_UI_CACHE", &self.cache)
-        .env("FAKE_UNAME_S", os)
-        .env("FAKE_UNAME_M", arch)
-        // The ambient proxy of a developer machine would swallow the
-        // requests to the fake release.
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("no_proxy", "127.0.0.1,localhost");
-        match link_dir {
+    /// Run the script with the layout `layout` describes.
+    fn run_with(&self, base_url: &str, os: &str, arch: &str, layout: Layout) -> Output {
+        let mut cmd = Command::new(&layout.script);
+        cmd.current_dir(&layout.cwd)
+            .env(
+                "PATH",
+                format!("{}:{}", self.fake_bin.display(), host_path()),
+            )
+            .env("HOME", self.dir.path())
+            .env("PANGOLIN_TAILWIND_BASE_URL", base_url)
+            .env("PANGOLIN_UI_CACHE", &layout.cache)
+            .env("FAKE_UNAME_S", os)
+            .env("FAKE_UNAME_M", arch)
+            // The ambient proxy of a developer machine would swallow
+            // the requests to the fake release.
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost");
+        match &layout.link_dir {
             Some(dir) => {
                 cmd.env("PANGOLIN_TAILWIND_LINK_DIR", dir);
             }
@@ -624,7 +638,17 @@ fn download_tailwindcss_links_into_the_repository_bin_by_default() {
 
     let release = FakeRelease::new();
     let sandbox = Sandbox::new();
-    let output = sandbox.run_with(&release.base_url, "Linux", "x86_64", &script, None);
+    let output = sandbox.run_with(
+        &release.base_url,
+        "Linux",
+        "x86_64",
+        Layout {
+            script,
+            cwd: dir.path().to_path_buf(),
+            cache: sandbox.cache.clone(),
+            link_dir: None,
+        },
+    );
     assert!(
         output.status.success(),
         "the download must succeed: {}",
@@ -636,6 +660,49 @@ fn download_tailwindcss_links_into_the_repository_bin_by_default() {
         fs::read_link(&link).expect("the link must be created"),
         sandbox.installed("linux-x64"),
         "the link must point at the cached CLI"
+    );
+}
+
+/// A relative cache path still produces a link that resolves.
+///
+/// The link stores the cache path verbatim, and a relative target is
+/// resolved against the *link's* directory, not against the cache. The
+/// cache directory is the one path an operator may override, so a
+/// relative override has to work.
+#[test]
+fn download_tailwindcss_links_a_relative_cache_path_correctly() {
+    let release = FakeRelease::new();
+    let sandbox = Sandbox::new();
+
+    let output = sandbox.run_with(
+        &release.base_url,
+        "Linux",
+        "x86_64",
+        Layout {
+            script: script_path(),
+            cwd: sandbox.dir.path().to_path_buf(),
+            cache: PathBuf::from("relative-cache"),
+            link_dir: Some(sandbox.link_dir.clone()),
+        },
+    );
+    assert!(
+        output.status.success(),
+        "the download must succeed: {}",
+        stderr_of(&output)
+    );
+
+    let link = sandbox.link();
+    let target = fs::read_link(&link).expect("the link must be created");
+    assert!(
+        target.is_absolute(),
+        "the link must point at an absolute path, it points at {}",
+        target.display()
+    );
+    assert!(
+        fs::metadata(&link)
+            .expect("the link must resolve")
+            .is_file(),
+        "the link must resolve to the cached CLI"
     );
 }
 

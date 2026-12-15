@@ -249,7 +249,9 @@ jobs:
         # The script installs it into the tier-1 UI cache under the
         # name `download-ui-tools` looks for, so the `make build`
         # below reuses the file that was just verified instead of
-        # downloading an unverified one of its own.
+        # downloading an unverified one of its own.  (The recipe
+        # prefers a `tailwindcss` that is already on the runner's
+        # `PATH`; the hosted runners carry none.)
         run: build/download-tailwindcss.sh
 
       - name: make build
@@ -525,8 +527,9 @@ jobs:
       - name: make build-css
         # The CSS half of `make build`: regenerates the minified
         # `assets/app.css` that rust-embed snapshots into the binary,
-        # so the admin UI is styled. `download-ui-tools` fetches the
-        # darwin-arm64 tailwindcss CLI on this runner.
+        # so the admin UI is styled. The CLI it calls is the one the
+        # step above verified: `download-ui-tools` finds it in the
+        # cache and skips its own download.
         run: make build-css
 
       - name: cargo build (vendored OpenSSL)

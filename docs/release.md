@@ -296,6 +296,12 @@ skips its own download. The macOS build uses the `bin/tailwindcss`
 link the script left behind. Both platforms produce their CSS from the
 same verified file.
 
+The one thing that would break that is a `tailwindcss` already on the
+runner's `PATH`: the recipe prefers it over the cache, and the
+published binary would then be built with an unverified CLI. The
+hosted runners carry none, so the verified file is the one that is
+used.
+
 The rules the script obeys:
 
 - **The official release, and nothing else.** The CLI comes from

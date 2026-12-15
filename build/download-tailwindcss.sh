@@ -14,7 +14,8 @@
 # (`${PANGOLIN_UI_CACHE:-$HOME/.cache/pangolin-ui-tools}`) under the
 # name the Makefile's `download-ui-tools` recipe looks for, and linked
 # into `bin/tailwindcss`.  The Linux build then reuses the very file
-# this script verified, and the macOS build uses the link.
+# this script verified — unless a `tailwindcss` is already on the
+# runner's `PATH`, which that recipe prefers over the cache.
 #
 # POSIX `sh` only.  macOS ships bash 3.2 and Linux bash 5.x, and a
 # bashism breaks the script on one of the two platforms it exists to
@@ -94,6 +95,9 @@ case "$os_name" in
     linux)
         case "$arch_name" in
             aarch64|arm64) platform='linux-arm64' ;;
+            # Every other architecture takes the x64 CLI, exactly as
+            # the Makefile's recipe does.  A host that cannot run it
+            # fails at the CSS build, not here.
             *)             platform='linux-x64' ;;
         esac
         ;;
@@ -103,6 +107,14 @@ case "$os_name" in
 esac
 
 # ── the download ────────────────────────────────────────────────────────────
+
+mkdir -p "$ui_cache" || die "cannot create the UI cache directory $ui_cache"
+
+# The cache path is absolute from here on: the symlink below stores it
+# verbatim, and a relative target would be resolved against the link's
+# own directory instead of against the cache.
+ui_cache=$(CDPATH= cd "$ui_cache" && pwd) \
+    || die "cannot enter the UI cache directory $ui_cache"
 
 # The cache file's name carries the version and the platform, exactly
 # like the Makefile's `tailwindcss-v$(TAILWIND_VERSION)-$platform`: the
@@ -125,8 +137,6 @@ trap 'exit 143' TERM
 sums_url="$base_url/v$tailwind_version/sha256sums.txt"
 bin_url="$base_url/v$tailwind_version/tailwindcss-$platform"
 
-mkdir -p "$ui_cache" || die "cannot create the UI cache directory $ui_cache"
-
 # The checksum file first: it is a few hundred bytes, and a release
 # that does not publish this platform's CLI is worth knowing about
 # before the 40 MB binary is fetched.
@@ -143,20 +153,21 @@ curl -fL --retry 3 --retry-connrefused -o "$bin_tmp" "$bin_url" \
 # The digest tool: sha256sum (GNU coreutils) and shasum -a 256 (macOS,
 # Perl).  macOS has no sha256sum, most Linux hosts have no shasum.
 if [ "$os_name" = 'darwin' ] && command -v shasum >/dev/null 2>&1; then
-    digest_of() {
-        shasum -a 256 "$1" | cut -d' ' -f1
-    }
+    digest_tool='shasum'
 elif command -v sha256sum >/dev/null 2>&1; then
-    digest_of() {
-        sha256sum "$1" | cut -d' ' -f1
-    }
+    digest_tool='sha256sum'
 elif command -v shasum >/dev/null 2>&1; then
-    digest_of() {
-        shasum -a 256 "$1" | cut -d' ' -f1
-    }
+    digest_tool='shasum'
 else
     die "no SHA-256 tool found — install one of sha256sum or shasum and run the command again"
 fi
+
+digest_of() {
+    case "$digest_tool" in
+        shasum) shasum -a 256 "$1" | cut -d' ' -f1 ;;
+        *)      sha256sum "$1" | cut -d' ' -f1 ;;
+    esac
+}
 
 # The digest the release records for one file.  `sha256sums.txt` lists
 # every platform's CLI, one per line, in `sha256sum` format — the
