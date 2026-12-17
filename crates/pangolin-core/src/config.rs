@@ -34,12 +34,16 @@ use crate::error::{PangolinError, Result};
 
 /// The highest worker count the gateway accepts.
 ///
-/// The upstream keepalive pool is capped at 4096 connections **in
-/// total** (issue #325), and every worker thread owns a share of it —
-/// a share is never below one connection. A thread count above the
-/// cap therefore cannot be honoured, and a configuration that asks for
-/// it is a mistake worth naming.
-pub const MAX_WORKERS: usize = 4096;
+/// The count is the number of pingora **threads** the gateway's one
+/// service runs, so a value above this would spawn that many
+/// threads: the gateway would fight over its own cores, and the
+/// upstream keepalive pool's share per thread would shrink to
+/// nothing.
+///
+/// The bound is a sanity check on a **hand-set** value — the key was
+/// ignored before issue #325, so an old configuration can carry a
+/// number that was never meant to be a thread count.
+pub const MAX_WORKERS: usize = 1024;
 
 /// Top-level config for the `pangolin-ngx` binary. Read once at startup,
 /// then passed by reference. The fields at the top level are the gateway
@@ -956,11 +960,9 @@ impl Config {
     /// * `workers: 0` — a gateway with no worker thread accepts no
     ///   request at all. The failure would be silent: the listeners
     ///   bind and the process looks healthy.
-    /// * `workers` above [`MAX_WORKERS`] — the upstream keepalive pool
-    ///   is capped at 4096 connections **in total** (issue #325), and
-    ///   every thread needs at least one connection of its own share.
-    ///   A thread count above the cap cannot be honoured, so it is a
-    ///   mistake worth naming rather than a number to clamp.
+    /// * `workers` above [`MAX_WORKERS`] — the count is a number of
+    ///   **threads** (issue #325), and a thread count beyond that is
+    ///   a mistake worth naming rather than a number to clamp.
     pub fn validate(&self) -> Result<()> {
         match self.workers {
             Some(0) => {

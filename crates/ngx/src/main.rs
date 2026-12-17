@@ -511,13 +511,20 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
 
     // ---- Wait for pingora to finish ------------------------------------
     // The join carries two failures: a panic (the outer error) and a
-    // returned error (the inner one). Both have to be seen — a proxy
-    // that never came up leaves the process running and serving
-    // nothing.
+    // returned error (the inner one). Both mean the same thing — the
+    // generation has no data plane — so both are errors the process
+    // ends with: the supervisor sees a generation that died and
+    // leaves a non-zero exit code behind for systemd to act on.
     match pingora_thread.join() {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => log::error!("pingora thread failed: {e}"),
-        Err(e) => log::warn!("pingora thread panicked: {:?}", e),
+        Ok(Err(e)) => {
+            log::error!("the pingora thread failed: {e}");
+            return Err(anyhow::anyhow!("the pingora thread failed: {e}"));
+        }
+        Err(e) => {
+            log::error!("the pingora thread panicked: {e:?}");
+            return Err(anyhow::anyhow!("the pingora thread panicked: {e:?}"));
+        }
     }
 
     host_result
@@ -542,7 +549,27 @@ pub(crate) fn cert_manager(config: &Config) -> CertManager {
 /// Build the pingora `Server`, add the proxy + admin services, and
 /// run it with a `TokenShutdownSignalWatch` so a single shared
 /// shutdown token drives the whole process.
+///
+/// The generation's data plane is pingora. If it never comes up, the
+/// host runtime would block on the shutdown token for ever and the
+/// process would keep the ports while serving nothing — so a failure
+/// here cancels the token: the generation drains and exits instead.
 fn run_pingora(
+    app: Arc<App>,
+    config: Config,
+    shutdown: CancellationToken,
+    quick_shutdown: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let outcome = start_pingora(app, config, shutdown.clone(), quick_shutdown);
+    if outcome.is_err() {
+        shutdown.cancel();
+    }
+    outcome
+}
+
+/// The pingora server itself: the configuration, the proxy service and
+/// the run.
+fn start_pingora(
     app: Arc<App>,
     config: Config,
     shutdown: CancellationToken,

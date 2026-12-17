@@ -334,9 +334,17 @@ as the client keeps them open (I-31). The `idle_timeout` only
 constrains the connections that sit in the **pool** — a connection that
 carries a request is not touched by it.
 
-The tunnel path is bounded by the total timeout: pingora's
-`custom_l4` connector does not go through the TCP connect, so the
-connect timeout does not apply to it.
+The **tunnel** path has its own budget for the whole setup: 35s. Its
+CONNECT exchange is bounded by the connector itself
+(`CONNECT_TIMEOUT`, 30s — the tun resolves and dials the backend
+before it answers), and that error carries the tunnel's own
+classification (`connect_timeout` in the tun log, issue #293). pingora's
+`total_connection_timeout` wraps the whole `custom_l4` connect, so a
+*smaller* value would pre-empt the connector's timeout: the request
+would fail with pingora's generic `ConnectTimedout` and the tun log
+would lose its classification. The peer-level total therefore sits
+**above** the connector's own budget — it is the backstop for a
+connector that hangs outside it.
 
 Without the connect timeout a blackholed backend holds the request
 until the kernel gives up on the SYN — about two minutes — and the
@@ -349,10 +357,11 @@ configured value is a per-thread *share* that the runtime multiplies by
 the thread count (`ConnectorOptions::from_server_conf`). The gateway
 sizes it from the same number the worker count comes from: the global
 target is `min(workers × 256, 4096)` idle upstream connections, and
-the share it configures is `target / workers`. A direct backend
-therefore reuses its TCP (and TLS) connection instead of paying a
-handshake per request, and a tun backend reuses its tunnel stream
-instead of opening a new one.
+the share it configures is `target / workers` — rounded **down**, so
+the global size is the largest multiple of the worker count that does
+not exceed the target. A direct backend therefore reuses its TCP (and
+TLS) connection instead of paying a handshake per request, and a tun
+backend reuses its tunnel stream instead of opening a new one.
 
 The pool is not free: a gateway that keeps 4096 idle upstream
 connections holds that many descriptors, on top of the downstream
@@ -365,10 +374,14 @@ for 65536.
 **The threads.** `workers` (the configuration key) is the number of
 pingora worker threads — the threads that forward the traffic. It
 defaults to the CPUs the process may use (`available_parallelism`,
-which honours a cgroup CPU quota). The host runtime adds its own two
-threads (the ACME service, the tunnel listeners, the admin UI) on top
-of them; see `crates/ngx/src/runtime.rs`. The startup log prints the
-effective numbers:
+which honours a cgroup CPU quota), and a configured value above 1024
+is refused: the key was ignored before issue #325, so an old
+configuration can carry a number that was never meant to be a thread
+count. The count is per **service**, and the gateway has exactly one
+pingora service, so it is the gateway's total. The host runtime adds
+its own two threads (the ACME service, the tunnel listeners, the
+admin UI) on top of them; see `crates/ngx/src/runtime.rs`. The
+startup log prints the effective numbers:
 
 ```text
 pingora: workers=4, listener_tasks_per_fd=4, upstream_keepalive_pool=1024 (256 per thread)
@@ -723,7 +736,7 @@ published crate's own unit tests.
 | I-30 | The worker count comes from `workers`, else from the CPUs the process may use; the accept tasks are `min(workers, 4)` | `server_conf_threads_follow_workers_or_cpu_count`, `server_conf_caps_the_accept_tasks_at_four` |
 | I-31 | Every upstream peer carries the connect/total/idle timeouts, and **no** read or write timeout | `upstream_peers_carry_the_connect_timeouts_and_no_read_timeout`, `the_tunnel_peer_carries_the_same_timeouts` |
 | I-32 | A backend that never answers ends the request in a 502 at the connect timeout — not after the kernel's two-minute SYN timeout | `real_e2e_blackholed_backend_times_out_with_502` |
-| I-33 | The upstream keepalive pool's **global** size is `min(workers × 256, 4096)`; the configured value is the per-thread share that lands on it | `server_conf_folds_the_keepalive_pool_into_a_global_target`, `server_conf_configures_the_share_pingora_multiplies` |
+| I-33 | The upstream keepalive pool's **global** size never exceeds `min(workers × 256, 4096)`; the configured value is the per-thread share that lands on it | `server_conf_folds_the_keepalive_pool_into_a_global_target`, `server_conf_configures_the_share_pingora_multiplies` |
 | I-34 | A worker count of zero is refused by the configuration, so the check fails before the database is opened | `a_worker_count_of_zero_is_refused`, `the_check_exits_non_zero_when_the_worker_count_is_zero` |
 
 ---

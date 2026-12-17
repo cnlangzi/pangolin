@@ -43,18 +43,19 @@ const KEEPALIVE_PER_THREAD_TARGET: usize = 256;
 
 /// The cap on the upstream keepalive pool's **global** size.
 ///
-/// The pool holds idle upstream connections for reuse. The cap is the
-/// worker count's own cap: every worker thread owns a share of the
-/// pool, and a share is never below one connection — so a thread
-/// count above the cap could not be given one.
-const KEEPALIVE_GLOBAL_CAP: usize = MAX_WORKERS;
+/// The pool holds idle upstream connections for reuse. The cap is its
+/// own constant: every worker thread owns a share of the pool, and a
+/// share is never below one connection — so a worker count above the
+/// cap could not be given one.
+const KEEPALIVE_GLOBAL_CAP: usize = 4096;
 
 /// The number of parallel accept tasks per listening socket.
 ///
 /// Accepting is not the gateway's bottleneck — the forwarding is — and
-/// every extra accept task is another thread that competes with the
-/// workers. Four is enough for the accept rate of a saturated
-/// listener, so the count is capped there.
+/// every extra accept task is another task on the service's runtime,
+/// competing with the workers for the same threads. Four is enough
+/// for the accept rate of a saturated listener, so the count is
+/// capped there.
 const LISTENER_TASKS_CAP: usize = 4;
 
 /// The effective process model of the gateway.
@@ -126,15 +127,14 @@ fn available_parallelism() -> usize {
 /// validated on the way — a `Config` that was built in code (not
 /// parsed from a file) has to be refused the same way a file is.
 pub fn worker_plan(config: &Config) -> anyhow::Result<WorkerPlan> {
-    config.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+    config.validate()?;
 
     let threads = match config.workers {
         // Validated above: 1..=MAX_WORKERS.
         Some(n) => n,
         // The CPUs the process may use, capped at the worker count's
-        // own limit: a thread count above the pool's global cap could
-        // not be given a share of the pool, so the extra threads would
-        // only rebuild the connections the pool exists to keep.
+        // own limit — the same bound a configured count has to
+        // satisfy.
         None => available_parallelism().min(MAX_WORKERS),
     };
     // `validate` refuses 0, so the division below is safe.
@@ -144,6 +144,10 @@ pub fn worker_plan(config: &Config) -> anyhow::Result<WorkerPlan> {
     // The share is never below one connection: a thread with no
     // connection of its own would rebuild one per request, which is
     // the very thing the larger pool is there to avoid.
+    //
+    // The share is rounded **down**, so the global size is the
+    // largest multiple of the thread count that does not exceed the
+    // target — the pool never exceeds its cap.
     let per_thread = (target / threads).max(1);
 
     Ok(WorkerPlan {

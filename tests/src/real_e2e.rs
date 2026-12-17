@@ -5066,9 +5066,23 @@ fn seed_ip_rule(conn: &Connection, kind: &str, cidr: &str) {
 /// The full text is needed to assert on response headers — the
 /// `Retry-After` of a 429 in particular.
 async fn raw_get_full(addr: &str, host: &str, path: &str) -> (u16, String) {
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+    raw_get_full_with_timeout(addr, host, path, Duration::from_secs(5)).await
+}
+
+/// The same, with the deadline under the caller's control.
+///
+/// A request that has to **wait** for the gateway — for the upstream
+/// connect timeout, say — needs more than the five seconds the shared
+/// helper allows.
+async fn raw_get_full_with_timeout(
+    addr: &str,
+    host: &str,
+    path: &str,
+    timeout: Duration,
+) -> (u16, String) {
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
         .await
-        .expect("connect (5s timeout)")
+        .expect("connect (the caller's timeout)")
         .expect("connect");
     // The harness's user agent, shared: it has to be browser-shaped
     // (the gateway's reputation check treats a non-browser user agent
@@ -5083,9 +5097,9 @@ async fn raw_get_full(addr: &str, host: &str, path: &str) -> (u16, String) {
         .await
         .expect("write request");
     let mut buf = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
+    tokio::time::timeout(timeout, stream.read_to_end(&mut buf))
         .await
-        .expect("read response (5s timeout)")
+        .expect("read response (the caller's timeout)")
         .expect("read response");
     let text = String::from_utf8_lossy(&buf).into_owned();
     let status = text
@@ -5925,6 +5939,15 @@ async fn real_e2e_upstream_403_body_reaches_the_client_untouched() {
 ///
 /// The listener is never accepted on: the queue stays full for the
 /// life of the test.
+///
+/// **The kernel's sysctls decide whether this works.** The default
+/// `net.ipv4.tcp_syncookies=1` and
+/// `net.ipv4.tcp_abort_on_overflow=0` drop the SYN and keep the
+/// connection hanging — which is what the fixture needs. A host with
+/// `tcp_abort_on_overflow=1` answers with an RST instead: the
+/// fixture's fill loop then ends on the failed connect, the gateway's
+/// own connection is refused, and the test fails on its **timing**
+/// assertion (the request ends too early) rather than hanging.
 struct BlackholeBackend {
     addr: SocketAddr,
     /// The listener itself — held so the socket stays open for the
@@ -5961,11 +5984,17 @@ impl BlackholeBackend {
         // Fill the queue. The attempt that does **not** complete is
         // the one that says the queue is full: from then on the
         // kernel drops the SYN and the connection hangs.
+        //
+        // A connect that *fails* says the same thing on a host with
+        // `net.ipv4.tcp_abort_on_overflow=1` (the overflow becomes an
+        // immediate RST), so it ends the loop as well — the gateway's
+        // own connection then fails fast instead of hanging, and the
+        // test's timing assertion catches it.
         let mut fill = Vec::new();
         loop {
-            match tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(addr)).await {
+            match tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(addr)).await {
                 Ok(Ok(stream)) => fill.push(stream),
-                Ok(Err(e)) => panic!("connect to the blackhole listener failed: {e}"),
+                Ok(Err(_)) => break,
                 Err(_) => break,
             }
             assert!(fill.len() < 16, "the blackhole accept queue never filled");
@@ -5973,6 +6002,17 @@ impl BlackholeBackend {
         assert!(
             !fill.is_empty(),
             "the blackhole accept queue holds the connections that fill it"
+        );
+        // The queue has to be **full**, not merely filling: a probe
+        // that completes now would mean the gateway's connection would
+        // be established too, and the request would never reach the
+        // connect timeout. The probe hangs while the queue is full.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+                .await
+                .is_err(),
+            "the blackhole accept queue is not full — the gateway's \
+             connection would be established instead of hanging"
         );
 
         Self {
@@ -5986,45 +6026,6 @@ impl BlackholeBackend {
     fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
-}
-
-/// A raw GET whose answer may take longer than the shared helper's
-/// five seconds.
-///
-/// The shared helper is tuned for the fast paths; this one is for the
-/// request that has to **wait** for the upstream's connect timeout.
-async fn raw_get_with_timeout(
-    addr: &str,
-    host: &str,
-    path: &str,
-    timeout: Duration,
-) -> (u16, String) {
-    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
-        .await
-        .expect("connect to the gateway")
-        .expect("connect to the gateway");
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: {}\r\n\r\n",
-        crate::harness::DEFAULT_USER_AGENT
-    );
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .expect("write the request head");
-    let mut buf = Vec::new();
-    tokio::time::timeout(timeout, stream.read_to_end(&mut buf))
-        .await
-        .expect("read the response")
-        .expect("read the response");
-    let text = String::from_utf8_lossy(&buf);
-    let status = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-    (status, body)
 }
 
 /// A backend that never answers ends the request in a 502.
@@ -6050,9 +6051,10 @@ async fn real_e2e_blackholed_backend_times_out_with_502() {
     let addr = format!("127.0.0.1:{}", ngx.http_port);
 
     let started = Instant::now();
-    let (status, body) =
-        raw_get_with_timeout(&addr, "blackhole.test", "/", Duration::from_secs(30)).await;
+    let (status, text) =
+        raw_get_full_with_timeout(&addr, "blackhole.test", "/", Duration::from_secs(30)).await;
     let elapsed = started.elapsed();
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
 
     assert_eq!(
         status,

@@ -52,7 +52,8 @@ fn server_conf_threads_default_to_the_available_parallelism() {
 }
 
 /// The accept tasks are capped: more than four do not help, and each
-/// one is a thread that competes with the workers.
+/// one is another task on the service's runtime, competing with the
+/// workers for the same threads.
 #[test]
 fn server_conf_caps_the_accept_tasks_at_four() {
     for workers in [1usize, 4, 8, 64] {
@@ -74,8 +75,10 @@ fn server_conf_caps_the_accept_tasks_at_four() {
 ///
 /// pingora multiplies the configured value by the thread count
 /// (`ConnectorOptions::from_server_conf`), so the configured value is
-/// a per-thread share. The global pool is `min(workers * 256, 4096)`
-/// — and it never exceeds the cap.
+/// a per-thread share. The global pool is the largest multiple of the
+/// worker count that does not exceed `min(workers * 256, 4096)` — so
+/// it never exceeds the cap (a worker count that does not divide it
+/// lands just below it).
 #[test]
 fn server_conf_folds_the_keepalive_pool_into_a_global_target() {
     for (workers, per_thread, total) in [
@@ -86,7 +89,9 @@ fn server_conf_folds_the_keepalive_pool_into_a_global_target() {
         // Above 16 workers the cap binds and the share is folded down.
         (17, 240, 4080),
         (64, 64, 4096),
-        (4096, 1, 4096),
+        // The highest worker count the configuration accepts: the
+        // pool's global cap is reached with a share of four.
+        (MAX_WORKERS, 4, 4096),
     ] {
         let config = Config {
             workers: Some(workers),

@@ -229,7 +229,14 @@ pub fn tun_error_kind(etype: &str) -> &'static str {
 /// read the tun's `OK` / `ERR` answer. The tun only answers after it
 /// has resolved and dialled the backend, so this bounds the DNS
 /// lookup and the connect too.
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+///
+/// It is also the budget the **gateway** has to respect: the peer's
+/// `total_connection_timeout` wraps this exchange, so it has to sit
+/// above this one — otherwise pingora's generic timeout would fire
+/// first and the tun log would lose this error's classification
+/// (issue #293). See `TUNNEL_TOTAL_CONNECTION_TIMEOUT` in
+/// `crates/ngx/src/proxy.rs`.
+pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The size of the buffer the tunnel bridge copies the bytes with.
 ///

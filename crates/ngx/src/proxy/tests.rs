@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::tunnel::connector::CONNECT_TIMEOUT;
+
 /// An upgrade outranks the streaming marker (issue #91): a client
 /// that sends `Upgrade: websocket` **and** `Accept:
 /// text/event-stream` is doing a WebSocket handshake, so it is
@@ -847,13 +849,20 @@ fn upstream_peers_carry_the_connect_timeouts_and_no_read_timeout() {
     );
 }
 
-/// The tunnel path builds its peer through the same constructor.
+/// The tunnel path carries its **own** budget for the whole setup.
 ///
-/// The tunnel's connector does not go through pingora's TCP connect,
-/// so the **total** timeout is what bounds it — and it is set, like
-/// on the direct paths.
+/// The tunnel's CONNECT exchange is bounded by the connector itself
+/// (`CONNECT_TIMEOUT`), and that error carries the tunnel's own
+/// classification (`connect_timeout`). pingora's
+/// `total_connection_timeout` wraps the whole `custom_l4` connect, so
+/// a smaller value would pre-empt the connector's timeout: the
+/// request would fail with pingora's generic `ConnectTimedout` and
+/// the tun log would lose its classification (issue #293).
+///
+/// So the tunnel peer's total has to be **above** the connector's own
+/// budget — this is the regression test for that.
 #[tokio::test]
-async fn the_tunnel_peer_carries_the_same_timeouts() {
+async fn the_tunnel_peer_keeps_the_connectors_own_budget() {
     let (app, _dir) = gateway_with_site("office:http://backend.internal:9000").await;
 
     let target = BackendTarget::Http {
@@ -867,9 +876,15 @@ async fn the_tunnel_peer_carries_the_same_timeouts() {
         peer.options.connection_timeout,
         Some(UPSTREAM_CONNECTION_TIMEOUT)
     );
-    assert_eq!(
-        peer.options.total_connection_timeout,
-        Some(UPSTREAM_TOTAL_CONNECTION_TIMEOUT)
+    let total = peer
+        .options
+        .total_connection_timeout
+        .expect("the tunnel peer bounds the whole setup");
+    assert!(
+        total > CONNECT_TIMEOUT,
+        "the peer's total ({total:?}) must not pre-empt the connector's \
+         own budget ({CONNECT_TIMEOUT:?}) — the connector's error carries \
+         the tunnel's classification"
     );
     assert_eq!(peer.options.idle_timeout, Some(UPSTREAM_IDLE_TIMEOUT));
     assert_eq!(peer.options.read_timeout, None);
