@@ -74,7 +74,7 @@ warn-env-fallback:
 		echo "  ℹ no .env found; using binary defaults (cp .env.example .env to override)" >&2; \
 	fi
 
-.PHONY: help setup build build-ngx build-tun build-dist build-debug build-css build-ui dev-ui download-ui-tools purge-ui-cache warn-env-fallback clean lint test test-js test-e2e fmt fmt-check clippy ci ci-full dist container-build init-data start-ngx start-tun stop-local-ngx install-ngx install-tun install-service stop stop-ngx stop-tun status-ngx status-tun env-show env-load play play-ngx play-tun play-ngx-qa cargo-mirror cargo-mirror-off
+.PHONY: help setup build build-ngx build-tun build-dist build-debug build-css build-ui dev-ui download-ui-tools purge-ui-cache warn-env-fallback clean lint test test-js test-e2e fmt fmt-check clippy ci ci-full dist container-build init-data start-ngx start-tun stop-local-ngx install-ngx install-tun install-service stop stop-ngx stop-tun status-ngx status-tun env-show env-load play play-ngx play-tun play-ngx-qa cargo-mirror cargo-mirror-off bench
 
 help:
 	@echo "=== Config ==="
@@ -98,6 +98,7 @@ help:
 	@echo ""
 	@echo "=== Local Run ==="
 	@echo "  make init-data     # Write 7 days of bot JSONL under ./logs/bots (History / Stats)"
+	@echo "  make bench         # Reproducible data-plane load-test baseline (needs oha or wrk)"
 	@echo "  make start-ngx     # build-css, build ngx, fixture logs, stop previous, run"
 	@echo "  make start-tun     # Build + run ./bin/pangolin-tun (foreground, no sudo)"
 	@echo "  make install-ngx   # Install + start ngx as systemd service (sudo)"
@@ -229,6 +230,13 @@ build-tun:
 	mkdir -p $(OUT_DIR)
 	$(CARGO) build --release -p tun
 	install -m 0755 $(CARGO_TARGET_DIR)/release/tun $(OUT_DIR)/pangolin-tun
+
+# Reproducible data-plane load-test baseline (issue #324). The script
+# allocates its own temporary directory and ports, cleans up on exit, and
+# leaves the repository's ngx.yml / pangolin.db untouched. See
+# docs/development.md#load-testing.
+bench: build
+	sh scripts/bench.sh
 
 build-debug:
 	$(CARGO) build -p ngx -p tun
