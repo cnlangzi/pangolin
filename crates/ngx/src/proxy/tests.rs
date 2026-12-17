@@ -804,3 +804,74 @@ async fn a_tun_refusal_produces_an_unsupported_backend_row() {
         "a file:// backend has no authority to dial: {row:?}"
     );
 }
+
+/// Every upstream peer carries the gateway's timeouts (issue #325).
+///
+/// The three paths that build a peer — the direct HTTP one, the direct
+/// HTTPS one and the tunnel one — go through [`upstream_peer`], so the
+/// semantics of a backend do not depend on how it is reached.
+///
+/// **No read and no write timeout**: an SSE stream, a WebSocket and a
+/// slow upload have to survive as long as the client keeps them open
+/// (see `real_e2e_direct_sse_streams_through`).
+#[test]
+fn upstream_peers_carry_the_connect_timeouts_and_no_read_timeout() {
+    let peer = upstream_peer(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 8080)),
+        false,
+        "",
+    );
+
+    assert_eq!(
+        peer.options.connection_timeout,
+        Some(UPSTREAM_CONNECTION_TIMEOUT),
+        "the TCP connect has to be bounded"
+    );
+    assert_eq!(
+        peer.options.total_connection_timeout,
+        Some(UPSTREAM_TOTAL_CONNECTION_TIMEOUT),
+        "the whole setup has to be bounded"
+    );
+    assert_eq!(
+        peer.options.idle_timeout,
+        Some(UPSTREAM_IDLE_TIMEOUT),
+        "a pooled connection may not idle for ever"
+    );
+    assert_eq!(
+        peer.options.read_timeout, None,
+        "a read timeout would kill an SSE stream"
+    );
+    assert_eq!(
+        peer.options.write_timeout, None,
+        "a write timeout would kill a slow upload"
+    );
+}
+
+/// The tunnel path builds its peer through the same constructor.
+///
+/// The tunnel's connector does not go through pingora's TCP connect,
+/// so the **total** timeout is what bounds it — and it is set, like
+/// on the direct paths.
+#[tokio::test]
+async fn the_tunnel_peer_carries_the_same_timeouts() {
+    let (app, _dir) = gateway_with_site("office:http://backend.internal:9000").await;
+
+    let target = BackendTarget::Http {
+        host: "backend.internal".to_string(),
+        port: 9000,
+        base_path: String::new(),
+    };
+    let peer = tunnel_peer(&app, "office", &target).expect("the tunnel peer");
+
+    assert_eq!(
+        peer.options.connection_timeout,
+        Some(UPSTREAM_CONNECTION_TIMEOUT)
+    );
+    assert_eq!(
+        peer.options.total_connection_timeout,
+        Some(UPSTREAM_TOTAL_CONNECTION_TIMEOUT)
+    );
+    assert_eq!(peer.options.idle_timeout, Some(UPSTREAM_IDLE_TIMEOUT));
+    assert_eq!(peer.options.read_timeout, None);
+    assert_eq!(peer.options.write_timeout, None);
+}

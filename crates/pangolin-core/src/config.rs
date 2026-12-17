@@ -32,6 +32,15 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{PangolinError, Result};
 
+/// The highest worker count the gateway accepts.
+///
+/// The upstream keepalive pool is capped at 4096 connections **in
+/// total** (issue #325), and every worker thread owns a share of it —
+/// a share is never below one connection. A thread count above the
+/// cap therefore cannot be honoured, and a configuration that asks for
+/// it is a mistake worth naming.
+pub const MAX_WORKERS: usize = 4096;
+
 /// Top-level config for the `pangolin-ngx` binary. Read once at startup,
 /// then passed by reference. The fields at the top level are the gateway
 /// (reverse-proxy) listen knobs; sub-sections cover other features.
@@ -55,6 +64,15 @@ pub struct Config {
     /// SNI fallback, not the bind address.
     #[serde(default = "default_proxy_host")]
     pub host: Option<String>,
+    /// The number of pingora worker threads the gateway runs.
+    ///
+    /// `null` (the default) → the number of CPUs the process may use
+    /// (`std::thread::available_parallelism`, which honours a cgroup
+    /// CPU quota). A number → exactly that many threads.
+    ///
+    /// The key was accepted but ignored until issue #325; it is read
+    /// now, and the bounds it has to satisfy are checked by
+    /// [`Config::validate`].
     pub workers: Option<usize>,
 
     // ── Sub-sections ───────────────────────────────────────────────────
@@ -914,13 +932,50 @@ impl Config {
     /// [`load_config_and_init_logger`]: the process logger does not
     /// exist yet while the configuration is parsed, so a `log::warn!`
     /// emitted at that point would be swallowed.
+    ///
+    /// The parsed configuration is **validated** before it is handed
+    /// out, so a file that carries an impossible value fails here —
+    /// before the database is opened, and in `pangolin-ngx --check`
+    /// too, which is where the operator looks for the answer.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Result<Self> {
-        Figment::new()
+        let config: Self = Figment::new()
             .merge(Yaml::string(s))
             .merge(Env::prefixed("NGX_").split("__"))
             .extract()
-            .map_err(|e| PangolinError::Config(format!("config: {}", e)))
+            .map_err(|e| PangolinError::Config(format!("config: {}", e)))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Check the values that have no sensible default.
+    ///
+    /// Only the values that would leave the gateway **running but
+    /// useless** are refused:
+    ///
+    /// * `workers: 0` — a gateway with no worker thread accepts no
+    ///   request at all. The failure would be silent: the listeners
+    ///   bind and the process looks healthy.
+    /// * `workers` above [`MAX_WORKERS`] — the upstream keepalive pool
+    ///   is capped at 4096 connections **in total** (issue #325), and
+    ///   every thread needs at least one connection of its own share.
+    ///   A thread count above the cap cannot be honoured, so it is a
+    ///   mistake worth naming rather than a number to clamp.
+    pub fn validate(&self) -> Result<()> {
+        match self.workers {
+            Some(0) => {
+                return Err(PangolinError::Config(
+                    "workers must be at least 1".to_string(),
+                ));
+            }
+            Some(n) if n > MAX_WORKERS => {
+                return Err(PangolinError::Config(format!(
+                    "workers must not exceed {MAX_WORKERS}"
+                )));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Load the configuration from a YAML file.

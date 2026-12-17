@@ -478,6 +478,32 @@ outgoing generation (an admin POST, say) are in the database by then,
 and the incoming generation reads them back into its in-memory
 indexes.
 
+### The threads during a handover
+
+The worker count (`workers`, see
+[`reverse-proxy.md`](reverse-proxy.md#the-upstream-connection-the-timeouts-the-pool-and-the-threads))
+is the number of pingora **threads** of one generation. It does not
+change what a handover *is*: the outgoing generation still stops
+accepting only after the incoming one has said it is ready, and it
+still drains its in-flight requests within the same budget.
+
+What the thread count changes is **how many** threads are alive at
+the same time:
+
+- the incoming generation runs its **own** thread count — the
+  configuration is read again, so a changed `workers` takes effect at
+  the handover;
+- the outgoing generation drains with the thread count it started
+  with;
+- for the length of the switch window the two generations' threads
+  coexist: the outgoing generation's threads plus the incoming
+  generation's, plus the host runtime's threads of both.
+
+That window is the drain budget plus pingora's five seconds, and it
+is the one moment where the gateway holds more threads than it does
+in steady state. A deployment that sizes `workers` against a cgroup
+CPU quota has to leave room for it.
+
 ### What the health endpoint says
 
 `/healthz` answers with the process that served it, so the two

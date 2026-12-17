@@ -310,6 +310,70 @@ session. A `file://` backend **over a tunnel** is refused (501): the
 tunnel relays bytes to a `host:port`, and there is no `host:port` for
 a local file.
 
+#### The upstream connection: the timeouts, the pool and the threads
+
+The peer is more than an address: it carries the **timeouts** the
+gateway gives the connection, and the worker threads and the size of
+the upstream keepalive pool decide how many connections are open at
+the same time (issue #325).
+
+**The timeouts.** Every peer — the direct HTTP one, the direct HTTPS
+one and the tunnel one — is built by the same constructor
+(`upstream_peer` in `crates/ngx/src/proxy.rs`) and carries the same
+three:
+
+| Timeout | Value | Bounds |
+|---|---|---|
+| `connection_timeout` | 5s | the TCP connect to the backend |
+| `total_connection_timeout` | 10s | the whole setup: the connect **and** the TLS handshake |
+| `idle_timeout` | 30s | how long an **idle** pooled connection is kept |
+
+There is deliberately **no** `read_timeout` and **no** `write_timeout`:
+an SSE stream, a WebSocket and a slow upload have to survive as long
+as the client keeps them open (I-31). The `idle_timeout` only
+constrains the connections that sit in the **pool** — a connection that
+carries a request is not touched by it.
+
+The tunnel path is bounded by the total timeout: pingora's
+`custom_l4` connector does not go through the TCP connect, so the
+connect timeout does not apply to it.
+
+Without the connect timeout a blackholed backend holds the request
+until the kernel gives up on the SYN — about two minutes — and the
+client waits with it. With it the request ends in five seconds and
+the client gets the 502 a gateway owes a client whose backend is
+unreachable (I-32).
+
+**The pool.** pingora's keepalive pool is a **global** LRU: the
+configured value is a per-thread *share* that the runtime multiplies by
+the thread count (`ConnectorOptions::from_server_conf`). The gateway
+sizes it from the same number the worker count comes from: the global
+target is `min(workers × 256, 4096)` idle upstream connections, and
+the share it configures is `target / workers`. A direct backend
+therefore reuses its TCP (and TLS) connection instead of paying a
+handshake per request, and a tun backend reuses its tunnel stream
+instead of opening a new one.
+
+The pool is not free: a gateway that keeps 4096 idle upstream
+connections holds that many descriptors, on top of the downstream
+connections it serves and the upstream connections that are active.
+The `RLIMIT_NOFILE` of the service has to cover all three — the
+gateway does not raise the limit itself, and a limit that is too low
+shows up as a pool that cannot grow. The packaged unit already asks
+for 65536.
+
+**The threads.** `workers` (the configuration key) is the number of
+pingora worker threads — the threads that forward the traffic. It
+defaults to the CPUs the process may use (`available_parallelism`,
+which honours a cgroup CPU quota). The host runtime adds its own two
+threads (the ACME service, the tunnel listeners, the admin UI) on top
+of them; see `crates/ngx/src/runtime.rs`. The startup log prints the
+effective numbers:
+
+```text
+pingora: workers=4, listener_tasks_per_fd=4, upstream_keepalive_pool=1024 (256 per thread)
+```
+
 ### 4.5 The tunnel — a byte splice (issue #153)
 
 ```rust
@@ -656,6 +720,11 @@ published crate's own unit tests.
 | I-27 | `X-Real-IP` is never emitted | `apply_proxy_policy_appends_peer_ip_to_xff_chain`, `real_e2e_proxy_injects_x_forwarded_headers_all_paths` |
 | I-28 | An upgrade outranks the streaming marker: a request carrying both `Upgrade: websocket` and `Accept: text/event-stream` is still an upgrade (101), and it is accounted as `Websocket`, not `Stream` | `traffic_kind_for_ranks_the_upgrade_over_the_streaming_marker`, `real_e2e_tunnel_ws_upgrade_survives_event_stream_accept`, `real_e2e_direct_ws_upgrade_survives_event_stream_accept` |
 | I-29 | The streaming marker is detected from the request's own headers, and the per-header rule is the only home of the heuristic: the gateway and the core agree on every request | `is_streaming_header_matches_the_marker_on_accept_or_content_type_only`, `is_streaming_headers_detects_the_marker_in_the_request_headers`, `is_streaming_headers_agree_with_the_core_rule` |
+| I-30 | The worker count comes from `workers`, else from the CPUs the process may use; the accept tasks are `min(workers, 4)` | `server_conf_threads_follow_workers_or_cpu_count`, `server_conf_caps_the_accept_tasks_at_four` |
+| I-31 | Every upstream peer carries the connect/total/idle timeouts, and **no** read or write timeout | `upstream_peers_carry_the_connect_timeouts_and_no_read_timeout`, `the_tunnel_peer_carries_the_same_timeouts` |
+| I-32 | A backend that never answers ends the request in a 502 at the connect timeout — not after the kernel's two-minute SYN timeout | `real_e2e_blackholed_backend_times_out_with_502` |
+| I-33 | The upstream keepalive pool's **global** size is `min(workers × 256, 4096)`; the configured value is the per-thread share that lands on it | `server_conf_folds_the_keepalive_pool_into_a_global_target`, `server_conf_configures_the_share_pingora_multiplies` |
+| I-34 | A worker count of zero is refused by the configuration, so the check fails before the database is opened | `a_worker_count_of_zero_is_refused`, `the_check_exits_non_zero_when_the_worker_count_is_zero` |
 
 ---
 

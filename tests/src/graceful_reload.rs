@@ -421,6 +421,37 @@ async fn the_check_exits_non_zero_when_the_cert_dir_is_missing() {
     );
 }
 
+/// A worker count of zero exits non-zero and names the bound
+/// (issue #325).
+///
+/// The gateway would bind its listeners and accept no request at all,
+/// so the configuration is refused before the database is opened —
+/// the check is where the operator looks for the answer.
+#[tokio::test]
+async fn the_check_exits_non_zero_when_the_worker_count_is_zero() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let cert_dir = dir.path().join("certs");
+    std::fs::create_dir_all(&cert_dir).expect("create the cert dir");
+    let config_path = dir.path().join("ngx.yml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "addr:\n  http: \"127.0.0.1:0\"\n  https: \"127.0.0.1:0\"\n\nworkers: 0\n\nacme:\n  cert_dir: \"{}\"\n",
+            cert_dir.display()
+        ),
+    )
+    .expect("write ngx.yml");
+
+    let (code, _stdout, stderr) = run_check(&config_path, dir.path()).await;
+
+    assert_ne!(code, 0, "a worker count of zero fails the check");
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        stderr.contains("workers must be at least 1"),
+        "the error has to name the bound: {stderr}"
+    );
+}
+
 /// The gateway writes its PID file before it binds, and removes it
 /// when it exits.
 ///

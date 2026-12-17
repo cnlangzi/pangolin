@@ -21,13 +21,12 @@
 #     certificate under `acme.cert_dir`;
 #   * `tunnel.ws_path` — the gateway hardcodes the `/tunnel` upgrade
 #     path, so a different value changes nothing;
-#   * the top-level `host` and `workers` — the TLS listener is
-#     SNI-based (it resolves a certificate through the pre-computed
-#     domain → cert link, not through a virtual host), and the worker
-#     count is chosen by the runtime.
+#   * the top-level `host` — the TLS listener is SNI-based (it
+#     resolves a certificate through the pre-computed domain → cert
+#     link, not through a virtual host).
 # The two tunnel TLS keys are therefore left out of this file;
-# `ws_path`, `host` and `workers` are listed below so the schema stays
-# visible, but nothing reads them.
+# `ws_path` and `host` are listed below so the schema stays visible,
+# but nothing reads them.
 #
 # Environment-variable override: any NGX_<KEY> env var wins over the
 # matching YAML path, with `__` as the nested-key separator. Examples:
@@ -77,9 +76,11 @@ host: null              # Accepted, but NOT read by the gateway: it used
                         # certificate through the pre-computed
                         # domain → cert link, so there is no virtual
                         # host any more. Setting it changes nothing.
-workers: null           # Accepted, but NOT read by the gateway: the
-                        # worker count is chosen by the runtime, not by
-                        # the configuration. Setting it changes nothing.
+workers: null           # The number of pingora worker threads — the
+                        # threads that forward the traffic. null = one
+                        # per CPU the process may use (a cgroup quota
+                        # counts); a number = exactly that many. 0 is
+                        # refused by the configuration check.
 
 # ── Endpoint for tun clients ─────────────────────────────────────────────
 # Two transports carry the same protocol:

@@ -2630,6 +2630,7 @@ dependencies = [
  "serde_yaml",
  "sha1 0.11.0",
  "sha2 0.11.3",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",

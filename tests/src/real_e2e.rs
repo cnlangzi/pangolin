@@ -11,12 +11,14 @@
 //! Prerequisite: `make build` (or `cargo build --release -p ngx -p tun`)
 //! so the binaries exist at `target/release/{ngx,tun}`.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use pangolin_core::db;
 use rusqlite::Connection;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
@@ -5906,5 +5908,204 @@ async fn real_e2e_upstream_403_body_reaches_the_client_untouched() {
     assert!(
         !text.contains("Site says no"),
         "the site's page must not replace the upstream's answer, got:\n{text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A backend that never answers (issue #325).
+// ---------------------------------------------------------------------------
+
+/// A loopback listener whose accept queue is full.
+///
+/// Every connection to it stays in the TCP handshake: the kernel drops
+/// the SYNs that arrive after the queue is full, so the connection is
+/// never established. That is the state a **blackholed** backend
+/// leaves a client in — the packets go nowhere, and the connect waits
+/// for the kernel's own retry schedule.
+///
+/// The listener is never accepted on: the queue stays full for the
+/// life of the test.
+struct BlackholeBackend {
+    addr: SocketAddr,
+    /// The listener itself — held so the socket stays open for the
+    /// life of the test. Nothing is ever accepted on it.
+    _socket: Socket,
+    /// The connections that fill the accept queue.
+    ///
+    /// They have to stay **open**: a closed one frees its slot, the
+    /// queue takes the next SYN, and the gateway's connection would
+    /// be established instead of hanging.
+    _fill: Vec<TcpStream>,
+}
+
+impl BlackholeBackend {
+    /// Start the listener and fill its accept queue.
+    async fn start() -> Self {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+            .expect("create the blackhole socket");
+        socket
+            .set_reuse_address(true)
+            .expect("set SO_REUSEADDR on the blackhole socket");
+        socket
+            .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .expect("bind the blackhole listener");
+        // A backlog of one: the accept queue fills after a couple of
+        // connections.
+        socket.listen(1).expect("listen on the blackhole socket");
+        let addr = socket
+            .local_addr()
+            .expect("the blackhole address")
+            .as_socket()
+            .expect("the blackhole address is an IP address");
+
+        // Fill the queue. The attempt that does **not** complete is
+        // the one that says the queue is full: from then on the
+        // kernel drops the SYN and the connection hangs.
+        let mut fill = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => fill.push(stream),
+                Ok(Err(e)) => panic!("connect to the blackhole listener failed: {e}"),
+                Err(_) => break,
+            }
+            assert!(fill.len() < 16, "the blackhole accept queue never filled");
+        }
+        assert!(
+            !fill.is_empty(),
+            "the blackhole accept queue holds the connections that fill it"
+        );
+
+        Self {
+            addr,
+            _socket: socket,
+            _fill: fill,
+        }
+    }
+
+    /// The backend URL a site is seeded with.
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+/// A raw GET whose answer may take longer than the shared helper's
+/// five seconds.
+///
+/// The shared helper is tuned for the fast paths; this one is for the
+/// request that has to **wait** for the upstream's connect timeout.
+async fn raw_get_with_timeout(
+    addr: &str,
+    host: &str,
+    path: &str,
+    timeout: Duration,
+) -> (u16, String) {
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        .await
+        .expect("connect to the gateway")
+        .expect("connect to the gateway");
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: {}\r\n\r\n",
+        crate::harness::DEFAULT_USER_AGENT
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write the request head");
+    let mut buf = Vec::new();
+    tokio::time::timeout(timeout, stream.read_to_end(&mut buf))
+        .await
+        .expect("read the response")
+        .expect("read the response");
+    let text = String::from_utf8_lossy(&buf);
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
+/// A backend that never answers ends the request in a 502.
+///
+/// The upstream peers carried **no** timeout before issue #325, so a
+/// request to a blackholed backend hung until the kernel gave up on
+/// the SYN — about two minutes — and the client waited with it. The
+/// connect timeout ends the request in five seconds, and the client
+/// gets the 502 a gateway owes a client whose backend is unreachable.
+#[tokio::test]
+async fn real_e2e_blackholed_backend_times_out_with_502() {
+    let backend = BlackholeBackend::start().await;
+    let backend_url = backend.url();
+
+    let ngx = NgxProcess::start(move |db_path| {
+        init_pangolin_db(db_path);
+        let conn = Connection::open(db_path).expect("open db");
+        seed_site(&conn, "blackhole-site", &backend_url);
+        seed_domain(&conn, "blackhole.test", "blackhole-site");
+    })
+    .await;
+
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+
+    let started = Instant::now();
+    let (status, body) =
+        raw_get_with_timeout(&addr, "blackhole.test", "/", Duration::from_secs(30)).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        status,
+        502,
+        "a backend that never answers is a 502, got {status}\n{body}\nngx log:\n{}",
+        ngx.log_string()
+    );
+    // The connect timeout is five seconds. The lower bound is well
+    // below it (the timer may fire a little early) and the upper
+    // bound is well above it (a loaded machine may be late).
+    assert!(
+        elapsed >= Duration::from_secs(4),
+        "the request has to wait for the connect timeout, it took {elapsed:?}\nngx log:\n{}",
+        ngx.log_string()
+    );
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "the request has to end at the connect timeout, it took {elapsed:?}\nngx log:\n{}",
+        ngx.log_string()
+    );
+}
+
+/// The startup log names the process model the gateway runs with.
+///
+/// The line is the only place the effective values are visible: an
+/// operator who wonders why the gateway uses four threads has to be
+/// able to see the answer — and the folding of the keepalive pool
+/// (the configured value is a **per-thread** share) with it.
+#[tokio::test]
+async fn real_e2e_the_startup_log_names_the_worker_threads() {
+    let ngx = NgxProcess::start_with_config(
+        |db_path| {
+            init_pangolin_db(db_path);
+        },
+        "workers: 2\n",
+    )
+    .await;
+
+    let log = ngx.log_string();
+    assert!(
+        log.contains("workers=2"),
+        "the startup log has to name the worker count:\n{log}"
+    );
+    assert!(
+        log.contains("listener_tasks_per_fd=2"),
+        "the startup log has to name the accept tasks:\n{log}"
+    );
+    assert!(
+        log.contains("upstream_keepalive_pool=512"),
+        "the startup log has to name the global pool:\n{log}"
+    );
+    assert!(
+        log.contains("256 per thread"),
+        "the startup log has to name the per-thread share:\n{log}"
     );
 }

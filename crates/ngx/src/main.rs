@@ -43,6 +43,7 @@ mod reload;
 mod reuseport;
 mod runtime;
 mod serve;
+mod server_conf;
 mod sse;
 mod sse_client;
 mod tls;
@@ -509,8 +510,14 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
     }
 
     // ---- Wait for pingora to finish ------------------------------------
-    if let Err(e) = pingora_thread.join() {
-        log::warn!("pingora thread panicked: {:?}", e);
+    // The join carries two failures: a panic (the outer error) and a
+    // returned error (the inner one). Both have to be seen — a proxy
+    // that never came up leaves the process running and serving
+    // nothing.
+    match pingora_thread.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::error!("pingora thread failed: {e}"),
+        Err(e) => log::warn!("pingora thread panicked: {:?}", e),
     }
 
     host_result
@@ -541,22 +548,13 @@ fn run_pingora(
     shutdown: CancellationToken,
     quick_shutdown: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    // pingora's default `grace_period_seconds` is 300s (5 minutes) —
-    // far too long for a Ctrl-C exit. It is the **drain budget** of
-    // the configuration (issue #234): the generation waits this long
-    // for the in-flight requests before pingora shuts its runtimes
-    // down. The per-runtime shutdown timeout stays at 5s, so the
-    // whole drain is the budget plus five seconds.
-    //
-    // The budget has to stay below the `TimeoutStopSec` of the
-    // systemd unit (30 seconds), or systemd kills the generation in
-    // the middle of its drain.
-    let conf = pingora::server::configuration::ServerConf {
-        grace_period_seconds: Some(config.reload.drain_timeout_secs),
-        graceful_shutdown_timeout_seconds: Some(5),
-        ..Default::default()
-    };
-    let mut server = Server::new_with_opt_and_conf(None, conf);
+    // The pingora configuration: the worker threads, the accept tasks
+    // and the upstream keepalive pool (issue #325). The plan travels
+    // with it, so the startup log prints the numbers pingora actually
+    // runs with.
+    let gateway_conf = crate::server_conf::server_conf(&config)?;
+    log::info!("pingora: {}", gateway_conf.plan);
+    let mut server = Server::new_with_opt_and_conf(None, gateway_conf.conf);
     server.bootstrap();
 
     let conf = server.configuration.clone();

@@ -801,3 +801,57 @@ fn the_reload_budgets_parse_when_set() {
         Ok(())
     });
 }
+
+/// A worker count of zero is refused (issue #325).
+///
+/// The gateway would bind its listeners and accept no request at all
+/// — a silent failure, so the configuration has to be refused before
+/// the database is opened, in `pangolin-ngx --check` too.
+#[test]
+fn a_worker_count_of_zero_is_refused() {
+    figment::Jail::expect_with(|jail| {
+        jail.clear_env();
+        let error =
+            Config::from_str("workers: 0").expect_err("a worker count of zero must be refused");
+        assert!(
+            error.to_string().contains("workers must be at least 1"),
+            "the error has to name the bound: {error}"
+        );
+        Ok(())
+    });
+}
+
+/// A worker count above the cap is refused.
+///
+/// The upstream keepalive pool is capped at 4096 connections **in
+/// total** and every worker thread owns a share of it, so a thread
+/// count above the cap cannot be given one connection each.
+#[test]
+fn a_worker_count_above_the_cap_is_refused() {
+    figment::Jail::expect_with(|jail| {
+        jail.clear_env();
+        let error = Config::from_str(&format!("workers: {}", MAX_WORKERS + 1))
+            .expect_err("a worker count above the cap must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("workers must not exceed {MAX_WORKERS}")),
+            "the error has to name the bound: {error}"
+        );
+        Ok(())
+    });
+}
+
+/// A worker count that is within the bounds parses.
+///
+/// The key was accepted but ignored until issue #325; it is read now,
+/// so a value that is legal has to survive the parsing.
+#[test]
+fn a_worker_count_within_the_bounds_parses() {
+    figment::Jail::expect_with(|jail| {
+        jail.clear_env();
+        let c = Config::from_str("workers: 4").expect("a legal worker count must parse");
+        assert_eq!(c.workers, Some(4));
+        Ok(())
+    });
+}
