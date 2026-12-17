@@ -545,8 +545,10 @@ when both are installed and reports which one it used. The host also
 needs `python3` (standard library only), `openssl`, `git`, `make` and
 `ps`. A missing tool fails the run before any local process starts.
 Install `oha` with `cargo install oha` (or your package manager, for
-example `pacman -S oha` / `brew install oha`); `wrk` is available from
-most distribution repositories (`apt-get install wrk`).
+example `pacman -S oha` / `brew install oha`); the script uses
+`--output-format json` when the installed version offers it and falls
+back to the older `--json` flag otherwise. `wrk` is available from most
+distribution repositories (`apt-get install wrk`).
 
 ### Running it
 
@@ -609,9 +611,12 @@ runs with that directory as its working directory, so the repository's
 `127.0.0.1` on dynamically allocated ports, and the TLS test uses a
 self-signed certificate with `DNS:localhost` and the URL `https://localhost`
 for the correct SNI — no root, `sudo` or `/etc/hosts` edit is needed.
-On normal exit, failure, Ctrl-C or `SIGTERM`, a trap stops the backend,
-`pangolin-tun`, the gateway supervisor and its generation child, then
-deletes the temporary directory.
+Inherited `NGX_*` / `TUN_*` environment overrides (including values
+`make bench` exports from `.env`) are cleared first, so the temporary
+configurations stay authoritative. On normal exit, failure, Ctrl-C or
+`SIGTERM`, a trap stops the backend, `pangolin-tun`, the gateway
+supervisor and its generation child, then deletes the temporary
+directory.
 
 ### Reading the numbers
 

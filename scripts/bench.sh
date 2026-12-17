@@ -164,7 +164,7 @@ if [ "$DURATION_NUM" -le 0 ]; then
 fi
 
 case "$BENCH_TUN_TRANSPORT" in
-    quic|tcp|auto) TUN_TRANSPORT=$BENCH_TUN_TRANSPORT ;;
+    quic|tcp|auto) BENCH_TRANSPORT=$BENCH_TUN_TRANSPORT ;;
     *)
         printf 'bench: error: BENCH_TUN_TRANSPORT must be quic, tcp or auto (got %s)\n' "$BENCH_TUN_TRANSPORT" >&2
         exit 1
@@ -190,6 +190,41 @@ else
     exit 1
 fi
 
+# Figment applies NGX_* and TUN_* environment variables after the YAML
+# files, and `make` exports `.env` into the recipe. Drop those overrides
+# so the temporary configurations always win.
+if ! ENV_VARS=$(python3 - <<'PY'
+import os
+
+names = sorted(
+    name for name in os.environ if name.startswith(("NGX_", "TUN_"))
+)
+print("\n".join(names))
+PY
+); then
+    printf 'bench: error: could not inspect the environment\n' >&2
+    exit 1
+fi
+for env_var in $ENV_VARS; do
+    unset "$env_var"
+done
+
+if [ "$BENCH_TOOL" = "oha" ]; then
+    OHA_HELP=$(oha --help 2>&1 || true)
+    case "$OHA_HELP" in
+        *--output-format*) OHA_JSON_MODE=output-format ;;
+        *--json*) OHA_JSON_MODE=json ;;
+        *)
+            printf 'bench: error: unsupported oha version (neither --output-format nor --json in --help)\n' >&2
+            exit 1
+            ;;
+    esac
+    OHA_NO_TUI=""
+    case "$OHA_HELP" in
+        *--no-tui*) OHA_NO_TUI=--no-tui ;;
+    esac
+fi
+
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 cd "$REPO_ROOT"
@@ -213,7 +248,7 @@ GATEWAY_TOOL_LOG="$TMP_DIR/logs/bench-tool.log"
 RESULTS_FILE="$TMP_DIR/results.txt"
 : > "$RESULTS_FILE"
 
-log_msg "workspace: $TMP_DIR (tool: $BENCH_TOOL, transport: $TUN_TRANSPORT)"
+log_msg "workspace: $TMP_DIR (tool: $BENCH_TOOL, transport: $BENCH_TRANSPORT)"
 
 # ── TLS certificate: key first, then cert, in the gateway's blob layout ────
 if ! openssl req -x509 -newkey rsa:2048 -nodes \
@@ -312,7 +347,7 @@ gateways:
   - server: "127.0.0.1:${TUNNEL_PORT}"
     token: "bench-token"
     name: bench
-    transport: ${TUN_TRANSPORT}
+    transport: ${BENCH_TRANSPORT}
     pin_path: "${TMP_DIR}/tun.pins"
     quic_failure_path: "${TMP_DIR}/tun.quic-fail"
 lock_dir: "${TMP_DIR}/tun-lock"
@@ -601,63 +636,23 @@ def nested(obj, *keys):
     return cur
 
 
-def first_number(obj, paths):
-    for path in paths:
-        number = as_number(nested(obj, *path))
-        if number is not None:
-            return number
-    return None
-
 
 if tool == "oha":
     with open(path, "r", encoding="utf-8") as handle:
         data = json.load(handle)
-    rps = first_number(
-        data,
-        [
-            ("summary", "requestsPerSec"),
-            ("summary", "requests_per_sec"),
-            ("metrics", "requests_per_sec"),
-            ("rps", "mean"),
-            ("requestsPerSec",),
-            ("requests_per_sec",),
-            ("rps",),
-        ],
-    )
-    p50 = first_number(
-        data,
-        [
-            ("metrics", "latency_ms", "p50"),
-            ("metrics", "latency_ms", "50"),
-            ("p50_ms",),
-            ("p50",),
-        ],
-    )
-    p99 = first_number(
-        data,
-        [
-            ("metrics", "latency_ms", "p99"),
-            ("metrics", "latency_ms", "99"),
-            ("p99_ms",),
-            ("p99",),
-        ],
-    )
+    rps = as_number(nested(data, "summary", "requestsPerSec"))
+    metrics = nested(data, "metrics", "latency_ms")
+    p50 = as_number(nested(metrics, "p50")) if isinstance(metrics, dict) else None
+    p99 = as_number(nested(metrics, "p99")) if isinstance(metrics, dict) else None
     percentiles = nested(data, "latencyPercentiles")
     if not isinstance(percentiles, dict):
-        percentiles = nested(data, "latency_percentiles")
-    if isinstance(percentiles, dict):
-        if p50 is None:
-            for key in ("p50", "50", "0.5"):
-                value = as_number(percentiles.get(key))
-                if value is not None:
-                    p50 = value * 1000.0
-                    break
-        if p99 is None:
-            for key in ("p99", "99", "0.99"):
-                value = as_number(percentiles.get(key))
-                if value is not None:
-                    p99 = value * 1000.0
-                    break
+        percentiles = {}
+    if p50 is None:
+        value = as_number(percentiles.get("p50"))
+        p50 = value * 1000.0 if value is not None else None
+    if p99 is None:
+        value = as_number(percentiles.get("p99"))
+        p99 = value * 1000.0 if value is not None else None
 elif tool == "wrk":
     with open(path, "r", encoding="utf-8") as handle:
         text = handle.read()
@@ -714,32 +709,30 @@ run_scenario() {
     fi
 
     if [ "$BENCH_TOOL" = "oha" ]; then
-        if [ "$rs_tls" = "1" ]; then
-            if ! oha -z "$DURATION" -c "$CONCURRENCY" --no-tui --output-format json \
-                --insecure --disable-keepalive -H "Host: $rs_host" "$rs_url" \
-                >"$rs_raw" 2>"$GATEWAY_TOOL_LOG"; then
-                fail "oha failed for $rs_name"
-            fi
+        set -- oha -z "$DURATION" -c "$CONCURRENCY"
+        if [ -n "$OHA_NO_TUI" ]; then
+            set -- "$@" "$OHA_NO_TUI"
+        fi
+        if [ "$OHA_JSON_MODE" = "output-format" ]; then
+            set -- "$@" --output-format json
         else
-            if ! oha -z "$DURATION" -c "$CONCURRENCY" --no-tui --output-format json \
-                -H "Host: $rs_host" "$rs_url" \
-                >"$rs_raw" 2>"$GATEWAY_TOOL_LOG"; then
-                fail "oha failed for $rs_name"
-            fi
+            set -- "$@" --json
+        fi
+        if [ "$rs_tls" = "1" ]; then
+            set -- "$@" --insecure --disable-keepalive
+        fi
+        set -- "$@" -H "Host: $rs_host" "$rs_url"
+        if ! "$@" >"$rs_raw" 2>"$GATEWAY_TOOL_LOG"; then
+            fail "oha failed for $rs_name"
         fi
     else
+        set -- wrk -t 1 -c "$CONCURRENCY" -d "$DURATION" --latency -H "Host: $rs_host"
         if [ "$rs_tls" = "1" ]; then
-            if ! wrk -t 1 -c "$CONCURRENCY" -d "$DURATION" \
-                -H "Host: $rs_host" -H "Connection: close" "$rs_url" \
-                >"$rs_raw" 2>"$GATEWAY_TOOL_LOG"; then
-                fail "wrk failed for $rs_name"
-            fi
-        else
-            if ! wrk -t 1 -c "$CONCURRENCY" -d "$DURATION" \
-                -H "Host: $rs_host" "$rs_url" \
-                >"$rs_raw" 2>"$GATEWAY_TOOL_LOG"; then
-                fail "wrk failed for $rs_name"
-            fi
+            set -- "$@" -H "Connection: close"
+        fi
+        set -- "$@" "$rs_url"
+        if ! "$@" >"$rs_raw" 2>"$GATEWAY_TOOL_LOG"; then
+            fail "wrk failed for $rs_name"
         fi
     fi
 
@@ -762,6 +755,6 @@ printf 'commit: %s\n' "$COMMIT"
 printf 'tool: %s\n' "$BENCH_TOOL"
 printf 'concurrency: %s\n' "$CONCURRENCY"
 printf 'duration: %s\n' "$DURATION"
-printf 'tun transport: %s\n' "$TUN_TRANSPORT"
+printf 'tun transport: %s\n' "$BENCH_TRANSPORT"
 printf 'Scenario | RPS | p50(ms) | p99(ms) | Gateway CPU (%%)\n'
 cat "$RESULTS_FILE"

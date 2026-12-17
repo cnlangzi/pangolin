@@ -7,6 +7,7 @@
 //! before any local process starts, and the run is isolated in a
 //! `mktemp -d` directory with trap cleanup.
 
+use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -225,6 +226,10 @@ fn bench_script_isolates_runtime_state_in_a_temp_dir_with_trap_cleanup() {
         text.contains("kill_tree \"$GATEWAY_PID\""),
         "cleanup must stop the gateway supervisor tree"
     );
+    assert!(
+        text.contains("NGX_") && text.contains("TUN_") && text.contains("unset \"$env_var\""),
+        "inherited NGX_*/TUN_* overrides must be scrubbed before starting the binaries"
+    );
 
     // The backend, cache, tun state, and database are all addressed under
     // the temporary directory, and the tun config keeps its state paths
@@ -251,5 +256,98 @@ fn bench_script_isolates_runtime_state_in_a_temp_dir_with_trap_cleanup() {
     assert!(
         Path::new(&repo_root().join("scripts/bench.sh")).is_file(),
         "scripts/bench.sh must be a tracked script"
+    );
+}
+
+/// The embedded Python parser from `parse_result` in scripts/bench.sh.
+fn parse_result_source() -> String {
+    let text = read_repo_file("scripts/bench.sh");
+    let marker = "parse_result() {\n    python3 - \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" <<'PY'\n";
+    let start = text
+        .find(marker)
+        .expect("parse_result must embed its Python parser")
+        + marker.len();
+    let rest = &text[start..];
+    let end = rest
+        .find("\nPY\n}")
+        .expect("parse_result heredoc must terminate");
+    rest[..end].to_owned()
+}
+
+/// Run the embedded parser over a canned fixture.
+fn run_parse_result(parser: &Path, dir: &Path, tool: &str, fixture: &str) -> Output {
+    let fixture_path = dir.join(format!("result-{tool}.out"));
+    fs::write(&fixture_path, fixture).expect("write parser fixture");
+    Command::new("python3")
+        .arg(parser)
+        .arg(tool)
+        .arg(&fixture_path)
+        .arg("100.0 10.0")
+        .arg("110.0 12.5")
+        .arg("direct-http")
+        .output()
+        .expect("run parse_result")
+}
+
+#[test]
+fn parse_result_reads_oha_metrics_and_wrk_latency_fixtures() {
+    if !has_tool("python3") {
+        eprintln!("python3 is not runnable here — skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let parser = dir.path().join("parse_result.py");
+    fs::write(&parser, parse_result_source()).expect("write parser");
+
+    let oha_current = r#"{"summary":{"requestsPerSec":1200.5},"metrics":{"requests_per_sec":1200.5,"latency_ms":{"p50":1.25,"p99":4.5}},"latencyPercentiles":{"p50":0.00125,"p99":0.0045}}"#;
+    let output = run_parse_result(&parser, dir.path(), "oha", oha_current);
+    assert!(
+        output.status.success(),
+        "current oha JSON must parse:\n{}",
+        stderr_of(&output)
+    );
+    assert_eq!(
+        stdout_of(&output).trim(),
+        "direct-http | 1200.50 | 1.25 | 4.50 | 25.00"
+    );
+
+    let oha_legacy =
+        r#"{"summary":{"requestsPerSec":900.0},"latencyPercentiles":{"p50":0.002,"p99":0.006}}"#;
+    let output = run_parse_result(&parser, dir.path(), "oha", oha_legacy);
+    assert!(
+        output.status.success(),
+        "legacy oha JSON must parse:\n{}",
+        stderr_of(&output)
+    );
+    assert_eq!(
+        stdout_of(&output).trim(),
+        "direct-http | 900.00 | 2.00 | 6.00 | 25.00"
+    );
+
+    let wrk_with_latency = "Running 2s test @ http://x\n  Latency Distribution\n     50%  500.00us\n     99%    1.50ms\n  Requests/sec:   2345.67\n";
+    let output = run_parse_result(&parser, dir.path(), "wrk", wrk_with_latency);
+    assert!(
+        output.status.success(),
+        "wrk output with a latency distribution must parse:\n{}",
+        stderr_of(&output)
+    );
+    assert_eq!(
+        stdout_of(&output).trim(),
+        "direct-http | 2345.67 | 0.50 | 1.50 | 25.00"
+    );
+
+    let wrk_without_latency = "Running 2s test @ http://x\n  Requests/sec:   2345.67\n";
+    let output = run_parse_result(&parser, dir.path(), "wrk", wrk_without_latency);
+    assert!(
+        !output.status.success(),
+        "wrk output without a latency distribution must fail loudly"
+    );
+
+    let script = read_repo_file("scripts/bench.sh");
+    assert!(
+        script.contains(
+            "wrk -t 1 -c \"$CONCURRENCY\" -d \"$DURATION\" --latency -H \"Host: $rs_host\""
+        ),
+        "the wrk invocation must request the latency distribution\n"
     );
 }
