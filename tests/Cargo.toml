@@ -52,6 +52,14 @@ quinn.workspace = true
 # Async / ws
 futures-util = "0.3"
 
+# The blackhole backend of the upstream-timeout e2e (issue #325): a
+# listener with a **deliberately tiny backlog**, so its accept queue
+# saturates after a couple of connections and every connection after
+# that stays in the handshake. `std::net::TcpListener` cannot ask for
+# a backlog — the kernel's `somaxconn` (thousands) would have to be
+# filled instead.
+socket2.workspace = true
+
 # Crypto provider init + time
 ctor = "0.1"
 chrono = "0.4"

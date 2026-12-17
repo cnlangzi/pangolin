@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::tunnel::connector::CONNECT_TIMEOUT;
+
 /// An upgrade outranks the streaming marker (issue #91): a client
 /// that sends `Upgrade: websocket` **and** `Accept:
 /// text/event-stream` is doing a WebSocket handshake, so it is
@@ -803,4 +805,88 @@ async fn a_tun_refusal_produces_an_unsupported_backend_row() {
         row.target.is_none(),
         "a file:// backend has no authority to dial: {row:?}"
     );
+}
+
+/// Every upstream peer carries the gateway's timeouts (issue #325).
+///
+/// The three paths that build a peer — the direct HTTP one, the direct
+/// HTTPS one and the tunnel one — go through [`upstream_peer`], so the
+/// semantics of a backend do not depend on how it is reached.
+///
+/// **No read and no write timeout**: an SSE stream, a WebSocket and a
+/// slow upload have to survive as long as the client keeps them open
+/// (see `real_e2e_direct_sse_streams_through`).
+#[test]
+fn upstream_peers_carry_the_connect_timeouts_and_no_read_timeout() {
+    let peer = upstream_peer(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 8080)),
+        false,
+        "",
+    );
+
+    assert_eq!(
+        peer.options.connection_timeout,
+        Some(UPSTREAM_CONNECTION_TIMEOUT),
+        "the TCP connect has to be bounded"
+    );
+    assert_eq!(
+        peer.options.total_connection_timeout,
+        Some(UPSTREAM_TOTAL_CONNECTION_TIMEOUT),
+        "the whole setup has to be bounded"
+    );
+    assert_eq!(
+        peer.options.idle_timeout,
+        Some(UPSTREAM_IDLE_TIMEOUT),
+        "a pooled connection may not idle for ever"
+    );
+    assert_eq!(
+        peer.options.read_timeout, None,
+        "a read timeout would kill an SSE stream"
+    );
+    assert_eq!(
+        peer.options.write_timeout, None,
+        "a write timeout would kill a slow upload"
+    );
+}
+
+/// The tunnel path carries its **own** budget for the whole setup.
+///
+/// The tunnel's CONNECT exchange is bounded by the connector itself
+/// (`CONNECT_TIMEOUT`), and that error carries the tunnel's own
+/// classification (`connect_timeout`). pingora's
+/// `total_connection_timeout` wraps the whole `custom_l4` connect, so
+/// a smaller value would pre-empt the connector's timeout: the
+/// request would fail with pingora's generic `ConnectTimedout` and
+/// the tun log would lose its classification (issue #293).
+///
+/// So the tunnel peer's total has to be **above** the connector's own
+/// budget — this is the regression test for that.
+#[tokio::test]
+async fn the_tunnel_peer_keeps_the_connectors_own_budget() {
+    let (app, _dir) = gateway_with_site("office:http://backend.internal:9000").await;
+
+    let target = BackendTarget::Http {
+        host: "backend.internal".to_string(),
+        port: 9000,
+        base_path: String::new(),
+    };
+    let peer = tunnel_peer(&app, "office", &target).expect("the tunnel peer");
+
+    assert_eq!(
+        peer.options.connection_timeout,
+        Some(UPSTREAM_CONNECTION_TIMEOUT)
+    );
+    let total = peer
+        .options
+        .total_connection_timeout
+        .expect("the tunnel peer bounds the whole setup");
+    assert!(
+        total > CONNECT_TIMEOUT,
+        "the peer's total ({total:?}) must not pre-empt the connector's \
+         own budget ({CONNECT_TIMEOUT:?}) — the connector's error carries \
+         the tunnel's classification"
+    );
+    assert_eq!(peer.options.idle_timeout, Some(UPSTREAM_IDLE_TIMEOUT));
+    assert_eq!(peer.options.read_timeout, None);
+    assert_eq!(peer.options.write_timeout, None);
 }

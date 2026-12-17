@@ -120,7 +120,7 @@ because they apply to the whole file, not just one section.
 | `addr.http`   | `string`        | `0.0.0.0:80` | no       | Full `host:port` for the HTTP listener. Unlike `addr.https`, it has **no** `"off"` switch: `":0"` is not a value pingora can resolve, and its listener thread panics — the process stays up and serves nothing. Leave the listener on and put the TLS listener in front of it. |
 | `addr.https`  | `string`        | `0.0.0.0:443`| no       | Full `host:port` for the HTTPS listener. Set to `":0"` to disable TLS entirely. |
 | `host`        | `string \| null` | `null`      | no       | Parsed, but **not read by the gateway**. It used to name the virtual host that resolved the per-domain certificate; since v2 the TLS listener is SNI-based and resolves a certificate through the pre-computed domain → cert link, so there is no virtual host any more. Setting it changes nothing. |
-| `workers`     | `usize \| null` | `null`       | no       | Parsed, but **not read by the gateway** — the worker count is chosen by the runtime, not by the configuration. Setting it changes nothing. |
+| `workers`     | `usize \| null` | `null`       | no       | The number of pingora **worker threads** — the threads that forward the traffic. `null` → the CPUs the process may use (`available_parallelism`, which honours a cgroup CPU quota); a number → exactly that many threads. `0` and a number above 1024 are refused by the configuration check (the key was ignored before, so an old configuration can carry a number that was never meant to be a thread count). The count is per pingora **service**, and the gateway has exactly one, so it is the gateway's total. The host runtime's own two threads (ACME, the tunnel listeners, the admin UI) run on top of them. The upstream keepalive pool is sized from the same number: up to `min(workers × 256, 4096)` idle upstream connections. |
 
 ### `[tunnel]` — tunnel endpoint for tun clients
 
@@ -923,7 +923,7 @@ Encrypt on every restart.
 addr:
   http: 0.0.0.0:8000    # unprivileged HTTP port
   https: ":0"            # disable HTTPS entirely
-workers: 2              # accepted, but not read by the gateway
+workers: 2              # two worker threads; null = one per CPU
 
 tunnel:
   addr: 0.0.0.0:9001    # default
@@ -973,7 +973,7 @@ addr:
   http: 0.0.0.0:80
   https: 0.0.0.0:443
 host: default           # accepted, but not read by the gateway
-workers: null           # accepted, but not read by the gateway
+workers: null           # one worker thread per CPU the process may use
 
 tunnel:
   addr: 0.0.0.0:9001    # default

@@ -11,12 +11,14 @@
 //! Prerequisite: `make build` (or `cargo build --release -p ngx -p tun`)
 //! so the binaries exist at `target/release/{ngx,tun}`.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use pangolin_core::db;
 use rusqlite::Connection;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
@@ -5064,9 +5066,23 @@ fn seed_ip_rule(conn: &Connection, kind: &str, cidr: &str) {
 /// The full text is needed to assert on response headers — the
 /// `Retry-After` of a 429 in particular.
 async fn raw_get_full(addr: &str, host: &str, path: &str) -> (u16, String) {
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+    raw_get_full_with_timeout(addr, host, path, Duration::from_secs(5)).await
+}
+
+/// The same, with the deadline under the caller's control.
+///
+/// A request that has to **wait** for the gateway — for the upstream
+/// connect timeout, say — needs more than the five seconds the shared
+/// helper allows.
+async fn raw_get_full_with_timeout(
+    addr: &str,
+    host: &str,
+    path: &str,
+    timeout: Duration,
+) -> (u16, String) {
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
         .await
-        .expect("connect (5s timeout)")
+        .expect("connect (the caller's timeout)")
         .expect("connect");
     // The harness's user agent, shared: it has to be browser-shaped
     // (the gateway's reputation check treats a non-browser user agent
@@ -5081,9 +5097,9 @@ async fn raw_get_full(addr: &str, host: &str, path: &str) -> (u16, String) {
         .await
         .expect("write request");
     let mut buf = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
+    tokio::time::timeout(timeout, stream.read_to_end(&mut buf))
         .await
-        .expect("read response (5s timeout)")
+        .expect("read response (the caller's timeout)")
         .expect("read response");
     let text = String::from_utf8_lossy(&buf).into_owned();
     let status = text
@@ -5906,5 +5922,192 @@ async fn real_e2e_upstream_403_body_reaches_the_client_untouched() {
     assert!(
         !text.contains("Site says no"),
         "the site's page must not replace the upstream's answer, got:\n{text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A backend that never answers (issue #325).
+// ---------------------------------------------------------------------------
+
+/// A loopback listener whose accept queue is full.
+///
+/// Every connection to it stays in the TCP handshake: the kernel drops
+/// the SYNs that arrive after the queue is full, so the connection is
+/// never established. That is the state a **blackholed** backend
+/// leaves a client in — the packets go nowhere, and the connect waits
+/// for the kernel's own retry schedule.
+///
+/// The listener is never accepted on: the queue stays full for the
+/// life of the test.
+///
+/// **The kernel's sysctls decide whether this works.** The default
+/// `net.ipv4.tcp_syncookies=1` and
+/// `net.ipv4.tcp_abort_on_overflow=0` drop the SYN and keep the
+/// connection hanging — which is what the fixture needs. A host with
+/// `tcp_abort_on_overflow=1` answers with an RST instead: the
+/// fixture's fill loop then ends on the failed connect, the gateway's
+/// own connection is refused, and the test fails on its **timing**
+/// assertion (the request ends too early) rather than hanging.
+struct BlackholeBackend {
+    addr: SocketAddr,
+    /// The listener itself — held so the socket stays open for the
+    /// life of the test. Nothing is ever accepted on it.
+    _socket: Socket,
+    /// The connections that fill the accept queue.
+    ///
+    /// They have to stay **open**: a closed one frees its slot, the
+    /// queue takes the next SYN, and the gateway's connection would
+    /// be established instead of hanging.
+    _fill: Vec<TcpStream>,
+}
+
+impl BlackholeBackend {
+    /// Start the listener and fill its accept queue.
+    async fn start() -> Self {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+            .expect("create the blackhole socket");
+        socket
+            .set_reuse_address(true)
+            .expect("set SO_REUSEADDR on the blackhole socket");
+        socket
+            .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .expect("bind the blackhole listener");
+        // A backlog of one: the accept queue fills after a couple of
+        // connections.
+        socket.listen(1).expect("listen on the blackhole socket");
+        let addr = socket
+            .local_addr()
+            .expect("the blackhole address")
+            .as_socket()
+            .expect("the blackhole address is an IP address");
+
+        // Fill the queue. The attempt that does **not** complete is
+        // the one that says the queue is full: from then on the
+        // kernel drops the SYN and the connection hangs.
+        //
+        // A connect that *fails* says the same thing on a host with
+        // `net.ipv4.tcp_abort_on_overflow=1` (the overflow becomes an
+        // immediate RST), so it ends the loop as well — the gateway's
+        // own connection then fails fast instead of hanging, and the
+        // test's timing assertion catches it.
+        let mut fill = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => fill.push(stream),
+                Ok(Err(_)) => break,
+                Err(_) => break,
+            }
+            assert!(fill.len() < 16, "the blackhole accept queue never filled");
+        }
+        assert!(
+            !fill.is_empty(),
+            "the blackhole accept queue holds the connections that fill it"
+        );
+        // The queue has to be **full**, not merely filling: a probe
+        // that completes now would mean the gateway's connection would
+        // be established too, and the request would never reach the
+        // connect timeout. The probe hangs while the queue is full.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+                .await
+                .is_err(),
+            "the blackhole accept queue is not full — the gateway's \
+             connection would be established instead of hanging"
+        );
+
+        Self {
+            addr,
+            _socket: socket,
+            _fill: fill,
+        }
+    }
+
+    /// The backend URL a site is seeded with.
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+/// A backend that never answers ends the request in a 502.
+///
+/// The upstream peers carried **no** timeout before issue #325, so a
+/// request to a blackholed backend hung until the kernel gave up on
+/// the SYN — about two minutes — and the client waited with it. The
+/// connect timeout ends the request in five seconds, and the client
+/// gets the 502 a gateway owes a client whose backend is unreachable.
+#[tokio::test]
+async fn real_e2e_blackholed_backend_times_out_with_502() {
+    let backend = BlackholeBackend::start().await;
+    let backend_url = backend.url();
+
+    let ngx = NgxProcess::start(move |db_path| {
+        init_pangolin_db(db_path);
+        let conn = Connection::open(db_path).expect("open db");
+        seed_site(&conn, "blackhole-site", &backend_url);
+        seed_domain(&conn, "blackhole.test", "blackhole-site");
+    })
+    .await;
+
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+
+    let started = Instant::now();
+    let (status, text) =
+        raw_get_full_with_timeout(&addr, "blackhole.test", "/", Duration::from_secs(30)).await;
+    let elapsed = started.elapsed();
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+
+    assert_eq!(
+        status,
+        502,
+        "a backend that never answers is a 502, got {status}\n{body}\nngx log:\n{}",
+        ngx.log_string()
+    );
+    // The connect timeout is five seconds. The lower bound is well
+    // below it (the timer may fire a little early) and the upper
+    // bound is well above it (a loaded machine may be late).
+    assert!(
+        elapsed >= Duration::from_secs(4),
+        "the request has to wait for the connect timeout, it took {elapsed:?}\nngx log:\n{}",
+        ngx.log_string()
+    );
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "the request has to end at the connect timeout, it took {elapsed:?}\nngx log:\n{}",
+        ngx.log_string()
+    );
+}
+
+/// The startup log names the process model the gateway runs with.
+///
+/// The line is the only place the effective values are visible: an
+/// operator who wonders why the gateway uses four threads has to be
+/// able to see the answer — and the folding of the keepalive pool
+/// (the configured value is a **per-thread** share) with it.
+#[tokio::test]
+async fn real_e2e_the_startup_log_names_the_worker_threads() {
+    let ngx = NgxProcess::start_with_config(
+        |db_path| {
+            init_pangolin_db(db_path);
+        },
+        "workers: 2\n",
+    )
+    .await;
+
+    let log = ngx.log_string();
+    assert!(
+        log.contains("workers=2"),
+        "the startup log has to name the worker count:\n{log}"
+    );
+    assert!(
+        log.contains("listener_tasks_per_fd=2"),
+        "the startup log has to name the accept tasks:\n{log}"
+    );
+    assert!(
+        log.contains("upstream_keepalive_pool=512"),
+        "the startup log has to name the global pool:\n{log}"
+    );
+    assert!(
+        log.contains("256 per thread"),
+        "the startup log has to name the per-thread share:\n{log}"
     );
 }

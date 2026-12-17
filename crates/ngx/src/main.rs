@@ -43,6 +43,7 @@ mod reload;
 mod reuseport;
 mod runtime;
 mod serve;
+mod server_conf;
 mod sse;
 mod sse_client;
 mod tls;
@@ -509,8 +510,21 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
     }
 
     // ---- Wait for pingora to finish ------------------------------------
-    if let Err(e) = pingora_thread.join() {
-        log::warn!("pingora thread panicked: {:?}", e);
+    // The join carries two failures: a panic (the outer error) and a
+    // returned error (the inner one). Both mean the same thing — the
+    // generation has no data plane — so both are errors the process
+    // ends with: the supervisor sees a generation that died and
+    // leaves a non-zero exit code behind for systemd to act on.
+    match pingora_thread.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            log::error!("the pingora thread failed: {e}");
+            return Err(anyhow::anyhow!("the pingora thread failed: {e}"));
+        }
+        Err(e) => {
+            log::error!("the pingora thread panicked: {e:?}");
+            return Err(anyhow::anyhow!("the pingora thread panicked: {e:?}"));
+        }
     }
 
     host_result
@@ -535,28 +549,39 @@ pub(crate) fn cert_manager(config: &Config) -> CertManager {
 /// Build the pingora `Server`, add the proxy + admin services, and
 /// run it with a `TokenShutdownSignalWatch` so a single shared
 /// shutdown token drives the whole process.
+///
+/// The generation's data plane is pingora. If it never comes up, the
+/// host runtime would block on the shutdown token for ever and the
+/// process would keep the ports while serving nothing — so a failure
+/// here cancels the token: the generation drains and exits instead.
 fn run_pingora(
     app: Arc<App>,
     config: Config,
     shutdown: CancellationToken,
     quick_shutdown: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    // pingora's default `grace_period_seconds` is 300s (5 minutes) —
-    // far too long for a Ctrl-C exit. It is the **drain budget** of
-    // the configuration (issue #234): the generation waits this long
-    // for the in-flight requests before pingora shuts its runtimes
-    // down. The per-runtime shutdown timeout stays at 5s, so the
-    // whole drain is the budget plus five seconds.
-    //
-    // The budget has to stay below the `TimeoutStopSec` of the
-    // systemd unit (30 seconds), or systemd kills the generation in
-    // the middle of its drain.
-    let conf = pingora::server::configuration::ServerConf {
-        grace_period_seconds: Some(config.reload.drain_timeout_secs),
-        graceful_shutdown_timeout_seconds: Some(5),
-        ..Default::default()
-    };
-    let mut server = Server::new_with_opt_and_conf(None, conf);
+    let outcome = start_pingora(app, config, shutdown.clone(), quick_shutdown);
+    if outcome.is_err() {
+        shutdown.cancel();
+    }
+    outcome
+}
+
+/// The pingora server itself: the configuration, the proxy service and
+/// the run.
+fn start_pingora(
+    app: Arc<App>,
+    config: Config,
+    shutdown: CancellationToken,
+    quick_shutdown: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    // The pingora configuration: the worker threads, the accept tasks
+    // and the upstream keepalive pool (issue #325). The plan travels
+    // with it, so the startup log prints the numbers pingora actually
+    // runs with.
+    let gateway_conf = crate::server_conf::server_conf(&config)?;
+    log::info!("pingora: {}", gateway_conf.plan);
+    let mut server = Server::new_with_opt_and_conf(None, gateway_conf.conf);
     server.bootstrap();
 
     let conf = server.configuration.clone();

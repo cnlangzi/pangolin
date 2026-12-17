@@ -82,6 +82,95 @@ const MAX_REFERRER_HEADER_LEN: usize = 4_096;
 const PURGE_METHOD: &str = "PURGE";
 
 // ─────────────────────────────────────────────────────────────────
+//  The upstream timeouts (issue #325)
+// ─────────────────────────────────────────────────────────────────
+
+/// How long the gateway waits for the **TCP connection** to an
+/// upstream.
+///
+/// Five seconds is the connect timeout the common reverse proxies
+/// use (HAProxy's `connect` defaults to 5s). Without a timeout a
+/// blackholed backend holds the request until the kernel gives up on
+/// the SYN — about two minutes — and the client waits with it.
+///
+/// The timeout does not apply to the tunnel path: pingora's
+/// `custom_l4` connector bypasses it (the tunnel's connector bounds
+/// its own exchange — see [`TUNNEL_TOTAL_CONNECTION_TIMEOUT`]).
+const UPSTREAM_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the whole connection setup may take: the TCP connection
+/// **and** the TLS handshake.
+///
+/// Ten seconds covers the connect (five) plus a handshake on a loaded
+/// backend. It bounds the **direct** paths; the tunnel path has its
+/// own budget, below.
+const UPSTREAM_TOTAL_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the tunnel path's whole connection setup may take.
+///
+/// The tunnel's CONNECT exchange is bounded by the connector itself
+/// (`CONNECT_TIMEOUT` in `tunnel/connector.rs`: the tun resolves and
+/// dials the backend before it answers), and that error carries the
+/// tunnel's own classification.
+///
+/// pingora's `total_connection_timeout` wraps the **whole**
+/// `custom_l4` connect, so a *smaller* value here would pre-empt the
+/// connector's timeout: the request would fail with pingora's generic
+/// `ConnectTimedout` instead, and the tun log would lose its
+/// `connect_timeout` classification (issue #293's contract).
+///
+/// The value is therefore the connector's own budget plus a margin:
+/// the connector's timeout fires first and keeps its classification,
+/// and this one is the backstop for a connector that hangs outside
+/// it.
+const TUNNEL_TOTAL_CONNECTION_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// How long an **idle** upstream connection stays in the keepalive
+/// pool.
+///
+/// Thirty seconds is below the 60 seconds nginx keeps an idle
+/// *upstream* connection, and well above the five seconds that would
+/// rebuild the connection on every burst of traffic.
+///
+/// It constrains the **idle** pooled connections only: a connection
+/// that carries a request is not touched by it, so a slow SSE stream
+/// and a WebSocket are never killed by it.
+const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Apply the upstream timeouts to a peer.
+///
+/// The three paths that build an upstream peer — the direct HTTP one,
+/// the direct HTTPS one and the tunnel one — all go through
+/// [`upstream_peer`], so the semantics of a backend do not depend on
+/// how it is reached.
+///
+/// **No read and no write timeout is set.** An SSE stream, a
+/// WebSocket and a slow upload have to survive as long as the client
+/// keeps them open (see `real_e2e_direct_sse_streams_through`), and a
+/// read timeout would kill them. The timeouts here bound the *setup*
+/// of a connection and the *idle* time of a pooled one.
+fn apply_upstream_timeouts(peer: &mut HttpPeer) {
+    peer.options.connection_timeout = Some(UPSTREAM_CONNECTION_TIMEOUT);
+    peer.options.total_connection_timeout = Some(UPSTREAM_TOTAL_CONNECTION_TIMEOUT);
+    peer.options.idle_timeout = Some(UPSTREAM_IDLE_TIMEOUT);
+}
+
+/// Build an upstream peer for a backend address.
+///
+/// The one constructor every path uses: the direct HTTP one, the
+/// direct HTTPS one and the tunnel one. `sni` is the name the
+/// certificate is issued for — empty for a plain-HTTP backend.
+///
+/// The address is a **numeric** one: pingora resolves the argument
+/// of `HttpPeer::new` eagerly, and a name would be resolved on the
+/// request path (or panic, when it does not resolve).
+fn upstream_peer(addr: std::net::SocketAddr, tls: bool, sni: &str) -> HttpPeer {
+    let mut peer = HttpPeer::new(addr, tls, sni.to_string());
+    apply_upstream_timeouts(&mut peer);
+    peer
+}
+
+// ─────────────────────────────────────────────────────────────────
 //  AppProxy (pingora)
 // ─────────────────────────────────────────────────────────────────
 
@@ -992,9 +1081,10 @@ impl ProxyHttp for AppProxy {
     ///
     /// A direct backend is dialled at an address the **resolver**
     /// produced: a name is resolved once and cached, an IP literal is
-    /// parsed. `HttpPeer::new` takes the address as it is — it never
-    /// resolves anything itself, so the request path does no name
-    /// resolution at all (issue #253).
+    /// parsed. The peer carries that **numeric** address, so
+    /// pingora's own resolution (`HttpPeer::new` resolves its
+    /// argument eagerly) is a numeric parse and not a name lookup:
+    /// the request path does no name resolution at all (issue #253).
     async fn upstream_peer(
         &self,
         _session: &mut Session,
@@ -1530,7 +1620,12 @@ fn tunnel_peer(app: &Arc<App>, tun_name: &str, target: &BackendTarget) -> Result
     // source address, never a destination). That check is what keeps
     // the pooled tunnel stream usable — and it is also why the
     // `group_key` below has to separate the backends explicitly.
-    let mut peer = HttpPeer::new(format!("0.0.0.0:{port}"), tls, host.clone());
+    let mut peer = upstream_peer(std::net::SocketAddr::from(([0, 0, 0, 0], port)), tls, &host);
+    // The tunnel's connect has its own budget: the connector bounds
+    // the CONNECT exchange itself, and its error carries the tunnel's
+    // own classification. The peer-level total must not pre-empt it
+    // (see `TUNNEL_TOTAL_CONNECTION_TIMEOUT`).
+    peer.options.total_connection_timeout = Some(TUNNEL_TOTAL_CONNECTION_TIMEOUT);
     // The group key is the **explicit** separator between two
     // backends' pooled connections. The SNI also ends up in
     // pingora's peer hash, but the SNI is a TLS concept — relying on
@@ -1562,9 +1657,10 @@ fn tunnel_peer(app: &Arc<App>, tun_name: &str, target: &BackendTarget) -> Result
 ///
 /// A direct backend is dialled at an address the **resolver**
 /// produced: a name is resolved once and cached, an IP literal is
-/// parsed. `HttpPeer::new` takes the address as it is — it never
-/// resolves anything itself, so the request path does no name
-/// resolution at all (issue #253).
+/// parsed. The peer carries that **numeric** address, so pingora's
+/// own resolution (`HttpPeer::new` resolves its argument eagerly) is
+/// a numeric parse and not a name lookup: the request path does no
+/// name resolution at all (issue #253).
 async fn upstream_peer_for(
     app: &Arc<App>,
     resolver: &Arc<BackendResolver>,
@@ -1592,7 +1688,8 @@ async fn upstream_peer_for(
                 error!("backend {}:{} could not be resolved: {}", host, port, e);
                 Error::explain(ErrorType::ReadError, format!("bad backend: {e}"))
             })?;
-            Ok(Box::new(HttpPeer::new(addr, false, String::new())))
+            let peer = upstream_peer(addr, false, "");
+            Ok(Box::new(peer))
         }
         BackendTarget::Https { host, port, .. } => {
             let addr = resolver.address(host, *port, attempt).await.map_err(|e| {
@@ -1601,7 +1698,8 @@ async fn upstream_peer_for(
             })?;
             // The SNI stays the backend's **name**, never the address
             // it resolved to: the certificate is issued for the name.
-            Ok(Box::new(HttpPeer::new(addr, true, host.clone())))
+            let peer = upstream_peer(addr, true, host);
+            Ok(Box::new(peer))
         }
         BackendTarget::File { .. } => {
             Err(Error::explain(ErrorType::ReadError, "file:// not a peer"))
