@@ -6,7 +6,7 @@
 //! in the memory tier unless the object is too big for it, and an
 //! object the memory tier has to drop lands in the disk tier.
 //!
-//! Two rules shape everything here:
+//! Three rules shape everything here:
 //!
 //! * **A storage failure never fails a request.** The cache is a
 //!   data-plane component: when it cannot store or read something, the
@@ -17,20 +17,24 @@
 //!   the file is renamed into place, so a process that is killed
 //!   half-way through a write leaves a temporary file — never a
 //!   half-written entry. The leftovers are swept at startup.
+//! * **The disk is off the request's thread** (issue #334). Every
+//!   disk operation runs on the blocking pool, and the write of an
+//!   object the memory tier dropped runs in the *background*: a hit
+//!   is answered without waiting for the disk.
 
 use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use http::header::CONTENT_LENGTH;
 use log::{debug, error, warn};
 use pingora::cache::key::CacheHashKey;
 use pingora::cache::storage::{
@@ -40,6 +44,7 @@ use pingora::cache::storage::{
 use pingora::cache::trace::SpanHandle;
 use pingora::cache::{CacheKey, CacheMeta};
 use pingora_core::prelude::*;
+use tokio::sync::Semaphore;
 
 use super::key;
 use super::stats::CacheCounters;
@@ -53,6 +58,39 @@ use super::stats::CacheCounters;
 /// gets the classes shrunk with it.
 const SIZE_CLASSES: [u64; 4] = [16 * 1024, 64 * 1024, 256 * 1024, 1024 * 1024];
 
+/// The size of one chunk of a body that is streamed from the disk.
+///
+/// An object bigger than `memory_max_object_size` never enters the
+/// memory tier, so it is served straight from the disk — in pieces,
+/// so that the request does not hold the whole object in memory.
+const BODY_CHUNK: usize = 256 * 1024;
+
+/// How many disk writes may run at the same time.
+///
+/// The permit is taken by the **background** task, so a request never
+/// waits for it.
+const SPILL_WRITES: usize = 4;
+
+/// How many spills may be waiting to be written.
+///
+/// The request path takes a slot without waiting; a spill that finds
+/// the gate full is dropped.
+const SPILL_SLOTS: usize = 4;
+
+/// The magic at the head of an entry's metadata file.
+const META_MAGIC: [u8; 4] = *b"PGLM";
+
+/// The size of the header of an entry's metadata file: the magic, the
+/// two metadata lengths and the length of the body.
+const META_HEADER_LEN: usize = 20;
+
+/// How long an entry keeps its place in the eviction order.
+///
+/// The stamp is written at most once a second: a hot key is read
+/// many times a second, and every one of them would take the index's
+/// write lock.
+const TOUCH_INTERVAL: Duration = Duration::from_secs(1);
+
 /// The edge cache's storage.
 pub struct EdgeCacheStorage {
     memory: MemoryTier,
@@ -60,6 +98,10 @@ pub struct EdgeCacheStorage {
     counters: Arc<CacheCounters>,
     /// The biggest object the cache stores at all.
     max_object_size: usize,
+    /// The gate the background spill writes wait on.
+    spill_writes: Arc<Semaphore>,
+    /// The gate the request path takes a slot from to enqueue a spill.
+    spill_slots: Arc<Semaphore>,
 }
 
 impl EdgeCacheStorage {
@@ -83,6 +125,8 @@ impl EdgeCacheStorage {
             disk,
             counters,
             max_object_size: usize::try_from(max_object_size).unwrap_or(usize::MAX),
+            spill_writes: Arc::new(Semaphore::new(SPILL_WRITES)),
+            spill_slots: Arc::new(Semaphore::new(SPILL_SLOTS)),
         };
         storage.publish_usage();
         storage
@@ -151,7 +195,9 @@ impl EdgeCacheStorage {
                 body: Arc::new(body),
             });
             let spilled = self.memory.insert(digest, entry);
-            self.spill(spilled).await;
+            // The spill is a background write: the request that
+            // emptied the memory tier is not held up by the disk.
+            self.spill(spilled);
         } else {
             let hex = key::digest_hex(digest);
             let disk = &self.disk;
@@ -175,37 +221,64 @@ impl EdgeCacheStorage {
 
     /// Write the objects the memory tier dropped into the disk tier.
     ///
-    /// The writes are blocking I/O, so they run on the blocking pool.
+    /// The write is **not** on the request's path (issue #334): the hit
+    /// that emptied the memory tier is answered without waiting for the
+    /// disk, and the spill is written in the background.
     ///
-    /// A disk that is full must not fail the request that triggered
-    /// the spill: the entry is simply lost.
-    async fn spill(&'static self, spilled: Vec<SpilledEntry>) {
+    /// Two gates bound the background writes. The **slot gate** caps
+    /// how many spills may be waiting; the request path takes a slot
+    /// without waiting, and a spill that finds the gate full is
+    /// **dropped** — the object is lost, which is one more miss later,
+    /// not a failed request. The **write gate** caps how many disk
+    /// writes run at the same time; the background task waits for its
+    /// permit there, never on the request's thread.
+    ///
+    /// A dropped spill is not counted: `CacheStats` is a published
+    /// contract and does not grow a counter for it.
+    fn spill(&'static self, spilled: Vec<SpilledEntry>) {
         if spilled.is_empty() {
             return;
         }
+        let Ok(slot) = self.spill_slots.clone().try_acquire_owned() else {
+            warn!(
+                "cache: dropping {} spilled entries: the disk writer is busy",
+                spilled.len()
+            );
+            return;
+        };
         let disk = &self.disk;
         let counters = self.counters.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || {
-            for victim in spilled {
-                // An entry whose metadata cannot be read is dropped
-                // rather than spilled: the disk copy would be
-                // unreadable too.
-                let Some(meta) = victim.meta else { continue };
-                let hex = key::digest_hex(victim.digest);
-                match disk.put(&hex, &meta, &victim.body) {
-                    Ok(()) => counters.record_eviction(),
-                    Err(e) => {
-                        counters.record_error();
-                        warn!("cache: cannot spill an entry to the disk tier: {e}");
+        let writes = self.spill_writes.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            // The permit is taken here, in the background: the request
+            // that emptied the memory tier never waits for the disk.
+            let Ok(permit) = writes.acquire_owned().await else {
+                return;
+            };
+            let _permit = permit;
+            let outcome = tokio::task::spawn_blocking(move || {
+                for victim in spilled {
+                    // An entry whose metadata cannot be read is dropped
+                    // rather than spilled: the disk copy would be
+                    // unreadable too.
+                    let Some(meta) = victim.meta else { continue };
+                    let hex = key::digest_hex(victim.digest);
+                    match disk.put(&hex, &meta, &victim.body) {
+                        Ok(()) => counters.record_eviction(),
+                        Err(e) => {
+                            counters.record_error();
+                            warn!("cache: cannot spill an entry to the disk tier: {e}");
+                        }
                     }
                 }
+            })
+            .await;
+            if let Err(e) = outcome {
+                counters.record_error();
+                warn!("cache: the cache writer died: {e}");
             }
-        })
-        .await
-        {
-            self.counters.record_error();
-            warn!("cache: the cache writer died: {e}");
-        }
+        });
     }
 }
 
@@ -222,7 +295,10 @@ impl Storage for EdgeCacheStorage {
             && let Some(meta) = entry.meta()
         {
             self.counters.record_hit();
-            return Ok(Some((meta, Box::new(EdgeHitHandler::new(entry)))));
+            return Ok(Some((
+                meta,
+                Box::new(EdgeHitHandler::Memory(MemoryHit::new(entry))),
+            )));
         }
 
         // The disk tier's read is **blocking I/O**: it runs on the
@@ -239,45 +315,68 @@ impl Storage for EdgeCacheStorage {
             return Ok(None);
         }
         let disk = &self.disk;
-        let found = match tokio::task::spawn_blocking(move || disk.get(&hex)).await {
+        let memory_max = self.memory.max_object_size();
+        let found = match tokio::task::spawn_blocking(move || disk.read(&hex, memory_max)).await {
             Ok(found) => found,
             Err(e) => {
                 self.counters.record_error();
                 warn!("cache: the cache reader died: {e}");
-                None
+                DiskEntry::Missing
             }
         };
-        if let Some((internal, header, body)) = found {
-            match CacheMeta::deserialize(&internal, &header) {
-                Ok(meta) => {
-                    // A disk hit warms the memory tier: the next read
-                    // of this key is served from RAM.
-                    let entry = Arc::new(MemoryEntry {
-                        meta: RwLock::new((internal, header)),
-                        body: Arc::new(body),
-                    });
-                    if self.memory.accepts(entry.body.len() as u64) {
-                        let spilled = self.memory.insert(digest, entry.clone());
-                        self.spill(spilled).await;
-                    }
-                    self.counters.record_hit();
-                    self.publish_usage();
-                    return Ok(Some((meta, Box::new(EdgeHitHandler::new(entry)))));
-                }
-                Err(e) => {
-                    // The metadata cannot be read — the entry is from
-                    // another format or is damaged. Treat it as a miss
-                    // and delete it, so the cache heals itself.
-                    self.counters.record_error();
-                    warn!("cache: dropping an entry with unreadable metadata: {e}");
-                    self.disk.remove(&key::digest_hex(digest));
-                    self.publish_usage();
-                }
+        match found {
+            DiskEntry::Whole {
+                meta,
+                internal,
+                header,
+                body,
+            } => {
+                // A disk hit warms the memory tier: the next read
+                // of this key is served from RAM.
+                let entry = Arc::new(MemoryEntry {
+                    meta: RwLock::new((internal, header)),
+                    body: Arc::new(body),
+                });
+                let spilled = self.memory.insert(digest, entry.clone());
+                // The spill is a background write: this hit does not
+                // wait for the disk.
+                self.spill(spilled);
+                self.counters.record_hit();
+                self.publish_usage();
+                Ok(Some((
+                    meta,
+                    Box::new(EdgeHitHandler::Memory(MemoryHit::new(entry))),
+                )))
+            }
+            DiskEntry::Stream {
+                meta,
+                internal: _,
+                header: _,
+                body_len,
+                file,
+            } => {
+                // The body is too big for the memory tier: it is
+                // served from the disk, in chunks.
+                self.counters.record_hit();
+                Ok(Some((
+                    meta,
+                    Box::new(EdgeHitHandler::Disk(DiskHit::new(file, body_len))),
+                )))
+            }
+            DiskEntry::Damaged => {
+                // The entry could not be read — it is from another
+                // format or is damaged. It was deleted with the read,
+                // so the cache heals itself.
+                self.counters.record_error();
+                self.counters.record_miss();
+                self.publish_usage();
+                Ok(None)
+            }
+            DiskEntry::Missing => {
+                self.counters.record_miss();
+                Ok(None)
             }
         }
-
-        self.counters.record_miss();
-        Ok(None)
     }
 
     async fn get_miss_handler(
@@ -292,7 +391,10 @@ impl Storage for EdgeCacheStorage {
             storage: self,
             digest,
             meta: serialized,
-            body: Vec::new(),
+            // The body is allocated once: the `Content-Length` of the
+            // response is the size of the body, so a body that
+            // arrives in many chunks does not make the buffer grow.
+            body: Vec::with_capacity(self.expected_size(meta)),
             max_size: self.max_object_size,
         }))
     }
@@ -305,7 +407,23 @@ impl Storage for EdgeCacheStorage {
     ) -> Result<PurgeOutcome> {
         let digest = u128::from_be_bytes(target.key().combined_bin());
         let removed_memory = self.memory.remove(digest);
-        let removed_disk = self.disk.remove(&key::digest_hex(digest));
+        // The index answers first: an entry the tier does not hold
+        // costs no I/O at all. Only a key that is there is worth a
+        // trip to the disk.
+        let hex = key::digest_hex(digest);
+        let removed_disk = if self.disk.contains(&hex) {
+            let disk = &self.disk;
+            match tokio::task::spawn_blocking(move || disk.remove(&hex)).await {
+                Ok(removed) => removed,
+                Err(e) => {
+                    self.counters.record_error();
+                    warn!("cache: the cache reader died: {e}");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         self.publish_usage();
         if removed_memory.is_some() || removed_disk {
             Ok(PurgeOutcome::Purged(None))
@@ -325,14 +443,48 @@ impl Storage for EdgeCacheStorage {
         if self.memory.update_meta(digest, &serialized) {
             return Ok(true);
         }
+        // The revalidation of an object on the disk rewrites its
+        // metadata file and nothing else: the body is not read and
+        // not written. The write is blocking I/O, so it runs on the
+        // blocking pool.
         let hex = key::digest_hex(digest);
-        let updated = self.disk.update_meta(&hex, &serialized)?;
+        let disk = &self.disk;
+        let updated = match tokio::task::spawn_blocking(move || disk.rewrite_meta(&hex, &serialized))
+            .await
+        {
+            Ok(updated) => updated?,
+            Err(e) => {
+                self.counters.record_error();
+                return Error::e_explain(
+                    ErrorType::InternalError,
+                    format!("cache: the cache writer died: {e}"),
+                );
+            }
+        };
         self.publish_usage();
         Ok(updated)
     }
 
     fn as_any(&self) -> &(dyn Any + Send + Sync) {
         self
+    }
+}
+
+impl EdgeCacheStorage {
+    /// The size the body of a response is expected to have.
+    ///
+    /// The `Content-Length` of the response is the size of the body,
+    /// so the buffer of the miss handler is allocated once. A
+    /// response without the header — a chunked one — is allocated as
+    /// it arrives.
+    fn expected_size(&self, meta: &CacheMeta) -> usize {
+        meta.response_header()
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .map(|size| size.min(self.max_object_size))
+            .unwrap_or(0)
     }
 }
 
@@ -412,6 +564,15 @@ impl MemoryTier {
         self.classes
             .last()
             .is_some_and(|class| size <= class.max_size)
+    }
+
+    /// The biggest object the tier takes.
+    ///
+    /// It is the ceiling of the last class — the one the operator
+    /// configured. The disk tier needs it: a body above it does not
+    /// fit in memory and is streamed from the disk instead.
+    fn max_object_size(&self) -> u64 {
+        self.classes.last().map(|class| class.max_size).unwrap_or(0)
     }
 
     /// The class an object of this size belongs to.
@@ -668,6 +829,10 @@ impl<V> ByteLru<V> {
 /// The tier survives a restart — an entry carries its freshness, so a
 /// read after the restart finds it stale and revalidates it against
 /// the origin.
+///
+/// An entry is **two files**: the body, which is written once and
+/// never changed, and the metadata, which a revalidation rewrites on
+/// its own. See `docs/design/cache.md`.
 struct DiskTier {
     /// The cache directory. `None` when the directory could not be
     /// created: the tier is then off and the memory tier carries the
@@ -679,10 +844,35 @@ struct DiskTier {
     index: RwLock<DiskIndex>,
 }
 
+/// What the disk tier holds for a key.
+enum DiskEntry {
+    /// The entry, with its metadata and its whole body: the body
+    /// fits the memory tier, so the entry is promoted to it.
+    Whole {
+        meta: CacheMeta,
+        internal: Vec<u8>,
+        header: Vec<u8>,
+        body: Vec<u8>,
+    },
+    /// The entry's metadata; the body is too big for the memory tier
+    /// and is streamed from the disk.
+    Stream {
+        meta: CacheMeta,
+        internal: Vec<u8>,
+        header: Vec<u8>,
+        body_len: u64,
+        file: Arc<Mutex<fs::File>>,
+    },
+    /// There is no entry for the key.
+    Missing,
+    /// The entry could not be read and was deleted.
+    Damaged,
+}
+
 /// What the disk tier knows about its files.
 #[derive(Default)]
 struct DiskIndex {
-    entries: HashMap<String, DiskEntry>,
+    entries: HashMap<String, DiskEntryRow>,
     /// The eviction order: the largest file first, and the oldest
     /// within the same size.
     ///
@@ -695,17 +885,17 @@ struct DiskIndex {
 }
 
 /// One file of the disk tier.
-struct DiskEntry {
+struct DiskEntryRow {
     size: u64,
     last_used: u64,
 }
 
 impl DiskIndex {
     /// Record a file, returning the entry it replaced.
-    fn insert(&mut self, digest: String, size: u64, last_used: u64) -> Option<DiskEntry> {
+    fn insert(&mut self, digest: String, size: u64, last_used: u64) -> Option<DiskEntryRow> {
         let replaced = self
             .entries
-            .insert(digest.clone(), DiskEntry { size, last_used });
+            .insert(digest.clone(), DiskEntryRow { size, last_used });
         if let Some(old) = &replaced {
             self.order
                 .remove(&(Reverse(old.size), old.last_used, digest.clone()));
@@ -715,7 +905,7 @@ impl DiskIndex {
     }
 
     /// Forget a file, returning what it was.
-    fn remove(&mut self, digest: &str) -> Option<DiskEntry> {
+    fn remove(&mut self, digest: &str) -> Option<DiskEntryRow> {
         let old = self.entries.remove(digest)?;
         self.order
             .remove(&(Reverse(old.size), old.last_used, digest.to_string()));
@@ -777,7 +967,12 @@ impl DiskTier {
     }
 
     /// Walk the cache directory: remove the leftovers of a killed
-    /// write and take account of the entries that survived.
+    /// write, discard the entries of the old format and take account
+    /// of the entries that survived.
+    ///
+    /// An entry is a **pair** of files — the metadata and the body.
+    /// A file without its partner is the leftover of a write that was
+    /// killed, and it is deleted.
     fn sweep(&self) {
         let Some(root) = self.root.as_ref() else {
             return;
@@ -791,49 +986,88 @@ impl DiskTier {
         let opened = now_nanos();
         for shard in shards.flatten() {
             let path = shard.path();
-            if path.is_dir() {
-                let Ok(files) = fs::read_dir(&path) else {
-                    continue;
-                };
-                for file in files.flatten() {
-                    self.take_account(&file.path(), &file.file_name().to_string_lossy(), opened);
-                }
-            } else {
+            if !path.is_dir() {
                 // A file in the cache root is not an entry: the
                 // tier's files live in a shard directory, and this
                 // one could neither be read nor removed through
                 // `path_for`. The only thing worth doing with it is
                 // removing the leftover of a killed write.
                 self.remove_leftover(&path, &shard.file_name().to_string_lossy());
+                continue;
+            }
+            self.sweep_shard(&path, opened);
+        }
+    }
+
+    /// Take account of the files of one shard.
+    ///
+    /// A `.meta` file and a `.body` file of the same digest are one
+    /// entry; either of them alone is the leftover of a write that
+    /// was killed.
+    fn sweep_shard(&self, shard: &Path, opened: u64) {
+        let Ok(files) = fs::read_dir(shard) else {
+            return;
+        };
+        let mut metas: HashMap<String, PathBuf> = HashMap::new();
+        let mut bodies: HashMap<String, PathBuf> = HashMap::new();
+        for file in files.flatten() {
+            let name = file.file_name().to_string_lossy().into_owned();
+            let path = file.path();
+            if name.ends_with(".tmp") {
+                // A write that never reached its rename: not an entry.
+                self.remove_leftover(&path, &name);
+                continue;
+            }
+            if name.ends_with(".bin") {
+                // The old format: the metadata and the body in one
+                // file. It is discarded, not read — the upgrade
+                // starts with a cold disk cache, and no request is
+                // answered from a file the gateway does not
+                // understand (issue #334).
+                self.remove_leftover(&path, &name);
+                continue;
+            }
+            if let Some(digest) = name.strip_suffix(".meta") {
+                if is_digest(digest) {
+                    metas.insert(digest.to_string(), path);
+                }
+                continue;
+            }
+            if let Some(digest) = name.strip_suffix(".body") {
+                if is_digest(digest) {
+                    bodies.insert(digest.to_string(), path);
+                }
+            }
+        }
+        for (digest, meta_path) in &metas {
+            let Some(body_path) = bodies.get(digest) else {
+                // The body never landed: the entry is not there.
+                self.remove_leftover(meta_path, &meta_path.file_name().to_string_lossy());
+                continue;
+            };
+            let Ok(meta) = fs::metadata(meta_path) else {
+                continue;
+            };
+            let Ok(body) = fs::metadata(body_path) else {
+                continue;
+            };
+            self.index_entry(digest.clone(), meta.len() + body.len(), opened);
+        }
+        for (digest, body_path) in &bodies {
+            if !metas.contains_key(digest) {
+                // The metadata never landed: the entry is not there.
+                self.remove_leftover(body_path, &body_path.file_name().to_string_lossy());
             }
         }
     }
 
-    /// Take account of one file of the tier — or delete it when it is
-    /// the leftover of a write that was killed.
-    fn take_account(&self, path: &Path, name: &str, opened: u64) {
-        if name.ends_with(".tmp") {
-            // A write that never reached its rename: not an entry.
-            self.remove_leftover(path, name);
-            return;
-        }
-        let Some(digest) = name.strip_suffix(".bin") else {
-            return;
-        };
-        if !is_digest(digest) {
-            return;
-        }
-        let Ok(meta) = fs::metadata(path) else { return };
-        self.index_entry(digest.to_string(), meta.len(), opened);
-    }
-
-    /// Delete the leftover of a write that was killed.
+    /// Delete a file the tier does not need: the leftover of a write
+    /// that was killed, or an entry of the old format.
     fn remove_leftover(&self, path: &Path, name: &str) {
-        if !name.ends_with(".tmp") {
-            return;
-        }
         if let Err(e) = fs::remove_file(path) {
             debug!("cache: cannot remove the leftover {}: {e}", path.display());
+        } else {
+            debug!("cache: removed the leftover {name}");
         }
     }
 
@@ -894,48 +1128,93 @@ impl DiskTier {
     }
 
     /// Mark a file as used, so it is the last one evicted.
+    ///
+    /// The stamp is written at most once a second: a hot key is read
+    /// many times a second, and every one of them would take the
+    /// index's write lock. The reader checks the stamp under the read
+    /// lock and only takes the write lock when it is old enough.
     fn touch(&self, digest: &str) {
+        let now = now_nanos();
+        {
+            let Some(index) = self.read_index() else {
+                return;
+            };
+            let Some(entry) = index.entries.get(digest) else {
+                return;
+            };
+            if now.saturating_sub(entry.last_used) < TOUCH_INTERVAL.as_nanos() as u64 {
+                return;
+            }
+        }
         let Some(mut index) = self.write_index() else {
             return;
         };
-        index.touch(digest, now_nanos());
+        index.touch(digest, now);
     }
 
     /// Read an entry.
     ///
-    /// The bytes come back in the file's own layout: the serialized
-    /// metadata and the body. A file that is too short to hold its
-    /// header is a damaged file: it is deleted and the read is a miss.
-    fn get(&self, digest: &str) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    /// The metadata is read first: it says how big the body is. A body
+    /// that fits the memory tier is read whole, and the entry is
+    /// promoted to it; a bigger one is left on the disk and streamed
+    /// from there.
+    ///
+    /// A file that cannot be read — a damaged one, or one of a format
+    /// this gateway does not know — is **deleted** here, in the same
+    /// block as the read, so the cache heals itself.
+    fn read(&self, digest: &str, memory_max: u64) -> DiskEntry {
         if !is_digest(digest) {
-            return None;
+            return DiskEntry::Missing;
         }
-        let root = self.root.as_ref()?;
-        let path = path_for(root, digest);
-        let bytes = fs::read(&path).ok()?;
-        if bytes.len() < 8 {
+        let Some(root) = self.root.as_ref() else {
+            return DiskEntry::Missing;
+        };
+        let Ok(bytes) = fs::read(meta_path_for(root, digest)) else {
+            return DiskEntry::Missing;
+        };
+        let Some((internal, header, body_len)) = decode_meta(&bytes) else {
             self.remove(digest);
-            return None;
-        }
-        let internal_len = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
-        let header_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
-        let head = 8 + internal_len + header_len;
-        if bytes.len() < head {
+            return DiskEntry::Damaged;
+        };
+        let Ok(meta) = CacheMeta::deserialize(&internal, &header) else {
             self.remove(digest);
-            return None;
-        }
-        let internal = bytes[8..8 + internal_len].to_vec();
-        let header = bytes[8 + internal_len..head].to_vec();
-        let body = bytes[head..].to_vec();
+            return DiskEntry::Damaged;
+        };
         self.touch(digest);
-        Some((internal, header, body))
+        if body_len <= memory_max {
+            // The body fits the memory tier: read it whole.
+            let Ok(body) = fs::read(body_path_for(root, digest)) else {
+                self.remove(digest);
+                return DiskEntry::Damaged;
+            };
+            return DiskEntry::Whole {
+                meta,
+                internal,
+                header,
+                body,
+            };
+        }
+        // The body is too big for the memory tier: it is streamed
+        // from the disk, in chunks.
+        let Ok(file) = fs::File::open(body_path_for(root, digest)) else {
+            self.remove(digest);
+            return DiskEntry::Damaged;
+        };
+        DiskEntry::Stream {
+            meta,
+            internal,
+            header,
+            body_len,
+            file: Arc::new(Mutex::new(file)),
+        }
     }
 
     /// Write an entry.
     ///
-    /// The bytes go to a temporary file that is renamed into place, so
-    /// a reader never sees a half-written entry and a process that is
-    /// killed leaves a temporary file — never a broken entry.
+    /// The body and the metadata are **two files**. The body is
+    /// written first: the metadata that names it appears only after
+    /// the body is complete, so a reader never sees half an entry.
+    /// Both writes go to a temporary file that is renamed into place.
     fn put(&self, digest: &str, meta: &(Vec<u8>, Vec<u8>), body: &[u8]) -> Result<()> {
         let Some(root) = self.root.as_ref() else {
             // The disk tier is off: the entry is simply not stored.
@@ -954,9 +1233,21 @@ impl DiskTier {
                 format!("cache: cannot create {}: {e}", dir.display()),
             );
         }
-        let temporary = dir.join(format!("{digest}.tmp"));
-        let target = path_for(root, digest);
-        let written = match write_entry(&temporary, meta, body) {
+        let body_size = self.write_file(&dir, &format!("{digest}.body"), body)?;
+        // The metadata names the body: it is written after it.
+        let encoded = encode_meta(meta, body_size as u64);
+        let meta_size = self.write_file(&dir, &format!("{digest}.meta"), &encoded)?;
+        self.index_entry(digest.to_string(), body_size + meta_size, now_nanos());
+        self.enforce_budget();
+        Ok(())
+    }
+
+    /// Write a file of an entry: to a temporary file that is renamed
+    /// into place.
+    fn write_file(&self, dir: &Path, name: &str, bytes: &[u8]) -> Result<u64> {
+        let temporary = dir.join(format!("{name}.tmp"));
+        let target = dir.join(name);
+        let written = match write_bytes(&temporary, bytes) {
             Ok(written) => written,
             Err(e) => {
                 let _ = fs::remove_file(&temporary);
@@ -973,21 +1264,35 @@ impl DiskTier {
                 format!("cache: cannot publish {}: {e}", target.display()),
             );
         }
-        self.index_entry(digest.to_string(), written, now_nanos());
-        self.enforce_budget();
-        Ok(())
+        Ok(written)
     }
 
     /// Rewrite an entry's metadata, keeping its body.
-    fn update_meta(&self, digest: &str, meta: &(Vec<u8>, Vec<u8>)) -> Result<bool> {
-        let Some((_, _, body)) = self.get(digest) else {
+    ///
+    /// The body is not read and not written: the revalidation of a
+    /// big object must not cost a copy of it. The old metadata says
+    /// how big the body is — the new metadata says the same.
+    fn rewrite_meta(&self, digest: &str, meta: &(Vec<u8>, Vec<u8>)) -> Result<bool> {
+        let Some(root) = self.root.as_ref() else {
             return Ok(false);
         };
-        self.put(digest, meta, &body)?;
+        if !is_digest(digest) {
+            return Ok(false);
+        }
+        let Ok(bytes) = fs::read(meta_path_for(root, digest)) else {
+            return Ok(false);
+        };
+        let Some((_, _, body_len)) = decode_meta(&bytes) else {
+            return Ok(false);
+        };
+        let dir = root.join(&digest[..2]);
+        let encoded = encode_meta(meta, body_len);
+        let meta_size = self.write_file(&dir, &format!("{digest}.meta"), &encoded)?;
+        self.index_entry(digest.to_string(), body_len + meta_size, now_nanos());
         Ok(true)
     }
 
-    /// Delete an entry.
+    /// Delete an entry: both of its files.
     fn remove(&self, digest: &str) -> bool {
         if !is_digest(digest) {
             return false;
@@ -995,7 +1300,19 @@ impl DiskTier {
         let Some(root) = self.root.as_ref() else {
             return false;
         };
-        let removed = fs::remove_file(path_for(root, digest)).is_ok();
+        let mut removed = false;
+        for path in [
+            meta_path_for(root, digest),
+            body_path_for(root, digest),
+        ] {
+            match fs::remove_file(&path) {
+                Ok(()) => removed = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    debug!("cache: cannot delete {}: {e}", path.display());
+                }
+            }
+        }
         self.forget(digest);
         removed
     }
@@ -1048,12 +1365,21 @@ impl DiskTier {
         };
         let mut failed = 0usize;
         for digest in old.entries.keys() {
-            if fs::remove_file(path_for(root, digest)).is_err() {
-                failed += 1;
-                warn!(
-                    "cache: cannot delete the entry {}: the file is still there",
-                    digest
-                );
+            for path in [
+                meta_path_for(root, digest),
+                body_path_for(root, digest),
+            ] {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        failed += 1;
+                        warn!(
+                            "cache: cannot delete the entry {}: the file is still there",
+                            digest
+                        );
+                    }
+                }
             }
         }
         if failed > 0 {
@@ -1065,24 +1391,57 @@ impl DiskTier {
     }
 }
 
-/// Write an entry's bytes to a file.
+/// The bytes of an entry's metadata file.
 ///
-/// The layout is the two metadata lengths, the metadata and the body.
-/// The lengths are what lets a reader find the body without a second
-/// pass over the file.
-fn write_entry(path: &Path, meta: &(Vec<u8>, Vec<u8>), body: &[u8]) -> std::io::Result<u64> {
-    let mut file = fs::File::create(path)?;
-    file.write_all(&(meta.0.len() as u32).to_le_bytes())?;
-    file.write_all(&(meta.1.len() as u32).to_le_bytes())?;
-    file.write_all(&meta.0)?;
-    file.write_all(&meta.1)?;
-    file.write_all(body)?;
-    Ok((8 + meta.0.len() + meta.1.len() + body.len()) as u64)
+/// The header is the magic, the two metadata lengths and the length of
+/// the body: the reader learns the size of the body from it, without
+/// opening the body file.
+fn encode_meta(meta: &(Vec<u8>, Vec<u8>), body_len: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(META_HEADER_LEN + meta.0.len() + meta.1.len());
+    out.extend_from_slice(&META_MAGIC);
+    out.extend_from_slice(&(meta.0.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(meta.1.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body_len.to_le_bytes());
+    out.extend_from_slice(&meta.0);
+    out.extend_from_slice(&meta.1);
+    out
 }
 
-/// The path of an entry's file.
-fn path_for(root: &Path, digest: &str) -> PathBuf {
-    root.join(&digest[..2]).join(format!("{digest}.bin"))
+/// The metadata of an entry, read from its metadata file.
+///
+/// `None` when the file is not one of ours: the magic is wrong, the
+/// header is too short, or the metadata does not fit in it.
+fn decode_meta(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u64)> {
+    if bytes.len() < META_HEADER_LEN || bytes[..4] != META_MAGIC {
+        return None;
+    }
+    let internal_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let header_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    let body_len = u64::from_le_bytes(bytes[12..20].try_into().ok()?);
+    let head = META_HEADER_LEN + internal_len + header_len;
+    if bytes.len() < head {
+        return None;
+    }
+    let internal = bytes[META_HEADER_LEN..META_HEADER_LEN + internal_len].to_vec();
+    let header = bytes[META_HEADER_LEN + internal_len..head].to_vec();
+    Some((internal, header, body_len))
+}
+
+/// Write bytes to a file.
+fn write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<u64> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+/// The path of an entry's metadata file.
+fn meta_path_for(root: &Path, digest: &str) -> PathBuf {
+    root.join(&digest[..2]).join(format!("{digest}.meta"))
+}
+
+/// The path of an entry's body file.
+fn body_path_for(root: &Path, digest: &str) -> PathBuf {
+    root.join(&digest[..2]).join(format!("{digest}.body"))
 }
 
 /// Whether a name is a well-formed digest.
@@ -1108,35 +1467,169 @@ fn now_nanos() -> u64 {
 // ─────────────────────────────────────────────────────────────────
 
 /// A cache hit: the stored body, served once.
-struct EdgeHitHandler {
-    body: Arc<Vec<u8>>,
+///
+/// The body is either in memory — and served in one piece — or on the
+/// disk, and served in chunks.
+enum EdgeHitHandler {
+    /// The body is in memory.
+    Memory(MemoryHit),
+    /// The body is on the disk.
+    Disk(DiskHit),
+}
+
+/// A hit whose body is in memory.
+struct MemoryHit {
+    entry: Arc<MemoryEntry>,
     range_start: usize,
     range_end: usize,
     done: bool,
 }
 
-impl EdgeHitHandler {
+impl MemoryHit {
     fn new(entry: Arc<MemoryEntry>) -> Self {
         let len = entry.body.len();
         Self {
-            body: entry.body.clone(),
+            entry,
             range_start: 0,
             range_end: len,
             done: false,
         }
     }
-}
 
-#[async_trait]
-impl HandleHit for EdgeHitHandler {
     async fn read_body(&mut self) -> Result<Option<Bytes>> {
         if self.done {
             return Ok(None);
         }
         self.done = true;
         Ok(Some(Bytes::copy_from_slice(
-            &self.body[self.range_start..self.range_end],
+            &self.entry.body[self.range_start..self.range_end],
         )))
+    }
+
+    fn seek(&mut self, start: usize, end: Option<usize>) -> Result<()> {
+        let len = self.entry.body.len();
+        if start >= len {
+            return Error::e_explain(
+                ErrorType::InternalError,
+                format!("cache: seek start {start} is past the end of the body"),
+            );
+        }
+        self.range_start = start;
+        self.range_end = match end {
+            Some(end) => end.min(len),
+            None => len,
+        };
+        self.done = false;
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.entry.body.len()
+    }
+}
+
+/// A hit whose body is on the disk.
+///
+/// The body is read in chunks: an object that does not fit the
+/// memory tier is never held in memory whole, and the first chunk
+/// reaches the client while the rest is still being read.
+struct DiskHit {
+    /// The body file, open for reading.
+    ///
+    /// The handle is behind a lock because the read runs on the
+    /// blocking pool: the closure that does the read has to own the
+    /// file, and the handler keeps it for the next chunk.
+    file: Arc<Mutex<fs::File>>,
+    /// The size of the body.
+    len: usize,
+    range_start: usize,
+    range_end: usize,
+    /// Where the next chunk starts.
+    pos: usize,
+}
+
+impl DiskHit {
+    fn new(file: Arc<Mutex<fs::File>>, body_len: u64) -> Self {
+        let len = usize::try_from(body_len).unwrap_or(usize::MAX);
+        Self {
+            file,
+            len,
+            range_start: 0,
+            range_end: len,
+            pos: 0,
+        }
+    }
+
+    async fn read_body(&mut self) -> Result<Option<Bytes>> {
+        if self.pos >= self.range_end {
+            return Ok(None);
+        }
+        let want = (self.range_end - self.pos).min(BODY_CHUNK);
+        let file = self.file.clone();
+        let pos = self.pos;
+        // The read is blocking I/O: it runs on the blocking pool, so
+        // a slow disk does not stall the worker that is serving the
+        // other requests.
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut file = file
+                .lock()
+                .map_err(|_| io::Error::other("the cache file's lock was poisoned"))?;
+            file.seek(SeekFrom::Start(pos as u64))?;
+            let mut buffer = vec![0u8; want];
+            let read = file.read(&mut buffer)?;
+            buffer.truncate(read);
+            Ok::<Bytes, io::Error>(Bytes::from(buffer))
+        })
+        .await;
+        match outcome {
+            Ok(Ok(bytes)) => {
+                if bytes.is_empty() {
+                    // The file ended before the metadata said it
+                    // would: there is nothing more to serve.
+                    return Ok(None);
+                }
+                self.pos += bytes.len();
+                Ok(Some(bytes))
+            }
+            Ok(Err(e)) => Error::e_explain(
+                ErrorType::FileReadError,
+                format!("cache: cannot read the body of the entry: {e}"),
+            ),
+            Err(e) => Error::e_explain(
+                ErrorType::InternalError,
+                format!("cache: the cache reader died: {e}"),
+            ),
+        }
+    }
+
+    fn seek(&mut self, start: usize, end: Option<usize>) -> Result<()> {
+        if start >= self.len {
+            return Error::e_explain(
+                ErrorType::InternalError,
+                format!("cache: seek start {start} is past the end of the body"),
+            );
+        }
+        self.range_start = start;
+        self.range_end = match end {
+            Some(end) => end.min(self.len),
+            None => self.len,
+        };
+        self.pos = self.range_start;
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+#[async_trait]
+impl HandleHit for EdgeHitHandler {
+    async fn read_body(&mut self) -> Result<Option<Bytes>> {
+        match self {
+            EdgeHitHandler::Memory(hit) => hit.read_body().await,
+            EdgeHitHandler::Disk(hit) => hit.read_body().await,
+        }
     }
 
     async fn finish(
@@ -1153,23 +1646,17 @@ impl HandleHit for EdgeHitHandler {
     }
 
     fn seek(&mut self, start: usize, end: Option<usize>) -> Result<()> {
-        if start >= self.body.len() {
-            return Error::e_explain(
-                ErrorType::InternalError,
-                format!("cache: seek start {start} is past the end of the body"),
-            );
+        match self {
+            EdgeHitHandler::Memory(hit) => hit.seek(start, end),
+            EdgeHitHandler::Disk(hit) => hit.seek(start, end),
         }
-        self.range_start = start;
-        self.range_end = match end {
-            Some(end) => end.min(self.body.len()),
-            None => self.body.len(),
-        };
-        self.done = false;
-        Ok(())
     }
 
     fn get_eviction_weight(&self) -> usize {
-        self.body.len()
+        match self {
+            EdgeHitHandler::Memory(hit) => hit.len(),
+            EdgeHitHandler::Disk(hit) => hit.len(),
+        }
     }
 
     fn as_any(&self) -> &(dyn Any + Send + Sync) {

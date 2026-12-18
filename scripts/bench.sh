@@ -385,6 +385,22 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/css")
             self.send_header("Cache-Control", "public, max-age=3600")
+        elif path == "/revalidate.css":
+            # Stored, but stale from the moment it lands: every read
+            # revalidates the entry with a conditional request, and
+            # the origin answers "not modified". The body is never
+            # sent again — only the headers are.
+            if self.headers.get("If-None-Match") == '"v1"':
+                self.send_response(304)
+                self.send_header("ETag", '"v1"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = CSS_BODY
+            self.send_response(200)
+            self.send_header("Content-Type", "text/css")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("ETag", '"v1"')
         else:
             body = b"not found\n"
             self.send_response(404)
@@ -549,6 +565,16 @@ warm_i=0
 while [ "$warm_i" -lt 3 ]; do
     if ! http_probe "http://127.0.0.1:${HTTP_PORT}/asset.css" "cache.bench.test" "0"; then
         fail "cache warm-up request failed"
+    fi
+    warm_i=$((warm_i + 1))
+done
+
+# Warm the revalidation asset too: it is stored, but it is stale from
+# the moment it lands, so every read of it is a revalidation.
+warm_i=0
+while [ "$warm_i" -lt 3 ]; do
+    if ! http_probe "http://127.0.0.1:${HTTP_PORT}/revalidate.css" "cache.bench.test" "0"; then
+        fail "cache revalidation warm-up request failed"
     fi
     warm_i=$((warm_i + 1))
 done
@@ -749,6 +775,7 @@ run_scenario() {
 run_scenario "direct-http" "http://127.0.0.1:${HTTP_PORT}/plain" "direct.bench.test" "0"
 run_scenario "tun-backend" "http://127.0.0.1:${HTTP_PORT}/plain" "tun.bench.test" "0"
 run_scenario "cache-hit" "http://127.0.0.1:${HTTP_PORT}/asset.css" "cache.bench.test" "0"
+run_scenario "cache-revalidate" "http://127.0.0.1:${HTTP_PORT}/revalidate.css" "cache.bench.test" "0"
 run_scenario "tls-new-connection" "https://localhost:${HTTPS_PORT}/plain" "localhost" "1"
 
 printf 'commit: %s\n' "$COMMIT"

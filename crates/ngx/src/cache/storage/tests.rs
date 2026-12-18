@@ -78,6 +78,39 @@ async fn store(storage: &'static EdgeCacheStorage, key: &CacheKey, body: &[u8]) 
     miss.finish().await.expect("finish");
 }
 
+/// The two files of an entry: the metadata and the body.
+fn entry_paths(dir: &Path, key: &CacheKey) -> (PathBuf, PathBuf) {
+    let hex = key::digest_hex(key::digest(key));
+    let shard = dir.join(&hex[..2]);
+    (
+        shard.join(format!("{hex}.meta")),
+        shard.join(format!("{hex}.body")),
+    )
+}
+
+/// What tells an untouched file from a rewritten one.
+///
+/// A rewrite renames a new file into place, so the file's identity
+/// changes: the inode on unix, the modification time elsewhere.
+fn identity(path: &Path) -> String {
+    let meta = fs::metadata(path).expect("stat");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", meta.ino(), meta.len())
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{mtime}:{}", meta.len())
+    }
+}
+
 #[tokio::test]
 async fn a_written_object_is_read_back() {
     let dir = TempDir::new().expect("tempdir");
@@ -121,6 +154,36 @@ async fn an_object_that_does_not_fit_in_memory_goes_to_the_disk_tier() {
     let span = Span::inactive().handle();
     let found = storage.lookup(&key, &span).await.expect("lookup");
     assert!(found.is_some());
+}
+
+/// A body that does not fit the memory tier is served in chunks.
+///
+/// The object is never held in memory whole: it is read from the
+/// disk piece by piece, and the pieces are the body.
+#[tokio::test]
+async fn a_big_body_is_served_in_chunks() {
+    let dir = TempDir::new().expect("tempdir");
+    // The memory tier takes objects up to 1 KiB; the body is 512 KiB,
+    // so it is served straight from the disk.
+    let storage = storage(dir.path(), 1024 * 1024, 1024 * 1024, 1024 * 1024, 1024);
+    let key = test_key("/big.css");
+    let body = vec![b'x'; 512 * 1024];
+    store(storage, &key, &body).await;
+
+    let span = Span::inactive().handle();
+    let found = storage.lookup(&key, &span).await.expect("lookup");
+    let (_meta, mut handler) = found.expect("the object must be found");
+    let mut served = Vec::new();
+    let mut chunks = 0;
+    while let Some(chunk) = handler.read_body().await.expect("read") {
+        chunks += 1;
+        served.extend_from_slice(&chunk);
+    }
+    assert_eq!(served, body, "the chunks must be the whole body");
+    assert!(
+        chunks > 1,
+        "the body must be served in more than one piece: {chunks}"
+    );
 }
 
 #[tokio::test]
@@ -178,19 +241,64 @@ async fn an_entry_with_damaged_metadata_is_a_miss_and_is_deleted() {
 
     // Damage the file the way a half-written entry would be
     // damaged: the metadata bytes are garbage.
-    let hex = key::digest_hex(key::digest(&key));
-    let path = dir.path().join(&hex[..2]).join(format!("{hex}.bin"));
-    let mut bytes = fs::read(&path).expect("read the entry");
+    let (meta_path, body_path) = entry_paths(dir.path(), &key);
+    let mut bytes = fs::read(&meta_path).expect("read the entry");
     bytes[8] = 0xff;
     bytes[9] = 0xfe;
-    fs::write(&path, &bytes).expect("write the damaged entry");
+    fs::write(&meta_path, &bytes).expect("write the damaged entry");
 
     let span = Span::inactive().handle();
     let found = storage.lookup(&key, &span).await.expect("lookup");
     assert!(found.is_none(), "a damaged entry must be a miss");
     assert!(
-        !path.exists(),
+        !meta_path.exists() && !body_path.exists(),
         "a damaged entry must be deleted, so the cache heals itself"
+    );
+}
+
+/// An entry of the old format is discarded, not read.
+///
+/// The old format held the metadata and the body in one `.bin` file.
+/// The upgrade starts with a cold disk cache: the file is deleted at
+/// the sweep, and the key is a miss — not an error.
+#[tokio::test]
+async fn legacy_disk_entry_is_read_or_discarded_safely() {
+    let dir = TempDir::new().expect("tempdir");
+    let key = test_key("/legacy.css");
+    let hex = key::digest_hex(key::digest(&key));
+    let shard = dir.path().join(&hex[..2]);
+    fs::create_dir_all(&shard).expect("mkdir");
+
+    // A file of the old format: the two metadata lengths, the
+    // metadata and the body.
+    let mut legacy = Vec::new();
+    legacy.extend_from_slice(&4u32.to_le_bytes());
+    legacy.extend_from_slice(&4u32.to_le_bytes());
+    legacy.extend_from_slice(b"meta");
+    legacy.extend_from_slice(b"head");
+    legacy.extend_from_slice(b"body");
+    let legacy_path = shard.join(format!("{hex}.bin"));
+    fs::write(&legacy_path, &legacy).expect("write the legacy entry");
+
+    // The gateway starts: the sweep discards the file.
+    let _storage = storage(
+        dir.path(),
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+    );
+    assert!(
+        !legacy_path.exists(),
+        "the entry of the old format must be discarded at the sweep"
+    );
+
+    // The key is a miss, and the miss is not an error.
+    let span = Span::inactive().handle();
+    let found = storage.lookup(&key, &span).await.expect("lookup");
+    assert!(
+        found.is_none(),
+        "the entry of the old format must not be served"
     );
 }
 
@@ -199,7 +307,7 @@ async fn the_leftovers_of_a_killed_write_are_swept() {
     let dir = TempDir::new().expect("tempdir");
     let shard = dir.path().join("ab");
     fs::create_dir_all(&shard).expect("mkdir");
-    let leftover = shard.join("0123456789abcdef0123456789abcdef.tmp");
+    let leftover = shard.join("0123456789abcdef0123456789abcdef.body.tmp");
     fs::write(&leftover, b"half written").expect("write the leftover");
 
     let _storage = storage(
@@ -213,6 +321,32 @@ async fn the_leftovers_of_a_killed_write_are_swept() {
         !leftover.exists(),
         "the leftover of a killed write must be swept at startup"
     );
+}
+
+/// An entry whose body never landed is not an entry.
+///
+/// The metadata is written after the body, so a `.meta` file without
+/// its `.body` is the leftover of a write that was killed.
+#[tokio::test]
+async fn an_entry_without_its_body_is_swept() {
+    let dir = TempDir::new().expect("tempdir");
+    let key = test_key("/half.css");
+    let (meta_path, body_path) = entry_paths(dir.path(), &key);
+    fs::create_dir_all(meta_path.parent().expect("the shard")).expect("mkdir");
+    fs::write(&meta_path, b"a metadata without its body").expect("write the metadata");
+
+    let _storage = storage(
+        dir.path(),
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+    );
+    assert!(
+        !meta_path.exists(),
+        "the half-written entry must be swept at startup"
+    );
+    assert!(!body_path.exists());
 }
 
 #[tokio::test]
@@ -246,6 +380,117 @@ async fn the_memory_tier_drops_the_largest_objects_first() {
             .is_some()
     );
     assert!(storage.lookup(&big, &span).await.expect("lookup").is_some());
+}
+
+/// A hit does not wait for the spill it causes.
+///
+/// The promotion of a disk entry into the memory tier can push
+/// another entry out, and that entry goes to the disk. The write is
+/// a background one: the hit is answered without waiting for it.
+#[tokio::test]
+async fn disk_hit_promotion_does_not_await_spill() {
+    let dir = TempDir::new().expect("tempdir");
+    // The memory tier takes objects up to 1 KiB and holds 1 KiB: the
+    // promotion of the disk entry pushes the one that is in memory
+    // out, and that one goes to the disk.
+    let storage = storage(dir.path(), 1024, 1024 * 1024, 1024 * 1024, 1024);
+    let in_memory = test_key("/in-memory.css");
+    store(storage, &in_memory, &[b'm'; 1024]).await;
+
+    // An entry that is on the disk and fits the memory tier: a hit
+    // on it promotes it.
+    let on_disk = test_key("/on-disk.css");
+    let meta = test_meta(SystemTime::now() + Duration::from_secs(60));
+    let serialized = meta.serialize().expect("serialize");
+    let hex = key::digest_hex(key::digest(&on_disk));
+    storage
+        .disk
+        .put(&hex, &serialized, &[b'd'; 512])
+        .expect("write the entry to the disk");
+
+    // Every permit of the write gate is held: the background spill
+    // waits for one of them.
+    let gate = storage.spill_writes.clone();
+    let mut permits = Vec::new();
+    for _ in 0..SPILL_WRITES {
+        permits.push(gate.clone().acquire_owned().await.expect("a permit"));
+    }
+
+    // The hit is answered even though the spill cannot start.
+    let span = Span::inactive().handle();
+    let found = tokio::time::timeout(
+        Duration::from_secs(5),
+        storage.lookup(&on_disk, &span),
+    )
+    .await
+    .expect("the lookup must not wait for the spill")
+    .expect("lookup");
+    assert!(found.is_some(), "the entry must be found");
+
+    // The spill is waiting, not lost: the file is not there yet.
+    let (_, body_path) = entry_paths(dir.path(), &in_memory);
+    assert!(
+        !body_path.exists(),
+        "the spill must still be waiting for the write gate"
+    );
+
+    // The gate opens: the spill lands.
+    drop(permits);
+    for _ in 0..100 {
+        if body_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        body_path.exists(),
+        "the spill must be written once the write gate opens"
+    );
+}
+
+/// A revalidation rewrites the metadata and nothing else.
+///
+/// The body of a big object is not read and not written: the file
+/// itself is untouched — its bytes, its identity and its size — and
+/// the metadata file beside it changed.
+#[tokio::test]
+async fn update_meta_rewrites_header_only() {
+    let dir = TempDir::new().expect("tempdir");
+    // The memory tier takes objects up to 1 KiB; the body is 64 KiB,
+    // so the entry lives on the disk.
+    let storage = storage(dir.path(), 1024 * 1024, 1024 * 1024, 1024 * 1024, 1024);
+    let key = test_key("/big.css");
+    store(storage, &key, &[b'x'; 64 * 1024]).await;
+
+    let (meta_path, body_path) = entry_paths(dir.path(), &key);
+    let body_before = fs::read(&body_path).expect("read the body");
+    let body_identity = identity(&body_path);
+    let meta_before = fs::read(&meta_path).expect("read the metadata");
+
+    // The revalidation: the same body, a new freshness.
+    let span = Span::inactive().handle();
+    let fresh = test_meta(SystemTime::now() + Duration::from_secs(120));
+    let updated = storage
+        .update_meta(&key, &fresh, &span)
+        .await
+        .expect("update meta");
+    assert!(updated, "the metadata must be rewritten");
+
+    assert_eq!(
+        fs::read(&body_path).expect("read the body"),
+        body_before,
+        "the body must not change"
+    );
+    assert_eq!(
+        identity(&body_path),
+        body_identity,
+        "the body file must not be rewritten"
+    );
+    assert_ne!(
+        fs::read(&meta_path).expect("read the metadata"),
+        meta_before,
+        "the metadata must change"
+    );
 }
 
 #[tokio::test]
@@ -332,14 +577,11 @@ async fn the_clear_empties_both_tiers() {
         storage.lookup(&big, &span).await.expect("lookup").is_none(),
         "the entry must be gone"
     );
-    // The file itself is gone, not just the index.
-    let hex = key::digest_hex(key::digest(&big));
+    // The files themselves are gone, not just the index.
+    let (meta_path, body_path) = entry_paths(dir.path(), &big);
     assert!(
-        !dir.path()
-            .join(&hex[..2])
-            .join(format!("{hex}.bin"))
-            .exists(),
-        "the file of a deleted entry must be gone"
+        !meta_path.exists() && !body_path.exists(),
+        "the files of a deleted entry must be gone"
     );
 }
 
