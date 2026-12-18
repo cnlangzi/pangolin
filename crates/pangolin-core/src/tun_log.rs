@@ -201,15 +201,27 @@ impl TunLogBuffer {
 
     /// Push an entry to the back of the buffer, evicting the oldest
     /// entry if capacity is exceeded. Never blocks.
+    ///
+    /// The evicted entry is released **outside** the lock
+    /// (issue #335): dropping the last reference to an entry frees
+    /// its strings, and doing that while the lock is held would
+    /// stall every other push behind the deallocation.
     pub fn push(&self, entry: Arc<TunLogEntry>) {
         if self.capacity == 0 {
             return;
         }
-        let mut entries = self.entries.lock();
-        if entries.len() >= self.capacity {
-            entries.pop_front();
-        }
-        entries.push_back(entry);
+        let evicted = {
+            let mut entries = self.entries.lock();
+            let evicted = if entries.len() >= self.capacity {
+                entries.pop_front()
+            } else {
+                None
+            };
+            entries.push_back(entry);
+            evicted
+        };
+        // The guard is gone by now — the drop below runs unlocked.
+        drop(evicted);
     }
 
     /// Snapshot the buffer in chronological order (oldest first).

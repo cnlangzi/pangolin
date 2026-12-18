@@ -35,12 +35,16 @@ fn entry_with_path(ua: Option<&str>, path: &str) -> AccessLogEntry {
     e
 }
 
-fn bot_entry(ua: &str, path: &str) -> BotLogEntry {
+fn bot_entry(ua: &str, path: &str) -> Arc<BotLogEntry> {
     // The path is plumbed through so tests can verify
     // per-path ring-buffer eviction and JSONL contents — the
     // earlier version silently dropped it, which masked the
     // eviction bug until the first run.
-    BotLogEntry::from_access_log(&entry_with_path(Some(ua), path), bot()).unwrap()
+    //
+    // The entry comes back shared (issue #335): the ring buffer,
+    // the writer queue and the live channel all hold the same
+    // allocation.
+    Arc::new(BotLogEntry::from_access_log(&entry_with_path(Some(ua), path), bot()).unwrap())
 }
 
 #[test]

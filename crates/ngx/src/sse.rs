@@ -63,10 +63,10 @@ use hyper::body::Frame;
 use log::{info, warn};
 use pangolin_core::AccessLogEntry;
 use pangolin_core::BotLogEntry;
+use pangolin_core::LogSubscription;
 use pangolin_core::RefererLogEntry;
 use pangolin_core::TunLogEntry;
 use serde_json::json;
-use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
@@ -102,7 +102,7 @@ async fn handle_stream<T, Sub, Rep, Enc>(
 ) -> hyper::Response<AdminBody>
 where
     T: Clone + Send + 'static,
-    Sub: FnOnce(&App) -> broadcast::Receiver<T> + Send,
+    Sub: FnOnce(&App) -> LogSubscription<T> + Send,
     Rep: FnOnce(&App) -> Vec<T> + Send,
     Enc: Fn(&T) -> Bytes + Send + Sync + 'static,
 {
@@ -245,7 +245,13 @@ where
 /// The state one SSE stream carries from frame to frame.
 struct SseState<T, Enc> {
     /// The broadcast channel the live entries arrive on.
-    rx: broadcast::Receiver<T>,
+    ///
+    /// A [`LogSubscription`] rather than a bare receiver: it carries
+    /// the guard that keeps the channel's subscriber count honest
+    /// (issue #335). The count is what lets the request path skip
+    /// the channel's lock while nobody listens, so it has to drop
+    /// exactly when this stream does.
+    rx: LogSubscription<T>,
     /// The frames that are already known — the replay and its
     /// comment.
     pending: VecDeque<Bytes>,
@@ -413,8 +419,13 @@ fn frame_data(entry: &AccessLogEntry) -> Bytes {
 /// Kept as a separate helper so the wire format is locked down
 /// per-stream (a future field addition to `BotLogEntry` won't
 /// accidentally leak into the access-log stream's frames).
-fn frame_bot_data(entry: &BotLogEntry) -> Bytes {
-    let json = serde_json::to_string(entry).unwrap_or_else(|_| "{}".to_string());
+///
+/// The entry travels as an `Arc` — one allocation, shared by the
+/// ring buffer, the channel and every subscriber (issue #335). The
+/// frame is built from the value inside it, so the JSON bytes are
+/// the ones they have always been.
+fn frame_bot_data(entry: &Arc<BotLogEntry>) -> Bytes {
+    let json = serde_json::to_string(&**entry).unwrap_or_else(|_| "{}".to_string());
     let mut buf = Vec::with_capacity(json.len() + 8);
     buf.extend_from_slice(b"data: ");
     buf.extend_from_slice(json.as_bytes());
@@ -428,8 +439,13 @@ fn frame_bot_data(entry: &BotLogEntry) -> Bytes {
 /// Kept as a separate helper so the wire format is locked down
 /// per-stream (a future field addition to `RefererLogEntry` won't
 /// accidentally leak into the other streams' frames).
-fn frame_referer_data(entry: &RefererLogEntry) -> Bytes {
-    let json = serde_json::to_string(entry).unwrap_or_else(|_| "{}".to_string());
+///
+/// The entry travels as an `Arc` — one allocation, shared by the
+/// ring buffer, the channel and every subscriber (issue #335). The
+/// frame is built from the value inside it, so the JSON bytes are
+/// the ones they have always been.
+fn frame_referer_data(entry: &Arc<RefererLogEntry>) -> Bytes {
+    let json = serde_json::to_string(&**entry).unwrap_or_else(|_| "{}".to_string());
     let mut buf = Vec::with_capacity(json.len() + 8);
     buf.extend_from_slice(b"data: ");
     buf.extend_from_slice(json.as_bytes());
