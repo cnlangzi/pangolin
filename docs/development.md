@@ -565,7 +565,7 @@ the same issues for your code.
 ## Load testing
 
 `make bench` runs a reproducible local load-test baseline for the data
-plane: four fixed scenarios against a temporary backend, gateway and
+plane: five fixed scenarios against a temporary backend, gateway and
 tun. The output is a copy-pasteable table for performance pull requests.
 
 ### Dependencies
@@ -613,7 +613,7 @@ tun transport, and one row per scenario:
 
 | Column | Meaning |
 | --- | --- |
-| `Scenario` | `direct-http`, `tun-backend`, `cache-hit` or `tls-new-connection` |
+| `Scenario` | `direct-http`, `tun-backend`, `cache-hit`, `cache-hit-big` or `tls-new-connection` |
 | `RPS` | Completed requests per second |
 | `p50(ms)` / `p99(ms)` | Median / 99th-percentile latency in milliseconds |
 | `Gateway CPU (%)` | Cumulative CPU time of the gateway supervisor and its generation process during the scenario, divided by wall-clock duration, times 100 |
@@ -624,11 +624,12 @@ stdout carries only the summary. On a readiness timeout or a scenario
 failure the script prints the tail of the relevant logs and exits
 non-zero.
 
-The four scenarios are:
+The five scenarios are:
 
 - `direct-http` — `http://127.0.0.1:<http_port>/plain` with `Host: direct.bench.test`;
 - `tun-backend` — the same request with `Host: tun.bench.test`, routed through the tun to the backend;
 - `cache-hit` — `/asset.css` with `Host: cache.bench.test`, warmed before timing;
+- `cache-hit-big` — `/asset-big.css` with `Host: cache.bench.test`, a 1 MiB asset warmed before timing: the same hit on a body big enough for the copy of it to show;
 - `tls-new-connection` — `https://localhost:<https_port>/plain` with `Host: localhost`, opening a new TLS connection per request to measure the SNI callback path.
 
 ### Isolation and cleanup
