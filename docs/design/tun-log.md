@@ -259,6 +259,14 @@ missing/invalid session cookie, and the body names the stream:
 The ring buffer is capped at `MAX_TUN_LOG_BUFFER` (10 000 entries), so
 an accidental `recent: usize::MAX` cannot turn into a huge allocation.
 
+The row is built once and **shared**: the ring buffer, the live channel
+and every subscriber hold the same `Arc<TunLogEntry>` (issue #224), and
+the ring buffer releases the evicted row outside its lock, so a
+deallocation never holds up the next push (issue #335). The live channel
+is a `LogBroadcast`, so the request path does not take the channel's
+lock while no page is subscribed — see
+[`access-log.md`](./access-log.md).
+
 Set `log.tun.recent: 0` to disable the replay — the live stream still
 works. `log.tun.capacity: 0` is taken as `max(1)`, because
 `tokio::sync::broadcast` requires a capacity of at least 1.

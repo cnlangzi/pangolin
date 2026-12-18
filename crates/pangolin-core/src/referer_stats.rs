@@ -7,10 +7,17 @@
 //!
 //! ## Storage
 //!
-//! Single `parking_lot::RwLock<HashMap<…>>`. DashMap would also work
-//! but the cardinality is small (one row per unique pair) and a plain
-//! `RwLock` has lower per-op overhead in the uncontended case — which
-//! is the steady state for a low-volume referral stream.
+//! Single `parking_lot::RwLock<HashMap<…>>`, two levels deep: the
+//! outer key is the `host`, the inner key is the `referer_host`.
+//! DashMap would also work but the cardinality is small (one row per
+//! unique pair) and a plain `RwLock` has lower per-op overhead in the
+//! uncontended case — which is the steady state for a low-volume
+//! referral stream.
+//!
+//! The two levels are what makes the hot path allocation-free
+//! (issue #335): a row is found with two **borrowed** lookups, so a
+//! hit no longer clones the two strings to build a composite key.
+//! The cap counts *pairs*, not hosts.
 //!
 //! ## Why a cap
 //!
@@ -21,6 +28,7 @@
 //! the saturation is visible to the operator via
 //! [`RefererStatsSummary::dropped_unique_pairs`].
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -75,7 +83,22 @@ pub struct RefererStats {
 }
 
 struct RefererStatsInner {
-    rows: HashMap<RowKey, RowData>,
+    /// The rows, two levels deep: `host` → `referer_host` → the row.
+    ///
+    /// The two-level shape is what makes the hot path
+    /// allocation-free (issue #335): the row is found with two
+    /// borrowed lookups, so a hit copies neither the host nor the
+    /// referer host. The flat composite key it replaces had to
+    /// clone both strings to be looked up at all.
+    rows: HashMap<String, HashMap<Cow<'static, str>, RowData>>,
+    /// How many `(referer_host, host)` pairs the table holds — the
+    /// sum of the inner maps' lengths.
+    ///
+    /// The cap counts pairs, not hosts: a table with 50 000 hosts
+    /// and one referrer each is as big as a table with one host and
+    /// 50 000 referrers. The counter is explicit because the outer
+    /// map's length no longer answers the question.
+    pairs: usize,
     /// Number of records dropped because the pair map was already at
     /// [`MAX_UNIQUE_PAIRS`]. Pinned here (not just logged) so the
     /// admin UI can surface "stats are saturated; switch to JSONL for
@@ -84,18 +107,12 @@ struct RefererStatsInner {
 }
 
 /// Hard upper bound on distinct `(referer_host, host)` pairs kept in
-/// memory. The per-row footprint is ~120 B (RowKey + RowData) so
-/// `MAX_UNIQUE_PAIRS = 50_000` caps memory at ≈ 6 MB. Once the cap is
-/// reached, further pairs are dropped — the dropped counter still
+/// memory. The per-row footprint is ~120 B (the inner key + RowData)
+/// so `MAX_UNIQUE_PAIRS = 50_000` caps memory at ≈ 6 MB. Once the cap
+/// is reached, further pairs are dropped — the dropped counter still
 /// ticks, so the operator can see the saturation and pivot to the
 /// JSONL stream (`jq` aggregation) for full visibility.
 pub const MAX_UNIQUE_PAIRS: usize = 50_000;
-
-#[derive(Eq, PartialEq, Hash, Clone)]
-struct RowKey {
-    referer_host: String,
-    host: String,
-}
 
 #[derive(Clone)]
 struct RowData {
@@ -109,6 +126,7 @@ impl RefererStats {
         Arc::new(Self {
             inner: parking_lot::RwLock::new(RefererStatsInner {
                 rows: HashMap::new(),
+                pairs: 0,
                 dropped_unique_cap: 0,
             }),
         })
@@ -135,15 +153,19 @@ impl RefererStats {
 
         {
             let mut g = self.inner.write();
-            let key = RowKey {
-                referer_host: entry.referer_host.clone(),
-                host: entry.host.clone(),
-            };
-            if let Some(row) = g.rows.get_mut(&key) {
-                // Hot path: known pair — just bump counters.
+            // The referer host is borrowed, not copied (issue #335):
+            // the hot path below looks it up without building a key.
+            let referer_host: &str = &entry.referer_host;
+
+            // Hot path: known pair — just bump counters. The borrow
+            // of the row map ends with the last use of `row`, so the
+            // counters below can take the guard itself.
+            if let Some(rows) = g.rows.get_mut(entry.host.as_str())
+                && let Some(row) = rows.get_mut(referer_host)
+            {
                 row.hits += 1;
                 row.last_seen = entry.timestamp;
-            } else if g.rows.len() >= MAX_UNIQUE_PAIRS {
+            } else if g.pairs >= MAX_UNIQUE_PAIRS {
                 // Cold path, saturated cap.
                 g.dropped_unique_cap += 1;
                 // Capture the rate-limit trigger under the lock; the
@@ -154,13 +176,14 @@ impl RefererStats {
                 }
             } else {
                 // Cold path, new pair.
-                g.rows.insert(
-                    key,
+                g.rows.entry(entry.host.clone()).or_default().insert(
+                    Cow::Owned(entry.referer_host.clone()),
                     RowData {
                         hits: 1,
                         last_seen: entry.timestamp,
                     },
                 );
+                g.pairs += 1;
             }
         }
 
@@ -203,20 +226,28 @@ impl RefererStats {
         let mut top = TopN::new(n);
         let mut unique_pairs = 0usize;
         let mut total_hits = 0u64;
-        for (key, data) in g.rows.iter() {
-            if !in_scope(&key.host) {
+        for (host, rows) in g.rows.iter() {
+            // The scope is a property of the host, so a host that is
+            // out of scope is skipped as a whole bucket (issue #335).
+            if !in_scope(host.as_str()) {
                 continue;
             }
-            unique_pairs += 1;
-            total_hits += data.hits;
-            top.offer(RankedRefererRow { key, data });
+            for (referer_host, data) in rows.iter() {
+                unique_pairs += 1;
+                total_hits += data.hits;
+                top.offer(RankedRefererRow {
+                    host: host.as_str(),
+                    referer_host: referer_host.as_ref(),
+                    data,
+                });
+            }
         }
         let rows = top
             .into_best_first()
             .into_iter()
             .map(|ranked| RefererStatsRow {
-                referer_host: ranked.key.referer_host.clone(),
-                host: ranked.key.host.clone(),
+                referer_host: ranked.referer_host.to_string(),
+                host: ranked.host.to_string(),
                 hits: ranked.data.hits,
                 last_seen: ranked.data.last_seen,
             })
@@ -240,11 +271,15 @@ impl RefererStats {
 /// them is exactly the work the top-N query exists to avoid. Only
 /// the rows that make it into the result are cloned.
 ///
+/// The two keys are borrowed separately — the host from the outer
+/// map, the referer host from the inner one (issue #335).
+///
 /// The `Ord` implementation ranks the better row as the greater one
 /// — more hits, then a smaller referrer host, then a smaller host.
 /// That is the convention [`TopN`] expects.
 struct RankedRefererRow<'a> {
-    key: &'a RowKey,
+    host: &'a str,
+    referer_host: &'a str,
     data: &'a RowData,
 }
 
@@ -267,8 +302,8 @@ impl Ord for RankedRefererRow<'_> {
         self.data
             .hits
             .cmp(&other.data.hits)
-            .then_with(|| other.key.referer_host.cmp(&self.key.referer_host))
-            .then_with(|| other.key.host.cmp(&self.key.host))
+            .then_with(|| other.referer_host.cmp(self.referer_host))
+            .then_with(|| other.host.cmp(self.host))
     }
 }
 

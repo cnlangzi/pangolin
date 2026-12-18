@@ -32,6 +32,7 @@ pub mod embedded_migrations;
 pub mod error;
 pub mod events;
 pub mod index;
+pub mod log_broadcast;
 pub mod normalize;
 pub mod parse;
 pub mod pgl;
@@ -73,6 +74,7 @@ pub use dashboard::DashboardStatus;
 pub use error::{DbError, PangolinError, Result};
 pub use events::{AccessLogBuffer, AccessLogEntry, Event, EventBuffer, EventType, MAX_EVENTS};
 pub use index::{Indexes, TunnelClassification, host_matches_domains, lookup_site, site_of_host};
+pub use log_broadcast::{LogBroadcast, LogSubscription};
 pub use parse::{
     BackendScheme, ParseError, TUN_NAME_MAX, detect_scheme, file_url_to_path, is_valid_domain,
     is_valid_tun_name, matches_tun_name_charset, parse_backend,

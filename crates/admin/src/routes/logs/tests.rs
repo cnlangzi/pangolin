@@ -80,6 +80,7 @@ fn record_one_googlebot_on(app: &App, host: &str) {
     // Drive the same path `App::push_access_log` would —
     // bypass the broadcast fan-out (which needs a tokio
     // runtime) and just touch the sinks the render depends on.
+    let bot_entry = std::sync::Arc::new(bot_entry);
     app.bot_log_recent.push(bot_entry.clone());
     app.bot_stats.record(&bot_entry);
 }
