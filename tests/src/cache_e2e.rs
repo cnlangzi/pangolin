@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use scraper::{Html, Selector};
@@ -25,6 +25,19 @@ use crate::harness::{
 // ---------------------------------------------------------------------------
 // Mock backend
 // ---------------------------------------------------------------------------
+
+/// The path the origin is slow on.
+///
+/// The response carries a `Set-Cookie`, so it is not cacheable — the
+/// shape of a hot key the cache can never hold.
+const SLOW_PATH: &str = "/slow.css";
+
+/// How long the origin takes on [`SLOW_PATH`].
+///
+/// The latency of a request is what tells a request that waited for
+/// the cache lock from one that did not: the waiters pay the
+/// origin's latency twice.
+const ORIGIN_DELAY: Duration = Duration::from_millis(200);
 
 /// What the backend saw of one request.
 #[derive(Debug, Clone, Default)]
@@ -41,6 +54,7 @@ struct CountingBackend {
     addr: String,
     requests: Arc<AtomicUsize>,
     seen: Arc<tokio::sync::Mutex<Vec<Seen>>>,
+    per_path: Arc<tokio::sync::Mutex<HashMap<String, usize>>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -85,6 +99,12 @@ impl CountingBackend {
                         path: path.clone(),
                         conditional,
                     });
+                    // The slow path: the origin takes its time, so a
+                    // test can tell a request that waited for the
+                    // cache lock from one that did not.
+                    if path == SLOW_PATH {
+                        tokio::time::sleep(ORIGIN_DELAY).await;
+                    }
                     let response = answer(&path, conditional, count);
                     let _ = stream.write_all(response.as_bytes()).await;
                 });
@@ -94,6 +114,7 @@ impl CountingBackend {
             addr,
             requests,
             seen,
+            per_path,
             handle,
         }
     }
@@ -101,6 +122,11 @@ impl CountingBackend {
     /// How many requests the backend has seen.
     fn count(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
+    }
+
+    /// How many requests the backend has seen for one path.
+    async fn count_for(&self, path: &str) -> usize {
+        self.per_path.lock().await.get(path).copied().unwrap_or(0)
     }
 
     /// What the backend saw.
@@ -151,6 +177,9 @@ fn answer(path: &str, conditional: bool, count: usize) -> String {
         "/nostore.css" => headers.push(("Cache-Control", "no-store".to_string())),
         "/private.css" => headers.push(("Cache-Control", "private".to_string())),
         "/cookie.css" => headers.push(("Set-Cookie", "sid=1".to_string())),
+        // The slow path: not cacheable, and slow enough that the
+        // latency of a request says whether it waited for the lock.
+        SLOW_PATH => headers.push(("Set-Cookie", "sid=1".to_string())),
         // Stored, but stale from the moment it lands: the next read
         // revalidates it with a conditional request.
         "/revalidate.css" => headers.push(("Cache-Control", "no-cache".to_string())),
@@ -259,6 +288,31 @@ fn header(response: &str, name: &str) -> Option<String> {
         .filter_map(|line| line.split_once(':'))
         .find(|(header, _)| header.trim().eq_ignore_ascii_case(name))
         .map(|(_, value)| value.trim().to_string())
+}
+
+/// A wave of concurrent requests for the slow path.
+///
+/// Every request gets its own connection and they all start at the
+/// same time, so they reach the cache together. The latency of each
+/// of them is what the test reads: a request that waited for the
+/// cache lock pays the origin's latency twice.
+async fn wave(addr: &str, count: usize) -> Vec<(Duration, String)> {
+    let mut requests = Vec::new();
+    for _ in 0..count {
+        let addr = addr.to_string();
+        requests.push(tokio::spawn(async move {
+            let started = Instant::now();
+            let response = request(&addr, "cache.test", "GET", SLOW_PATH, &[]).await;
+            (started.elapsed(), response)
+        }));
+    }
+    let mut answers = Vec::new();
+    for request in requests {
+        let (latency, response) = request.await.expect("the request task");
+        assert!(response.contains("200 OK"), "{response}");
+        answers.push((latency, response));
+    }
+    answers
 }
 
 // ---------------------------------------------------------------------------
@@ -552,6 +606,71 @@ async fn cache_e2e_the_responses_the_origin_refuses_to_share_are_not_stored() {
         8,
         "none of these four responses may be stored"
     );
+}
+
+/// A key that cannot be cached is not waited for.
+///
+/// The origin sets a cookie, so the response is never stored. The
+/// first wave of requests teaches the cache that; the second wave
+/// skips the cache — and with it the lock — so every request pays
+/// the origin's latency once instead of twice.
+///
+/// Without the predictor, the second wave takes the cache lock like
+/// the first one: one request writes, the others wait for it, the
+/// writer finds the response uncacheable and gives the lock up, and
+/// the waiters fetch from the origin themselves. Their latency is
+/// the origin's latency twice.
+#[tokio::test]
+async fn uncacheable_hot_key_skips_cache_lock_after_first_miss() {
+    const WAVES: usize = 4;
+    let backend = CountingBackend::start().await;
+    let ngx = start_gateway(&backend, &cache_config(1)).await;
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+
+    // The first wave: the cache does not know the key yet, so the
+    // requests take the cache lock and the waiters pay the origin's
+    // latency twice.
+    let first = wave(&addr, WAVES).await;
+    assert_eq!(
+        backend.count_for(SLOW_PATH).await,
+        WAVES,
+        "the first wave must reach the origin"
+    );
+    let first_slowest = first
+        .iter()
+        .map(|(latency, _)| *latency)
+        .max()
+        .expect("the wave has requests");
+    assert!(
+        first_slowest >= ORIGIN_DELAY * 3 / 2,
+        "the first wave must have waited for the cache lock: {first_slowest:?}"
+    );
+
+    // The second wave: the key is remembered as uncacheable, so the
+    // requests do not take the cache lock at all.
+    let before = backend.count_for(SLOW_PATH).await;
+    let second = wave(&addr, WAVES).await;
+    assert_eq!(
+        backend.count_for(SLOW_PATH).await - before,
+        WAVES,
+        "the second wave must reach the origin"
+    );
+
+    // Every request of the second wave paid the origin's latency
+    // once — not twice.
+    for (latency, response) in &second {
+        assert!(
+            *latency < ORIGIN_DELAY * 3 / 2,
+            "a request must not wait for the cache lock: {latency:?}"
+        );
+        // A bypassed request is a miss, not a hit: the header the
+        // client reads does not change.
+        assert_eq!(
+            header(response, "X-Cache").as_deref(),
+            Some("MISS"),
+            "{response}"
+        );
+    }
 }
 
 /// A `no-cache` response is stored, but it is stale from the start.

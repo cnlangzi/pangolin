@@ -1310,7 +1310,7 @@ impl ProxyHttp for AppProxy {
             }
             session
                 .cache
-                .enable(cache.storage, None, None, Some(cache.lock), None);
+                .enable(cache.storage, None, Some(cache.predictor), Some(cache.lock), None);
             return Ok(());
         }
         // Only `GET` is cacheable: a `HEAD` answers with the same
@@ -1331,9 +1331,13 @@ impl ProxyHttp for AppProxy {
             return Ok(());
         }
         ctx.cache_enabled = true;
+        // The **predictor** is the engine's own: it remembers the keys
+        // whose response turned out to be uncacheable, and the next
+        // request for one of them bypasses the cache — and with it
+        // the cache lock (issue #334).
         session
             .cache
-            .enable(cache.storage, None, None, Some(cache.lock), None);
+            .enable(cache.storage, None, Some(cache.predictor), Some(cache.lock), None);
         session.cache.set_admission_policy(cache.admission);
         session.cache.set_max_file_size_bytes(
             usize::try_from(cache.config.max_object_size).unwrap_or(usize::MAX),
