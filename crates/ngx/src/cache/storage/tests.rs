@@ -354,10 +354,14 @@ async fn the_clear_empties_both_tiers() {
 fn a_clear_that_races_with_an_insert_leaves_the_counters_right() {
     let tier = Arc::new(MemoryTier::new(1024 * 1024, 1024 * 1024));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // One body for every store: a `Bytes` clone is a refcount bump
+    // and not a copy.
+    let body = Bytes::from(vec![b'x'; 4096]);
 
     let writers: Vec<_> = (0..4)
         .map(|worker| {
             let tier = tier.clone();
+            let body = body.clone();
             std::thread::spawn(move || {
                 for i in 0..20_000 {
                     // Every digest gets its own entry: an entry
@@ -365,11 +369,7 @@ fn a_clear_that_races_with_an_insert_leaves_the_counters_right() {
                     // and the ring have to agree about where it
                     // sits.
                     let digest = (worker * 20_000 + i) as u128;
-                    tier.store(
-                        digest,
-                        (Vec::new(), Vec::new()),
-                        Bytes::from(vec![b'x'; 4096]),
-                    );
+                    tier.store(digest, (Vec::new(), Vec::new()), body.clone());
                     // The byte counter must describe the tier:
                     // it is the sum of the entries' sizes.
                     let (bytes, sizes) = tier.occupancy();
@@ -519,30 +519,68 @@ fn memory_tier_concurrent_hits_do_not_take_write_lock() {
 /// The eviction keeps the entry that was hit.
 ///
 /// The tier is over its budget and the eviction walks the ring: an
-/// entry that was used since the last look gets a second chance
-/// (the CLOCK's second chance), and the entry that was not used is
-/// the one that goes.
-#[test]
-fn memory_tier_keeps_a_hot_entry_while_the_cold_ones_go() {
+/// entry that was used since the last look gets a second chance (the
+/// CLOCK's second chance), and the entry that was not used is the one
+/// that goes.
+///
+/// The hit goes through the storage, because that is where an entry
+/// earns its second chance: a **served** entry is marked, and an
+/// entry whose metadata cannot be read is not served.
+#[tokio::test]
+async fn memory_tier_keeps_a_hot_entry_while_the_cold_ones_go() {
+    let dir = TempDir::new().expect("tempdir");
     // The budget holds three of the four entries.
-    let body = Bytes::from_static(b"0123456789abcdef");
-    let tier = MemoryTier::new(3 * 16, 1024 * 1024);
-    for index in 0..3u128 {
-        tier.store(index, (Vec::new(), Vec::new()), body.clone());
+    let storage = storage(dir.path(), 3 * 16, 1024 * 1024, 1024 * 1024, 1024 * 1024);
+    let body = b"0123456789abcdef";
+    let keys: Vec<CacheKey> = (0..3)
+        .map(|index| test_key(&format!("/a{index}.css")))
+        .collect();
+    for key in &keys {
+        store(storage, key, body).await;
     }
-    // The first entry is hit: the eviction has to give it a second
+
+    // The first entry is served: the eviction has to give it a second
     // chance.
-    assert!(tier.get(0).is_some(), "the entry must be there");
+    let span = Span::inactive().handle();
+    assert!(
+        storage
+            .lookup(&keys[0], &span)
+            .await
+            .expect("lookup")
+            .is_some(),
+        "the entry must be there"
+    );
 
     // The fourth entry does not fit: one of the three has to go.
-    tier.store(3, (Vec::new(), Vec::new()), body.clone());
+    let fourth = test_key("/a3.css");
+    store(storage, &fourth, body).await;
 
-    assert!(tier.get(0).is_some(), "the hot entry must stay");
-    assert!(tier.get(1).is_none(), "the cold entry must go");
-    assert!(tier.get(2).is_some(), "the cold entry stays this once");
-    assert!(tier.get(3).is_some(), "the new entry must be there");
-    assert_eq!(tier.entry_count(), 3, "the tier must hold three entries");
-    assert_eq!(tier.bytes(), 3 * 16, "the tier must hold three bodies");
+    assert!(
+        storage.memory.get(key::digest(&keys[0])).is_some(),
+        "the hot entry must stay"
+    );
+    assert!(
+        storage.memory.get(key::digest(&keys[1])).is_none(),
+        "the cold entry must go"
+    );
+    assert!(
+        storage.memory.get(key::digest(&keys[2])).is_some(),
+        "the other cold entry stays this once"
+    );
+    assert!(
+        storage.memory.get(key::digest(&fourth)).is_some(),
+        "the new entry must be there"
+    );
+    assert_eq!(
+        storage.memory_usage().1,
+        3,
+        "the tier must hold three entries"
+    );
+    assert_eq!(
+        storage.memory_usage().0,
+        3 * 16,
+        "the tier must hold three bodies"
+    );
 }
 
 /// A purge drops the entry it names.

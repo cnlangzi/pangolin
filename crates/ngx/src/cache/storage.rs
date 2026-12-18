@@ -220,6 +220,9 @@ impl Storage for EdgeCacheStorage {
         if let Some(entry) = self.memory.get(digest)
             && let Some(meta) = entry.meta()
         {
+            // The entry is served: it earns the second chance of the
+            // eviction.
+            entry.mark_used();
             self.counters.record_hit();
             return Ok(Some((meta, Box::new(EdgeHitHandler::new(entry)))));
         }
@@ -250,10 +253,19 @@ impl Storage for EdgeCacheStorage {
             match CacheMeta::deserialize(&internal, &header) {
                 Ok(meta) => {
                     // A disk hit warms the memory tier: the next read
-                    // of this key is served from RAM.
-                    let (entry, spilled) =
-                        self.memory
-                            .entry(digest, (internal, header), Bytes::from(body));
+                    // of this key is served from RAM. An object the
+                    // tier does not take is served from here, and the
+                    // tier is not touched for it — not even for its
+                    // write lock.
+                    let body = Bytes::from(body);
+                    let (entry, spilled) = if self.memory.accepts(body.len() as u64) {
+                        self.memory.entry(digest, (internal, header), body)
+                    } else {
+                        (
+                            Arc::new(MemoryEntry::new(digest, (internal, header), body)),
+                            Vec::new(),
+                        )
+                    };
                     self.spill(spilled).await;
                     self.counters.record_hit();
                     self.publish_usage();
@@ -364,6 +376,11 @@ fn slot_index(packed: u64) -> usize {
 }
 
 /// An object the memory tier holds.
+///
+/// An entry belongs to **one** digest: the index and the ring have to
+/// agree about where it sits, and the eviction takes the entry out of
+/// the index by the digest it is filed under. The tier builds the
+/// entry itself, so the two cannot disagree.
 struct MemoryEntry {
     /// The digest of the key the object is stored under.
     ///
@@ -415,6 +432,18 @@ impl MemoryEntry {
     fn meta(&self) -> Option<CacheMeta> {
         let guard = self.meta.read().ok()?;
         CacheMeta::deserialize(&guard.0, &guard.1).ok()
+    }
+
+    /// Mark the entry as used.
+    ///
+    /// The eviction scan gives an entry that was used since the last
+    /// look a second chance, and this is the bit that says so.
+    ///
+    /// The caller marks the entry when it is **served**: an entry
+    /// whose metadata cannot be read is not served, and must not keep
+    /// its bytes in the tier for ever.
+    fn mark_used(&self) {
+        self.referenced.store(true, Ordering::Relaxed);
     }
 }
 
@@ -531,7 +560,9 @@ impl ClassRing {
     ///
     /// The walk ends after two turns around the ring: the first turn
     /// clears the bit of every entry it meets, so the second turn
-    /// finds one that is clear.
+    /// finds one that is clear. The ring is compacted when it grows
+    /// sparse, so a turn is over the entries the class holds and not
+    /// over the slots it used to hold.
     fn victim(&mut self) -> Option<Arc<MemoryEntry>> {
         if self.len == 0 || self.slots.is_empty() {
             return None;
@@ -553,6 +584,15 @@ impl ClassRing {
             return Some(entry);
         }
         None
+    }
+
+    /// Whether the ring holds more free slots than occupied ones.
+    ///
+    /// A class that once held many entries keeps a long ring after
+    /// they are gone, and the eviction would walk the empty slots one
+    /// by one. The ring is compacted when it gets that sparse.
+    fn is_sparse(&self) -> bool {
+        self.len * 2 < self.slots.len()
     }
 
     /// Drop every entry the ring holds.
@@ -592,19 +632,51 @@ impl MemoryState {
             return;
         };
         class.ring.release(slot_index(packed));
+        self.compact(index);
+    }
+
+    /// Drop the free slots of a class and renumber the entries that
+    /// stay.
+    ///
+    /// The renumbering moves the entries, so their slot fields follow
+    /// them: an entry always knows the slot it occupies. The cost is
+    /// one pass over the entries that stay, and it is paid only when
+    /// the ring has become sparse — so it is amortized over the
+    /// releases that emptied it.
+    fn compact(&mut self, index: usize) {
+        let ring = &mut self.classes[index].ring;
+        if !ring.is_sparse() {
+            return;
+        }
+        let mut kept: Vec<Option<Arc<MemoryEntry>>> = Vec::with_capacity(ring.len);
+        for entry in ring.slots.drain(..).flatten() {
+            kept.push(Some(entry));
+        }
+        for (slot, entry) in kept.iter().enumerate() {
+            if let Some(entry) = entry {
+                entry.slot.store(pack_slot(index, slot), Ordering::Relaxed);
+            }
+        }
+        ring.slots = kept;
+        ring.free.clear();
+        ring.hand = 0;
     }
 
     /// Drop the entry the eviction takes next: the **largest** class
     /// first, and within the class the one the CLOCK ring points at.
     fn evict_one(&mut self) -> Option<Arc<MemoryEntry>> {
+        let count = self.classes.len();
         let mut victim = None;
-        for class in self.classes.iter_mut().rev() {
+        let mut index = 0;
+        for (offset, class) in self.classes.iter_mut().rev().enumerate() {
             if let Some(entry) = class.ring.victim() {
                 victim = Some(entry);
+                index = count - 1 - offset;
                 break;
             }
         }
         let victim = victim?;
+        self.compact(index);
         // The entry leaves the index too: the ring is where the
         // eviction finds it, and the index is where the hits find it.
         self.entries.remove(&victim.digest);
@@ -663,15 +735,16 @@ impl MemoryTier {
 
     /// Look an object up.
     ///
-    /// The hit takes the **read** lock: one hash lookup and one
-    /// atomic bit write. It never waits for another hit, and it never
-    /// waits for a writer either — the bit belongs to the entry.
+    /// The hit takes the **read** lock: one hash lookup. It never
+    /// waits for another hit, and it waits for a writer only for as
+    /// long as that writer holds the lock.
+    ///
+    /// The hit does **not** mark the entry as used: the caller marks
+    /// it once the entry is known to be servable — see
+    /// [`MemoryEntry::mark_used`].
     fn get(&self, digest: u128) -> Option<Arc<MemoryEntry>> {
         let state = self.state.read().ok()?;
         let entry = state.entries.get(&digest)?;
-        // The CLOCK reference bit: the eviction scan gives the entry
-        // a second chance when it finds it set.
-        entry.referenced.store(true, Ordering::Relaxed);
         Some(entry.clone())
     }
 
@@ -693,52 +766,65 @@ impl MemoryTier {
         body: Bytes,
     ) -> (Arc<MemoryEntry>, Vec<SpilledEntry>) {
         let entry = Arc::new(MemoryEntry::new(digest, meta, body));
-        let mut spilled = Vec::new();
-        let Ok(mut state) = self.state.write() else {
-            return (entry, spilled);
-        };
-        let size = entry.body.len() as u64;
-        let Some(index) = state.class_of(size) else {
-            return (entry, spilled);
-        };
-
-        // The entry that was under this digest leaves the tier: its
-        // slot is freed and its bytes come off the counter.
-        if let Some(old) = state.entries.remove(&digest) {
-            state.unplace(&old);
-            self.bytes
-                .fetch_sub(old.body.len() as u64, Ordering::Relaxed);
-            self.entries.fetch_sub(1, Ordering::Relaxed);
-        }
-        state.place(index, entry.clone());
-        state.entries.insert(digest, entry.clone());
-        // The accounting happens **inside** the lock, next to the
-        // write it describes. A `clear()` that empties the tier must
-        // not be able to land between the two: the counters would
-        // describe an entry that is no longer there, and the next
-        // eviction would underflow them (issue #260).
-        self.bytes.fetch_add(size, Ordering::Relaxed);
-        self.entries.fetch_add(1, Ordering::Relaxed);
-
-        // The tier is over its budget: the largest class goes first.
-        while self.bytes() > self.budget {
-            let Some(victim) = state.evict_one() else {
-                break;
+        let mut victims = Vec::new();
+        {
+            let Ok(mut state) = self.state.write() else {
+                return (entry, Vec::new());
             };
-            self.bytes
-                .fetch_sub(victim.body.len() as u64, Ordering::Relaxed);
-            self.entries.fetch_sub(1, Ordering::Relaxed);
-            // The metadata may be unreadable — a poisoned lock. The
-            // object is still evicted (the caller accounts for it
-            // either way); it just cannot be spilled to the disk
-            // tier, where it would be unreadable too.
-            let meta = victim.meta.read().ok().map(|guard| guard.clone());
-            spilled.push(SpilledEntry {
-                digest: victim.digest,
-                meta,
-                body: victim.body.clone(),
-            });
+            let size = entry.body.len() as u64;
+            let Some(index) = state.class_of(size) else {
+                return (entry, Vec::new());
+            };
+
+            // The entry that was under this digest leaves the tier: its
+            // slot is freed and its bytes come off the counter.
+            if let Some(old) = state.entries.remove(&digest) {
+                state.unplace(&old);
+                self.bytes
+                    .fetch_sub(old.body.len() as u64, Ordering::Relaxed);
+                self.entries.fetch_sub(1, Ordering::Relaxed);
+            }
+            state.place(index, entry.clone());
+            state.entries.insert(digest, entry.clone());
+            // The accounting happens **inside** the lock, next to the
+            // write it describes. A `clear()` that empties the tier must
+            // not be able to land between the two: the counters would
+            // describe an entry that is no longer there, and the next
+            // eviction would underflow them (issue #260).
+            self.bytes.fetch_add(size, Ordering::Relaxed);
+            self.entries.fetch_add(1, Ordering::Relaxed);
+
+            // The tier is over its budget: the largest class goes first.
+            while self.bytes() > self.budget {
+                let Some(victim) = state.evict_one() else {
+                    break;
+                };
+                self.bytes
+                    .fetch_sub(victim.body.len() as u64, Ordering::Relaxed);
+                self.entries.fetch_sub(1, Ordering::Relaxed);
+                victims.push(victim);
+            }
         }
+
+        // The metadata of the victims is read **outside** the lock: the
+        // clone of it is two allocations per victim, and a sweep that
+        // drops a hundred entries must not keep the hits waiting for
+        // all of them.
+        let spilled = victims
+            .into_iter()
+            .map(|victim| {
+                // The metadata may be unreadable — a poisoned lock. The
+                // object was evicted either way; it just cannot be
+                // spilled to the disk tier, where it would be
+                // unreadable too.
+                let meta = victim.meta.read().ok().map(|guard| guard.clone());
+                SpilledEntry {
+                    digest: victim.digest,
+                    meta,
+                    body: victim.body.clone(),
+                }
+            })
+            .collect();
         (entry, spilled)
     }
 

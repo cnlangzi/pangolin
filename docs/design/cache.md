@@ -195,11 +195,11 @@ whole is capped at `cache.memory_size` (64 MiB by default).
 digest to its entry, and the size classes live behind it as one
 **CLOCK ring** each — a ring whose slots hold the entries of that
 class. A hit is one hash lookup under a **read** lock: the readers of
-a hot asset never wait for each other, and they never wait for a
-writer either. An insert, an eviction, a purge and a clear take the
-**write** lock, and the disk write of an entry the tier drops happens
-outside it — a slow disk must not stall the requests being served
-from RAM.
+a hot asset never wait for each other. An insert, an eviction, a purge
+and a clear take the **write** lock, so a hit waits for the writer
+that is running — and for nothing else. The disk write of an entry the
+tier drops happens outside the lock: a slow disk must not stall the
+requests being served from RAM.
 
 The tier's counters are changed under the same write lock as the map
 they describe, so the occupancy and the tier's content cannot drift
@@ -207,9 +207,9 @@ apart (issue #260).
 
 **The body is not copied.** The tier keeps the body as one shared
 buffer, and a hit hands out a **view** of it: the bytes the client
-receives are the bytes the tier holds. A 1 MiB asset costs one
-allocation — the one the origin's bytes made on their way in — and no
-copy on the way out.
+receives are the bytes the tier holds. The body is copied on its way
+in — the origin's chunks are accumulated into one buffer — and never
+on the way out.
 
 **The eviction is approximate.** When the cap is reached, the
 **largest** class is drained first: a small file earns its bytes back
@@ -218,9 +218,9 @@ That rule is exact.
 
 *Within* a class it is not. The class is a **CLOCK ring** — the
 second-chance algorithm. A hit sets a reference bit on the entry it
-hit; the eviction scans the ring, and an entry whose bit is set is
-given a second chance (the bit is cleared and the scan moves on). The
-first entry with a clear bit is the one that goes. A hot entry
+**serves**; the eviction scans the ring, and an entry whose bit is set
+is given a second chance (the bit is cleared and the scan moves on).
+The first entry with a clear bit is the one that goes. A hot entry
 therefore survives an eviction that a strict least-recently-used order
 would have dropped it in. The price is an approximation: two entries
 that were used at about the same time can be evicted in either order.
