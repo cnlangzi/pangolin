@@ -74,8 +74,10 @@ const SPILL_WRITES: usize = 4;
 /// How many spills may be waiting to be written.
 ///
 /// The request path takes a slot without waiting; a spill that finds
-/// the gate full is dropped.
-const SPILL_SLOTS: usize = 4;
+/// the gate full is dropped. The gate is wider than the write gate:
+/// the writes queue up behind each other, and the queue is what the
+/// drop protects.
+const SPILL_SLOTS: usize = 16;
 
 /// The magic at the head of an entry's metadata file.
 const META_MAGIC: [u8; 4] = *b"PGLM";
@@ -102,6 +104,18 @@ pub struct EdgeCacheStorage {
     spill_writes: Arc<Semaphore>,
     /// The gate the request path takes a slot from to enqueue a spill.
     spill_slots: Arc<Semaphore>,
+    /// The generation of the cache's contents.
+    ///
+    /// A purge or a clear bumps it. The spills that were queued
+    /// before are dropped: an entry the operator removed must not
+    /// come back from the background (issue #334).
+    epoch: AtomicU64,
+    /// The number of spills that were dropped.
+    ///
+    /// The first one is a warning, the rest are debug lines: a
+    /// burst of evictions would otherwise write a warning per
+    /// eviction.
+    dropped_spills: AtomicU64,
 }
 
 impl EdgeCacheStorage {
@@ -127,6 +141,8 @@ impl EdgeCacheStorage {
             max_object_size: usize::try_from(max_object_size).unwrap_or(usize::MAX),
             spill_writes: Arc::new(Semaphore::new(SPILL_WRITES)),
             spill_slots: Arc::new(Semaphore::new(SPILL_SLOTS)),
+            epoch: AtomicU64::new(0),
+            dropped_spills: AtomicU64::new(0),
         };
         storage.publish_usage();
         storage
