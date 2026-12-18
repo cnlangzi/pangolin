@@ -176,7 +176,7 @@ fn a_custom_lb_site_with_no_header_names_has_no_visitor_ip() {
 
     let peer: SocketAddr = "1.2.3.4:5555".parse().unwrap();
     let authoritative =
-        crate::client_ip::resolve_authoritative(&cfg, Some(peer), |_| Some("9.9.9.9".into()));
+        crate::client_ip::resolve_authoritative(&cfg, Some(peer), |_| Some("9.9.9.9"));
     assert_eq!(authoritative, None, "there is no authoritative visitor IP");
 
     // The access log falls back to the peer.
@@ -258,7 +258,7 @@ fn a_direct_site_in_a_cloudflare_deployment_resolves_the_peer() {
     let peer: SocketAddr = "1.2.3.4:5555".parse().unwrap();
     let ip = crate::client_ip::resolve_authoritative(&cfg, Some(peer), |name| {
         if name == "CF-Connecting-IP" {
-            Some("203.0.113.7".to_string())
+            Some("203.0.113.7")
         } else {
             None
         }
@@ -283,7 +283,7 @@ fn a_cloudflare_site_in_a_direct_deployment_reads_the_header() {
     let peer: SocketAddr = "1.2.3.4:5555".parse().unwrap();
     let ip = crate::client_ip::resolve_authoritative(&cfg, Some(peer), |name| {
         if name == "CF-Connecting-IP" {
-            Some("203.0.113.7".to_string())
+            Some("203.0.113.7")
         } else {
             None
         }

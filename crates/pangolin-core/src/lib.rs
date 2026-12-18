@@ -72,7 +72,9 @@ pub use credential::{DashApiError, is_valid_token, validate_dash_api};
 pub use dashboard::DashboardStatus;
 pub use error::{DbError, PangolinError, Result};
 pub use events::{AccessLogBuffer, AccessLogEntry, Event, EventBuffer, EventType, MAX_EVENTS};
-pub use index::{Indexes, TunnelClassification, host_matches_domains, lookup_site, site_of_host};
+pub use index::{
+    Indexes, SiteBackend, TunnelClassification, host_matches_domains, lookup_site, site_of_host,
+};
 pub use parse::{
     BackendScheme, ParseError, TUN_NAME_MAX, detect_scheme, file_url_to_path, is_valid_domain,
     is_valid_tun_name, matches_tun_name_charset, parse_backend,
@@ -89,7 +91,7 @@ pub use proxy::{
     BackendTarget, FILE_STREAM_CHUNK_SIZE, FILE_STREAM_THRESHOLD, FileChunkReader, HeaderPolicy,
     HttpRequest, HttpResponse, ProxyCtx, ResponseBody, STREAMING_HEADER_NAMES, Scheme,
     apply_proxy_policy, error_response, is_streaming_header, is_streaming_request,
-    parse_backend_to_target, serve_file_target,
+    parse_backend_to_target, parse_backend_url, serve_file_target,
 };
 pub use ratelimit::{
     ClientGeo, IpRule, IpRules, LimitDecision, OverLimitClient, RateLimitPolicy, RateLimitSnapshot,
