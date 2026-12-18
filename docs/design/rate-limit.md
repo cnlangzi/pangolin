@@ -203,6 +203,32 @@ The hash is a splitmix64 finaliser over the client's 16-byte address
 representation, so structured IPv4 addresses do not cluster in the low
 bits that the mask selects.
 
+### The blocked clients
+
+A fourth structure, one per site, holds the **clients the site
+rejected**: at most 1024 client addresses, one entry each. The entry
+carries the counters of that client and the evidence the operator
+sees on the rate-limit page — the country and the region, the bot
+name, the reputation verdict and the user agent. The list is what
+the dashboard's "blocked clients" table shows.
+
+Unlike the three tables above it is not direct-mapped and it exists for
+every site, whether its limits are enabled or not: it grows with the
+clients the site actually rejected, up to its cap.
+
+The table is a **live view** of the rejections, not an audit log:
+
+- A client that is still being rejected keeps its entry alive — the
+  entry is refreshed on every rejection.
+- An entry that has not been refreshed for **600 seconds** is
+  dropped. The publisher thread sweeps the table once a second, so a
+  site that was attacked once does not stay saturated — and its log
+  flood with it — for the life of the process.
+- A client that is **not** in the table is still rejected, it is just
+  not remembered: it gets no row, no counters and no evidence. That
+  is what happens to every *new* client once the table holds its 1024
+  addresses.
+
 ### Page sketches
 
 The distinct-page count per client IP is a 64-register HyperLogLog
@@ -363,9 +389,24 @@ spoofing.
 ### Logging
 
 A rate-limited request and a rule-blocked request are logged with the
-site, the client IP and the reason. Repeated identical events are
-logged at a reduced rate — the first, then every 1000th — so an
-attack does not flood the log.
+site, the client IP and the reason. There are two cadences:
+
+- A client the limiter **remembers** — one that has an entry in the
+  blocked-clients table — has a counter of its own. Its rejection is
+  logged on the first one and then every 1000th, so an attack does
+  not flood the log.
+- A client the limiter does **not** remember, because the table is
+  full, has no counter of its own. It produces **no line of its
+  own**; the site writes one **summary** line instead — the first
+  dropped rejection and then every 1000th — naming the site, the
+  capacity of the table and the number of rejections the site has
+  dropped so far. The operator sees that the limiter is losing
+  records, without a line per rejected client.
+
+The escalation the reputation check produces (issue #141) follows the
+first cadence: it asks the limiter whether the client's own line is
+due. A client the limiter does not remember is not logged there
+either — the summary already says the table is full.
 
 ## Static assets
 
