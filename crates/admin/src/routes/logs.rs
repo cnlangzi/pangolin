@@ -1401,8 +1401,8 @@ fn parse_referer_params(merged_params: &[u8]) -> RefererHistoryParams {
 /// its owning site; grouping the keys by site name yields the
 /// site → domains mapping the selector needs.
 fn site_options(app: &Arc<App>, selected: &str) -> Vec<RefererSiteOption> {
-    // The published routing revision is cloned out of the index lock
-    // before the (synchronous) grouping and sort below.
+    // The published routing revision is taken by handle before the
+    // (synchronous) grouping and sort below.
     let by_site: std::collections::HashMap<String, Vec<String>> = {
         let indexes = app.indexes.load_full();
         let mut by_site: std::collections::HashMap<String, Vec<String>> = Default::default();

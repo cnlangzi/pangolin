@@ -1189,10 +1189,13 @@ impl App {
         // callback reads are never visible in different states
         // (issue #212).
         //
-        // `swap` hands the outgoing revision back, so it is dropped
-        // here, on the publishing thread, and never in front of a
-        // reader: freeing it tears down five hash maps and their
-        // `Arc` reference counts (issue #331).
+        // `swap` hands the outgoing revision back, so this thread drops
+        // its handle to it at once — a request that took the revision
+        // with `load_full()` keeps it alive until it answers, so the
+        // teardown happens wherever the last handle goes. `swap` waits
+        // for the short-lived `load()` guards on the old revision
+        // first, so none of them borrows a map that is being freed
+        // (issue #331).
         let previous = self.indexes.swap(Arc::new(indexes));
         drop(previous);
         // The warnings re-arm with the revision (issue #327): they
