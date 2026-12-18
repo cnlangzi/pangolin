@@ -111,6 +111,29 @@ does not depend on how many ranges the provider publishes. The guard
 runs on the request path, and a provider's list is hundreds of
 entries — scanning it per request was work the tree does not do.
 
+### The published range table
+
+`App::provider_ranges` is an `arc_swap::ArcSwap` over the whole
+provider → range set table (issue #331). Two consequences on the
+request path:
+
+* the guard reads the table **once**, through a short-lived `load()`
+  guard, and both questions it asks — "is the allowlist empty?" and
+  "is the peer inside it?" — are answered from that one read;
+* a provider without published ranges (`direct`, `custom_lb`, or a
+  `cloudflare` deployment whose list was never fetched) is answered
+  with **one process-wide empty set**,
+  `pangolin_core::provider::EMPTY_RANGES`, through
+  `provider::ranges_for(map, provider)`. The guard used to allocate
+  a fresh empty `CidrSet` per request for that case, which is the
+  common case on a `direct` deployment.
+
+The fetch service publishes the **whole table** in one step: it used
+to insert each provider's set in place, so a reader could see one
+provider refreshed and another still on its previous set. A reader
+now sees either every provider's previous set or every provider's new
+one.
+
 ### Failure modes
 
 | Situation | Behaviour |
@@ -148,7 +171,7 @@ the guard never locks the operator out.
 ```
 1. peer / host / user-agent
 2. ACME HTTP-01 short-circuit            (before the site lookup)
-3. site lookup — one index-lock scope yields {site, limit config, site provider config}
+3. site lookup — one routing revision yields {site, limit config, site provider config}
 4. effective provider  →  snapshot its headers  →  resolve visitor IP + bot verdict
                         →  write the P-* headers
 5. streaming detection
@@ -160,9 +183,9 @@ the guard never locks the operator out.
 
 The site lookup moved ahead of the visitor-IP resolution because the
 visitor IP has to be resolved with the **site's own provider**. The
-number of site lookups and of index-lock acquisitions per request
-does not increase: the site, its rate-limit configuration and its
-provider configuration are read in one index-lock scope, and the
+number of site lookups and of revision reads per request does not
+increase: the site, its rate-limit configuration and its provider
+configuration come from one published routing revision, and the
 tunnel branch reuses the site that was looked up.
 
 Two consequences of step 3 moving earlier, both benign:

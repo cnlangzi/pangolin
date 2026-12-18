@@ -29,10 +29,11 @@ struct SiteWithDomains {
     domains: Vec<Arc<Domain>>,
 }
 
-/// All in-memory indexes. Wrapped in
-/// `Arc<parking_lot::RwLock<Arc<Indexes>>>` in `App::indexes` at the
-/// `pangolin-core` layer, for concurrent reads + atomic reload (see
-/// `docs/design/routing-and-index.md`).
+/// All in-memory indexes. Published as an `arc_swap::ArcSwap<Indexes>`
+/// in `App::indexes` at the `pangolin-core` layer, for lock-free reads
+/// and atomic reload (see `docs/design/routing-and-index.md`): a
+/// request takes the revision with `load_full()` and a reload publishes
+/// a new one with a single `swap()` (issue #331).
 #[derive(Debug, Default, Clone)]
 pub struct Indexes {
     /// domain (exact or `*.wildcard` literal) → Site

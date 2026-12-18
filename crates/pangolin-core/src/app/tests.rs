@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::LogConfig;
-use crate::types::{DnsProvider, DnsProviderKind, Domain};
+use crate::types::{DnsProvider, DnsProviderKind, Domain, HostMode, Site};
 use chrono::Utc;
 use std::fs;
 
@@ -599,8 +599,8 @@ async fn the_system_config_is_published_as_a_snapshot() {
     let db_path = dir.path().join("pangolin.db");
     let app = App::new(&db_path, make_log_config(50, 16), CertManager::default()).unwrap();
 
-    let first = app.system_config.read().clone();
-    let second = app.system_config.read().clone();
+    let first = app.system_config.load_full();
+    let second = app.system_config.load_full();
     assert!(
         Arc::ptr_eq(&first, &second),
         "two readers must share the published snapshot, not two copies"
@@ -608,6 +608,73 @@ async fn the_system_config_is_published_as_a_snapshot() {
     assert_eq!(
         first.pgl_headers_enabled, second.pgl_headers_enabled,
         "the snapshot carries the configuration"
+    );
+}
+
+/// A published revision is visible to the **next** reader, and an
+/// in-flight request keeps the revision it started with (issue #331,
+/// R1).
+///
+/// The routing revision is published with one swap of an `ArcSwap`:
+/// a request that already took the handle holds the old revision
+/// until it answers, and nothing about the publication reaches it.
+#[tokio::test]
+async fn index_publish_is_visible_to_next_request_and_inflight_keeps_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pangolin.db");
+    let app = App::new(&db_path, make_log_config(50, 16), CertManager::default()).unwrap();
+
+    // The request that is in flight: it took the revision before the
+    // reload and holds it until it is answered.
+    let inflight = app.indexes.load_full();
+    assert!(
+        crate::index::lookup_site(&inflight, "new.example.com").is_none(),
+        "the site is not published yet"
+    );
+
+    let site = Site {
+        name: "new".into(),
+        backend: "http://127.0.0.1:8080".into(),
+        enabled: true,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        host_mode: HostMode::Passthrough,
+        host_custom: None,
+        domain_count: 0,
+    };
+    let domain = Domain {
+        domain: "new.example.com".into(),
+        site_name: "new".into(),
+        enabled: true,
+        auto_issue: false,
+        dns_provider: None,
+        challenge_kind: None,
+        created_at: Utc::now(),
+    };
+    app.with_db_res(move |db| {
+        crate::db::upsert_site(db, &site)?;
+        crate::db::upsert_domain(db, &domain)
+    })
+    .await
+    .expect("the rows are written");
+    app.reload_indexes().await;
+
+    // The next request reads the new revision…
+    let next = app.indexes.load_full();
+    assert!(
+        crate::index::lookup_site(&next, "new.example.com").is_some(),
+        "a request that starts after the publication must see the new revision"
+    );
+    assert!(
+        !Arc::ptr_eq(&inflight, &next),
+        "a publication is a new revision, not an in-place edit"
+    );
+
+    // …and the in-flight one still reads the revision it started
+    // with: the publication cannot move a request to another backend.
+    assert!(
+        crate::index::lookup_site(&inflight, "new.example.com").is_none(),
+        "an in-flight request must keep the revision it started with"
     );
 }
 

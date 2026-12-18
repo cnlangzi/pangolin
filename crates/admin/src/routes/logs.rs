@@ -1404,7 +1404,7 @@ fn site_options(app: &Arc<App>, selected: &str) -> Vec<RefererSiteOption> {
     // The published routing revision is cloned out of the index lock
     // before the (synchronous) grouping and sort below.
     let by_site: std::collections::HashMap<String, Vec<String>> = {
-        let indexes = app.indexes.read().clone();
+        let indexes = app.indexes.load_full();
         let mut by_site: std::collections::HashMap<String, Vec<String>> = Default::default();
         for (domain, site) in indexes.domain.iter() {
             by_site
@@ -1518,7 +1518,7 @@ async fn build_referer_history_page(
     // `Arc<Site>` clones). The routing revision is cloned by handle,
     // so the *whole* index is not copied for it.
     let scope = {
-        let indexes = app.indexes.read().clone();
+        let indexes = app.indexes.load_full();
         site_scope(&indexes.domain, &filter.site)
     };
 
@@ -1629,7 +1629,7 @@ async fn build_referer_stats_page(
     filter.date = date.to_string();
 
     let scope = {
-        let indexes = app.indexes.read().clone();
+        let indexes = app.indexes.load_full();
         site_scope(&indexes.domain, &filter.site)
     };
 

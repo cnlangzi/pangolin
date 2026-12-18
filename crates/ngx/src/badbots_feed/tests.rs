@@ -41,7 +41,7 @@ async fn the_refresh_is_a_no_op_without_a_library() {
         .expect("turn the check off");
     app.rebuild_badbots().await;
     assert!(
-        app.badbots.read().is_none(),
+        app.badbots.load_full().is_none(),
         "the check is off, so there is no library"
     );
 
@@ -75,7 +75,7 @@ async fn the_refresh_reaches_the_library() {
         .config(badbots::Config::default())
         .build()
         .expect("the library builds");
-    *app.badbots.write() = Some(Arc::new(library));
+    app.badbots.store(Some(Arc::new(library)));
 
     let service = BadbotsFeedService::new();
     assert!(

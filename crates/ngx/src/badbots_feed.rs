@@ -57,7 +57,7 @@ impl BadbotsFeedService {
     ///
     /// Returns `true` when every publisher that was asked answered.
     pub async fn refresh_once(&self, app: &Arc<App>) -> bool {
-        let library = { app.badbots.read().clone() };
+        let library = app.badbots.load_full();
         let Some(library) = library else {
             // The check is off, or the library failed to build. There
             // is nothing to refresh.

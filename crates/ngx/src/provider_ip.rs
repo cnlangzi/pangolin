@@ -114,11 +114,23 @@ impl ProviderIpService {
                 let _ = set.insert(cidr);
             }
         }
-        let mut ranges = app.provider_ranges.write();
-        for (key, set) in sets {
-            info!("provider ranges: loaded {} range(s) for {}", set.len(), key);
-            ranges.insert(key, Arc::new(set));
-        }
+        let entries: Vec<(ProviderKey, Arc<CidrSet>)> = sets
+            .into_iter()
+            .map(|(key, set)| {
+                info!("provider ranges: loaded {} range(s) for {}", set.len(), key);
+                (key, Arc::new(set))
+            })
+            .collect();
+        // The whole table is published in one step (issue #331): a
+        // reader sees every provider's persisted set, or — after the
+        // next rebuild — the refreshed ones, never a mix.
+        app.provider_ranges.rcu(|current| {
+            let mut next = (**current).clone();
+            for (key, set) in &entries {
+                next.insert(*key, set.clone());
+            }
+            Arc::new(next)
+        });
     }
 
     /// Fetch every URL of every provider once.
@@ -372,6 +384,11 @@ async fn write_list(app: &Arc<App>, row: ProviderIpList) -> Result<(), String> {
 ///
 /// The set is the union of the lists of all the provider's URLs, so
 /// one URL changing does not drop the others.
+///
+/// The recomputed set replaces the provider's entry in a **new**
+/// table that is published as a whole (issue #331): a request that
+/// reads the ranges while another provider is being refreshed sees
+/// one consistent table, not a half-updated one.
 pub async fn rebuild_provider_ranges(app: &Arc<App>, provider: ProviderKey) {
     // The read runs on the blocking pool (issue #254).
     let stored = app
@@ -388,7 +405,12 @@ pub async fn rebuild_provider_ranges(app: &Arc<App>, provider: ProviderKey) {
         }
     }
     let len = set.len();
-    app.provider_ranges.write().insert(provider, Arc::new(set));
+    let set = Arc::new(set);
+    app.provider_ranges.rcu(|current| {
+        let mut next = (**current).clone();
+        next.insert(provider, set.clone());
+        Arc::new(next)
+    });
     debug!("provider ranges: {} now holds {} range(s)", provider, len);
 }
 

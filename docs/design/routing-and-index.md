@@ -121,16 +121,40 @@ no dot. Without that break a literal `*.com` entry would match every
 
 ## The in-memory indexes
 
-`Indexes` is built once from the SQL tables and held behind an
-`Arc<parking_lot::RwLock<Arc<Indexes>>>`. A request clones the published
-revision out of the lock and reads it; an admin change builds a new
-revision and swaps it in with a single write.
+`Indexes` is built once from the SQL tables and held in an
+`arc_swap::ArcSwap<Indexes>` (`App::indexes`). A request takes the published
+revision with `load_full()` and reads it; an admin change builds a new
+revision and publishes it with a single `swap()`.
 
-The lock is a **sync** `parking_lot` lock because the TLS ALPN callback
-runs inside the OpenSSL handshake, in a sync C context, and cannot
-await. The inner `Arc` is what keeps the request path safe: the reader
-clones the revision and releases the lock immediately, so no lock guard
-is ever held across an `.await` and every request future stays `Send`.
+The publication used to be an `Arc<parking_lot::RwLock<Arc<Indexes>>>`, and a
+reader took a read lock and then cloned the `Arc` — two atomic read-modify-
+writes on the **same** cache line (the lock's reader count and the `Arc`'s
+reference count), per request and per handshake. With many worker threads every
+core contended on that line. An `ArcSwap` keeps the publication semantics
+exactly and drops the lock: a reader pays one atomic load plus the same `Arc`
+clone, and the publisher swaps the whole revision in one write (issue #331).
+
+What does **not** change:
+
+- a reload still publishes one whole revision — a reader sees either every
+  view of the old revision or every view of the new one, never a mix
+  ([below](#one-publication-per-reload));
+- a request still takes the revision **once** and carries it for its whole
+  lifetime ([below](#a-request-reads-the-revision-once-issue-253));
+- an in-flight request keeps the revision it started with: `load_full()`
+  returns an owned `Arc`, so a publication cannot move a running request to
+  another backend.
+
+The reader needs no lock, so nothing has to be released early any more: the
+TLS ALPN callback runs inside the OpenSSL handshake, in a sync C context, and
+cannot await — `tunnel_classification` reads the revision through a short-lived
+`load()` guard and clones the two views out of it before it returns.
+
+The other request-path snapshots are published the same way: the
+`system_config` singleton (`ArcSwap<SystemConfig>`), the IP reputation library
+(`ArcSwapOption<BadBots>`, read on the throttle path — see
+[`rate-limit.md`](rate-limit.md)) and the provider range table
+(see [`provider.md`](provider.md)).
 
 | Index | Type | Key → value |
 | --- | --- | --- |
@@ -272,10 +296,14 @@ Two details matter for correctness:
 
 ### One publication per reload
 
-A reload publishes **one** routing revision, with a single write to
+A reload publishes **one** routing revision, with a single swap of
 `App::indexes`. Everything the hot paths read from that revision —
 the routing table, the tunnel classification, the rate limits and the
 provider configuration — becomes visible at the same instant.
+
+The outgoing revision is handed back by `swap()` and dropped on the
+publishing thread, so its teardown never happens in front of a reader
+(issue #331).
 
 This is what keeps the handshake path and the request path in step.
 The ALPN callback reads the tunnel classification of the published

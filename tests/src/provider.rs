@@ -521,7 +521,7 @@ async fn a_fetch_stores_the_ranges_and_they_become_effective() {
     }
 
     // …and in force, without a restart.
-    let in_force = app.provider_ranges.read();
+    let in_force = app.provider_ranges.load_full();
     let set = in_force
         .get(&ProviderKey::Cloudflare)
         .expect("the provider has a range set");
@@ -556,7 +556,7 @@ async fn a_304_response_keeps_the_stored_ranges() {
     assert_eq!(outcome, ngx::provider_ip::FetchOutcome::NotModified);
 
     // The stored ranges are still the ones of the first fetch.
-    let in_force = app.provider_ranges.read();
+    let in_force = app.provider_ranges.load_full();
     let set = in_force
         .get(&ProviderKey::Cloudflare)
         .expect("the provider has a range set");
@@ -585,7 +585,7 @@ async fn a_failed_fetch_keeps_the_stored_ranges_and_records_the_error() {
     assert!(err.contains("500"), "{err}");
 
     // The stored ranges are still in force…
-    let in_force = app.provider_ranges.read();
+    let in_force = app.provider_ranges.load_full();
     let set = in_force
         .get(&ProviderKey::Cloudflare)
         .expect("the provider has a range set");
@@ -622,7 +622,7 @@ async fn a_malformed_body_keeps_the_stored_ranges() {
             .expect_err("the fetch must fail");
     assert!(err.contains("not-a-cidr"), "{err}");
 
-    let in_force = app.provider_ranges.read();
+    let in_force = app.provider_ranges.load_full();
     let set = in_force
         .get(&ProviderKey::Cloudflare)
         .expect("the provider has a range set");
@@ -650,7 +650,7 @@ async fn an_empty_body_keeps_the_stored_ranges() {
     assert!(err.contains("empty"), "{err}");
 
     // The stored ranges are still in force…
-    let in_force = app.provider_ranges.read();
+    let in_force = app.provider_ranges.load_full();
     let set = in_force
         .get(&ProviderKey::Cloudflare)
         .expect("the provider has a range set");
@@ -700,7 +700,7 @@ async fn the_persisted_ranges_are_loaded_into_memory_on_start() {
     let service = ngx::provider_ip::ProviderIpService::new(Duration::from_secs(3600)).unwrap();
     service.load_persisted(&app).await;
 
-    let in_force = app.provider_ranges.read();
+    let in_force = app.provider_ranges.load_full();
     let set = in_force
         .get(&ProviderKey::Cloudflare)
         .expect("the provider has a range set");

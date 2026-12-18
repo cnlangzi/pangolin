@@ -21,6 +21,10 @@ sha2.workspace = true
 url = "2"
 tokio = { workspace = true }
 parking_lot.workspace = true
+# The request path's read-only snapshots are published through an
+# `ArcSwap` (issue #331) — see the root Cargo.toml and
+# docs/design/routing-and-index.md.
+arc-swap.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 # The tunnel's wire protocol, its two transports and the TOFU pin
