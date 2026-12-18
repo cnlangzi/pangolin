@@ -473,14 +473,19 @@ try:
 
     # The rate-limit pair (issue #330): "rl-off" has no policy row at
     # all — the default policy, limits off — and "rl-on" has one with
-    # the limits enabled. The request limit is high enough that the
-    # run never trips it (the benchmark does not send a million
-    # requests), and the page dimension is off, so the two scenarios
-    # measure the limiter's fast path and not its rejection path.
+    # the limits enabled.
+    #
+    # The request limit is the largest a u32 can hold, so the run
+    # cannot reach it: the scenario must measure the counting path,
+    # never the rejection path. A limit a fast machine could reach
+    # would turn the row into a measurement of the 429 path — and a
+    # rejection is cheaper than a proxied 200, so the corrupted row
+    # would look *better*. The page dimension is off, so the counting
+    # path is the request dimension alone.
     conn.execute(
         "INSERT INTO site_rate_limits (site_name, enabled, req_limit, req_window_secs, "
         "page_limit, page_window_secs, ip_capacity, throttle_capacity, throttle_secs) "
-        "VALUES ('rl-on', 1, 1000000, 60, 0, 3600, 16384, 65536, 600)"
+        "VALUES ('rl-on', 1, 4294967295, 60, 0, 3600, 16384, 65536, 600)"
     )
 
     token = "bench-token"
