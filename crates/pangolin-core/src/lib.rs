@@ -53,6 +53,7 @@ pub mod traffic;
 pub mod tun_log;
 pub mod tunnel_session;
 pub mod types;
+pub mod warnings;
 
 pub use app::{
     App, CertManager, CertRetrier, DnsIndex, IssuancePlan, TunnelMessage, plan_issuance,
@@ -115,6 +116,7 @@ pub use types::{
     ChallengeKind, ChallengeType, ConfigWriteSource, DnsProvider, DnsProviderKind, Domain,
     HostMode, Site, SystemConfig, Tun, next_backoff,
 };
+pub use warnings::WarnOnce;
 
 /// Library version, e.g. for admin templates and log lines.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
