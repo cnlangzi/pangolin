@@ -283,6 +283,31 @@ async fn raw_request_inner(
     body: &[u8],
     opts: RawRequestOptions<'_>,
 ) -> (u16, String) {
+    let buf = raw_request_bytes(addr, host, method, path, body, opts).await;
+    let text = String::from_utf8_lossy(&buf);
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
+/// The bytes of the answer to a raw request.
+///
+/// The head and the body are not separated here: a caller that
+/// needs the headers — or the exact bytes of a binary body — reads
+/// them off [`RawResponse`].
+async fn raw_request_bytes(
+    addr: &str,
+    host: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    opts: RawRequestOptions<'_>,
+) -> Vec<u8> {
     let RawRequestOptions {
         send_content_length,
         user_agent,
@@ -336,16 +361,79 @@ async fn raw_request_inner(
         .await
         .expect("read response (5s timeout)")
         .expect("read response");
+    buf
+}
 
-    let text = String::from_utf8_lossy(&buf);
-    let status = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-    (status, body)
+/// A raw HTTP response, as it came off the wire.
+#[derive(Debug, Clone)]
+pub struct RawResponse {
+    /// The status code.
+    pub status: u16,
+    /// The response head: the status line and the headers, CRLF
+    /// separated.
+    pub head: String,
+    /// The response body — the bytes, not a lossy string.
+    pub body: Vec<u8>,
+}
+
+impl RawResponse {
+    /// Split a raw response into its head and its body.
+    pub fn from_bytes(buf: &[u8]) -> Self {
+        let (head, body) = match buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(pos) => (
+                String::from_utf8_lossy(&buf[..pos]).into_owned(),
+                buf[pos + 4..].to_vec(),
+            ),
+            None => (String::from_utf8_lossy(buf).into_owned(), Vec::new()),
+        };
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        Self { status, head, body }
+    }
+
+    /// The value of the header called `name` (case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+    }
+}
+
+/// Issue a raw HTTP/1.1 request and return the **whole** response.
+///
+/// The `raw_request*` helpers return the status and the body as a
+/// string: the headers are dropped, and the body is not byte-exact.
+/// A test that asserts on a header (`Content-Length`,
+/// `Content-Range`, `Allow`) or on binary bytes needs this one.
+pub async fn raw_request_raw(
+    addr: &str,
+    host: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) -> RawResponse {
+    let buf = raw_request_bytes(
+        addr,
+        host,
+        method,
+        path,
+        body,
+        RawRequestOptions {
+            send_content_length: true,
+            user_agent: DEFAULT_USER_AGENT,
+            extra_headers,
+        },
+    )
+    .await;
+    RawResponse::from_bytes(&buf)
 }
 
 /// Open a raw TCP connection to `addr`, send a GET for `path` with

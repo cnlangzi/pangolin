@@ -86,8 +86,10 @@ pub use provider::{
     RangeUrl, SiteProviderConfig, SiteProviderOverride, spec,
 };
 pub use proxy::{
-    BackendTarget, HeaderPolicy, ProxyCtx, STREAMING_HEADER_NAMES, Scheme, apply_proxy_policy,
-    is_streaming_header, is_streaming_request, parse_backend_to_target, serve_file_target,
+    BackendTarget, FILE_STREAM_CHUNK_SIZE, FILE_STREAM_THRESHOLD, FileChunkReader, HeaderPolicy,
+    HttpRequest, HttpResponse, ProxyCtx, ResponseBody, STREAMING_HEADER_NAMES, Scheme,
+    apply_proxy_policy, error_response, is_streaming_header, is_streaming_request,
+    parse_backend_to_target, serve_file_target,
 };
 pub use ratelimit::{
     ClientGeo, IpRule, IpRules, LimitDecision, OverLimitClient, RateLimitPolicy, RateLimitSnapshot,
