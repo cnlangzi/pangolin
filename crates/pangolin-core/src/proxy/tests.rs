@@ -1017,3 +1017,40 @@ impl tokio::io::AsyncRead for CountingReader {
         std::task::Poll::Ready(Ok(()))
     }
 }
+
+/// A path that does not decode into UTF-8 names no file the gateway
+/// can serve: it is refused like an illegal escape.
+#[tokio::test]
+async fn serve_file_rejects_a_non_utf8_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = mk("GET", "/%FF.html", &[], &[]);
+    let resp = serve_file_target(&req, dir.path()).await;
+    assert_eq!(
+        resp.status_line,
+        "400 Bad Request: invalid percent-encoding in path"
+    );
+}
+
+/// A source that ends before the promised bytes says so: the reader
+/// stops with a non-zero remainder, and the caller can tell the two
+/// "the body is done" cases apart.
+#[tokio::test]
+async fn file_chunk_reader_reports_a_short_source() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let reader = CountingReader {
+        data: vec![1u8; 10],
+        pos: 0,
+        read_bytes: counter.clone(),
+    };
+    let mut reader = FileChunkReader::from_reader(reader, 100);
+    let mut delivered = 0usize;
+    while let Some(chunk) = reader.next_chunk().await.expect("a chunk") {
+        delivered += chunk.len();
+    }
+    assert_eq!(delivered, 10, "the source is shorter than the body");
+    assert_eq!(
+        reader.remaining(),
+        90,
+        "the reader must say that the body is short"
+    );
+}

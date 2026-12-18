@@ -663,8 +663,7 @@ async fn serve_file_target_impl(request: &HttpRequest, doc_root: &std::path::Pat
     // (issue #332).
     let resolved = match tokio::task::spawn_blocking({
         let fs_path = fs_path.clone();
-        let rel_is_empty = rel.is_empty();
-        move || resolve_file(&fs_path, rel_is_empty)
+        move || resolve_file(&fs_path)
     })
     .await
     {
@@ -728,7 +727,7 @@ async fn serve_file_target_impl(request: &HttpRequest, doc_root: &std::path::Pat
         }
         RangeOutcome::Whole => {
             let mut headers = vec![
-                ("Content-Type".to_string(), mime.clone()),
+                ("Content-Type".to_string(), mime),
                 ("Content-Length".to_string(), total.to_string()),
                 // Match nginx's default for `location` blocks without an
                 // explicit `expires` directive — force revalidation per
@@ -744,7 +743,7 @@ async fn serve_file_target_impl(request: &HttpRequest, doc_root: &std::path::Pat
         RangeOutcome::Partial { start, end } => {
             let len = end - start + 1;
             let mut headers = vec![
-                ("Content-Type".to_string(), mime.clone()),
+                ("Content-Type".to_string(), mime),
                 (
                     "Content-Range".to_string(),
                     format!("bytes {start}-{end}/{total}"),
@@ -828,7 +827,7 @@ impl ResolveError {
 ///
 /// Every `stat` the request needs happens here, so the caller can
 /// run the whole resolution on the blocking pool in one go.
-fn resolve_file(fs_path: &std::path::Path, rel_is_empty: bool) -> Result<Resolved, ResolveError> {
+fn resolve_file(fs_path: &std::path::Path) -> Result<Resolved, ResolveError> {
     match std::fs::metadata(fs_path) {
         Ok(meta) => {
             if !meta.is_dir() {
@@ -842,15 +841,9 @@ fn resolve_file(fs_path: &std::path::Path, rel_is_empty: bool) -> Result<Resolve
                 None => Err(ResolveError::NotFound),
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // The document root itself may be missing. The index
-            // probe is the one a directory would get — and it fails
-            // too, so the answer is a 404 either way.
-            if rel_is_empty && let Some(resolved) = index_file(fs_path) {
-                return Ok(resolved);
-            }
-            Err(ResolveError::NotFound)
-        }
+        // The path is not there: an index file inside it cannot be
+        // there either, so there is nothing left to probe.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ResolveError::NotFound),
         Err(e) => Err(ResolveError::Io(e)),
     }
 }
@@ -913,6 +906,11 @@ impl PathError {
 /// `AllowEncodedSlashes` defaults to `Off` — a path that decodes
 /// into two segments is a different resource than the one that was
 /// asked for.
+///
+/// The decoded path has to be valid UTF-8: the gateway names its
+/// files in UTF-8, and a path that decodes into bytes that are not
+/// a UTF-8 string names no file the gateway can serve. Such a path
+/// is refused like an illegal escape.
 fn decode_request_path(target: &str) -> Result<String, PathError> {
     let raw = target_path(target);
     let raw = raw.split_once('?').map(|(path, _)| path).unwrap_or(raw);
@@ -1325,10 +1323,23 @@ impl<R> FileChunkReader<R> {
             chunk_size: FILE_STREAM_CHUNK_SIZE,
         }
     }
+
+    /// How many bytes the body still owes.
+    ///
+    /// A number that is not zero once the reader is done means the
+    /// source ended before the bytes the response promised — the
+    /// file was truncated under the gateway.
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
 }
 
 impl<R: tokio::io::AsyncRead + Unpin> FileChunkReader<R> {
-    /// The next chunk of the body; `None` when the body is complete.
+    /// The next chunk of the body; `None` when the body is done.
+    ///
+    /// `None` means the reader has nothing left to give: either it
+    /// delivered every promised byte, or the source ended before it
+    /// did. [`FileChunkReader::remaining`] tells the two apart.
     pub async fn next_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         use tokio::io::AsyncReadExt;
         if self.remaining == 0 {

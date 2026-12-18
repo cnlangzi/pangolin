@@ -52,13 +52,10 @@ use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora_core::prelude::*;
 
-use pangolin_core::proxy::{
-    FileChunkReader, HttpRequest, HttpResponse, ResponseBody, error_response,
-};
-
 use pangolin_core::tun_log::error_kind;
 use pangolin_core::{
-    BackendTarget, HeaderPolicy, ProxyCtx, Scheme, TunLogEntry, TunLogKind, apply_proxy_policy,
+    BackendTarget, FileChunkReader, HeaderPolicy, HttpRequest, HttpResponse, ProxyCtx,
+    ResponseBody, Scheme, TunLogEntry, TunLogKind, apply_proxy_policy, error_response,
     parse_backend_to_target, serve_file_target,
 };
 
@@ -1066,6 +1063,19 @@ impl ProxyHttp for AppProxy {
             // (issue #332): the answer is the whole response, and a
             // big file is streamed rather than held in memory.
             let resp = serve_file_target(&req, doc_root).await;
+            let HttpResponse {
+                version: _,
+                status_line,
+                headers,
+                body,
+            } = resp;
+            // The body of a file answer is opened **before** the
+            // answer is logged: a file the gateway cannot read is a
+            // 500, and the access log has to carry the status the
+            // client receives — not the status the answer was born
+            // with (issue #332).
+            let (status_line, headers, source) =
+                open_response_body(status_line, headers, body).await;
             // Issue #73: file:// requests also short-circuit pingora
             // — record the access log here for parity with the
             // tunnel + direct paths. `ctx` (the trait's
@@ -1074,10 +1084,10 @@ impl ProxyHttp for AppProxy {
             record_access_log(
                 &self.app,
                 ctx,
-                parse_status_from_line(&resp.status_line),
+                parse_status_from_line(&status_line),
                 request_user_agent(session.req_header()),
             );
-            write_response_to_session(session, resp).await;
+            write_response_to_session(session, status_line, headers, source).await;
             return Ok(true);
         }
 
@@ -1949,46 +1959,17 @@ async fn build_request_from_session(
 /// proxy.
 ///
 /// See `real_e2e_tunnel_preserves_multiple_set_cookie`.
-async fn write_response_to_session(session: &mut Session, resp: HttpResponse) {
-    let HttpResponse {
-        version: _,
-        status_line,
-        headers,
-        body,
-    } = resp;
-
-    // A file body is opened **before** the response header goes out:
-    // a file that cannot be opened is answered with a 500, and the
-    // status code cannot be changed once the header is on the wire.
-    let (status_line, headers, source) = match body {
-        ResponseBody::Bytes(bytes) => (
-            status_line,
-            headers,
-            BodySource::Buffered(Bytes::from(bytes)),
-        ),
-        ResponseBody::File { path, offset, len } => {
-            match FileChunkReader::open(&path, offset, len).await {
-                Ok(reader) => (status_line, headers, BodySource::File(reader, len)),
-                Err(e) => {
-                    // The file cannot be opened: the answer is a 500
-                    // with the same shape as every other error of
-                    // the backend.
-                    let error = error_response(500, &format!("read error: {e}"));
-                    let bytes = error
-                        .body
-                        .as_bytes()
-                        .map(Bytes::copy_from_slice)
-                        .unwrap_or_default();
-                    (
-                        error.status_line,
-                        error.headers,
-                        BodySource::Buffered(bytes),
-                    )
-                }
-            }
-        }
-    };
-
+///
+/// The answer arrives in its parts, the body already opened: the
+/// file body of a `file://` answer is opened before the access log
+/// is written, so that a file the gateway cannot read is a 500 the
+/// log carries, and not a 500 only the client sees.
+async fn write_response_to_session(
+    session: &mut Session,
+    status_line: String,
+    headers: Vec<(String, String)>,
+    source: BodySource,
+) {
     let status = parse_status_from_line(&status_line);
     let mut hdr = match ResponseHeader::build(status, None) {
         Ok(h) => h,
@@ -2058,15 +2039,68 @@ async fn write_response_to_session(session: &mut Session, resp: HttpResponse) {
                     Err(e) => {
                         // The status code is already on the wire:
                         // the transfer cannot be turned into an
-                        // error response, so the connection is
-                        // closed.
+                        // error response. The answer stays short of
+                        // the `Content-Length` it announced, so
+                        // pingora's own length check fails the
+                        // response and the connection is not reused.
                         warn!("failed to read the response body: {}", e);
                         return;
                     }
                 }
             }
+            if reader.remaining() > 0 {
+                // The file ended before the bytes the response
+                // promised — it was truncated under the gateway. The
+                // answer is short, and the length check below closes
+                // the connection.
+                warn!(
+                    "the file ended {} bytes short of the announced length",
+                    reader.remaining()
+                );
+            }
             if let Err(e) = session.write_response_body(None, true).await {
                 log_body_failure(&e);
+            }
+        }
+    }
+}
+
+/// Open the body of an answer.
+///
+/// A file body is opened here — **before** the answer is logged — so
+/// that a file the gateway cannot read is a 500 the access log
+/// carries, and not a 500 only the client sees.
+async fn open_response_body(
+    status_line: String,
+    headers: Vec<(String, String)>,
+    body: ResponseBody,
+) -> (String, Vec<(String, String)>, BodySource) {
+    match body {
+        ResponseBody::Bytes(bytes) => (
+            status_line,
+            headers,
+            BodySource::Buffered(Bytes::from(bytes)),
+        ),
+        ResponseBody::File { path, offset, len } => {
+            match FileChunkReader::open(&path, offset, len).await {
+                Ok(reader) => (status_line, headers, BodySource::File(reader, len)),
+                Err(e) => {
+                    // The file cannot be opened: the answer is a 500
+                    // with the same shape as every other error of
+                    // the backend.
+                    let error = error_response(500, &format!("read error: {e}"));
+                    let HttpResponse {
+                        version: _,
+                        status_line,
+                        headers,
+                        body,
+                    } = error;
+                    let bytes = body
+                        .as_bytes()
+                        .map(Bytes::copy_from_slice)
+                        .unwrap_or_default();
+                    (status_line, headers, BodySource::Buffered(bytes))
+                }
             }
         }
     }

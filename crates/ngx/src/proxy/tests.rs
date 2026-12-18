@@ -890,3 +890,37 @@ async fn the_tunnel_peer_keeps_the_connectors_own_budget() {
     assert_eq!(peer.options.read_timeout, None);
     assert_eq!(peer.options.write_timeout, None);
 }
+
+/// A file body the gateway cannot read is a 500 — and it becomes one
+/// **before** the answer is logged.
+///
+/// The file backend announces a 200 for a file it has not opened yet,
+/// and the open is what finds out that the file cannot be read. The
+/// access log carries the status the client receives, so the open
+/// has to happen before the log is written (issue #332).
+#[tokio::test]
+async fn a_file_body_that_cannot_be_opened_becomes_a_500() {
+    let (status_line, headers, source) = open_response_body(
+        "200 OK".into(),
+        vec![("Content-Length".into(), "10".into())],
+        ResponseBody::File {
+            path: std::path::PathBuf::from("/nonexistent/pangolin/file"),
+            offset: 0,
+            len: 10,
+        },
+    )
+    .await;
+
+    assert!(
+        status_line.starts_with("500 "),
+        "a file that cannot be opened must be a 500, got {status_line:?}"
+    );
+    // The 500 carries its own length: the length the 200 announced
+    // was the length of a body that is never sent.
+    let announced: u64 = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .map(|(_, v)| v.parse().expect("a number"))
+        .expect("the 500 announces its length");
+    assert_eq!(announced, source.len());
+}
