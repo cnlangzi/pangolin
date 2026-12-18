@@ -245,7 +245,8 @@ address leaked, so anybody can bypass the CDN":
   unioned with the ranges its front CDN **publishes**;
 - the check uses the **TCP peer address**, not the visitor IP — the visitor IP
   arrives in a forgeable header, the peer address does not;
-- an empty allowlist **allows** the request (fail-open) and logs a warning;
+- an empty allowlist **allows** the request (fail-open) and logs a warning —
+  **one per configuration revision**, not one per request;
 - a request the guard rejects gets `403` (that site's own 403 page). It
   **never reaches the backend** and **never reaches the access log**.
 

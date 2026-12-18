@@ -266,6 +266,12 @@ Observability
 - A streaming request for a `file://` backend is refused with a 415 and
   logged at warn level:
   `SSE: refused on file:// backend for <host> (file:// has no streaming concept)`.
+  The line is written **once per routing revision**, not once per
+  request. Its level stays `warn` in spite of that: this refusal has
+  no side channel of its own — it writes neither an access-log row
+  nor a tun-log row — so the log line is the only trace of it, and
+  only the repetition is throttled. The cadences are described in
+  [`provider.md`](provider.md).
 - The teardown itself is not a log event: the relay ends the relay
   and returns the error to its caller, which does not log it. A
   tunnel **session** that dies is a different thing and is logged —

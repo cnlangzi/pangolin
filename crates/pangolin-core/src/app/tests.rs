@@ -700,6 +700,45 @@ async fn a_panicking_query_leaves_the_connection_usable() {
     assert!(sites.is_empty(), "a fresh database has no sites");
 }
 
+/// A new routing revision re-arms the warnings (issue #327).
+///
+/// The registry of the warnings already written lives on the `App`,
+/// and `reload_indexes` is what publishes a new routing revision. The
+/// two are wired together **here**: a warning the operator has already
+/// seen is written again once the configuration changed — and not
+/// before.
+///
+/// The test pins the wiring, not the registry: `clear()` on its own
+/// is exercised in `crate::warnings::tests`. Deleting the
+/// `warn_once.clear()` call from `reload_indexes` leaves the registry
+/// green and the warnings silent for the life of the process.
+#[tokio::test]
+async fn a_new_routing_revision_re_arms_the_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pangolin.db");
+    let app = App::new(&db_path, make_log_config(50, 16), CertManager::default()).unwrap();
+
+    assert!(
+        app.warn_once
+            .should_warn("site-a", "origin-guard/empty-allowlist"),
+        "the first warning is written"
+    );
+    assert!(
+        !app.warn_once
+            .should_warn("site-a", "origin-guard/empty-allowlist"),
+        "the second one is not"
+    );
+
+    app.reload_indexes().await;
+
+    assert!(
+        app.warn_once
+            .should_warn("site-a", "origin-guard/empty-allowlist"),
+        "a new routing revision must re-arm the warnings: the configuration \
+         they describe may have changed"
+    );
+}
+
 /// The bot side-channel trusts the verdict it is handed — it does
 /// not verify the crawler a second time (issue #253).
 ///

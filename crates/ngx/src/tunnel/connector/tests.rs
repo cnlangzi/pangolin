@@ -302,7 +302,8 @@ fn the_classification_survives_the_trip_to_the_logging_hook() {
 /// cannot open one fails with `stream_open_failed` first.
 #[tokio::test]
 async fn a_host_with_an_illegal_character_is_an_unsupported_backend() {
-    let e = match connect_exchange(&Refuses, "evil\r\nCONNECT", 80).await {
+    let warn_once = WarnOnce::new();
+    let e = match connect_exchange(&Refuses, &warn_once, "office", "evil\r\nCONNECT", 80).await {
         Err(e) => e,
         Ok(_) => panic!("the host must be refused"),
     };
@@ -312,7 +313,8 @@ async fn a_host_with_an_illegal_character_is_an_unsupported_backend() {
 /// A tunnel that cannot open a stream is a `stream_open_failed`.
 #[tokio::test]
 async fn a_tunnel_that_cannot_open_a_stream_is_a_stream_open_failure() {
-    let e = match connect_exchange(&NeverOpens, "10.0.0.7", 8080).await {
+    let warn_once = WarnOnce::new();
+    let e = match connect_exchange(&NeverOpens, &warn_once, "office", "10.0.0.7", 8080).await {
         Err(e) => e,
         Ok(_) => panic!("the stream cannot be opened"),
     };
@@ -322,7 +324,8 @@ async fn a_tunnel_that_cannot_open_a_stream_is_a_stream_open_failure() {
 /// A tunnel that refuses the backend carries the tun's own reason.
 #[tokio::test]
 async fn a_tunnel_that_refuses_the_backend_is_a_backend_refused() {
-    let e = match connect_exchange(&Refuses, "10.0.0.7", 8080).await {
+    let warn_once = WarnOnce::new();
+    let e = match connect_exchange(&Refuses, &warn_once, "office", "10.0.0.7", 8080).await {
         Err(e) => e,
         Ok(_) => panic!("the backend must be refused"),
     };

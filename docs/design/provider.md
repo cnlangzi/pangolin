@@ -115,7 +115,7 @@ entries — scanning it per request was work the tree does not do.
 
 | Situation | Behaviour |
 | --------- | --------- |
-| The effective allowlist is empty (the provider publishes none and the site has no manual ranges) | The guard does **not** reject — it fails open. An empty list would otherwise reject every request, including the first one after a fresh install. A warning is logged and the site form says so. |
+| The effective allowlist is empty (the provider publishes none and the site has no manual ranges) | The guard does **not** reject — it fails open. An empty list would otherwise reject every request, including the first one after a fresh install. A warning is logged — **one per routing revision**, not one per request — and the site form says so. |
 | The peer address is unknown | The guard does not reject. |
 | The provider's list is stale | The stale list stays in force. The guard never fails open on staleness — a false `403` window (the provider adds a range) is worse than a stale list. The admin UI marks the list as stale. |
 | The admin UI turns the guard on for a provider that publishes no ranges and a site with no manual ranges | The submission is rejected with a message. The same rule applies to the global switch: the global guard can only be switched on for a provider that publishes ranges — a site that protects itself with manual ranges turns the guard on at the site level instead. |
@@ -219,6 +219,33 @@ never reach the access log. They are counted **per provider** and
 logged at a bounded rate: the first rejection, then every 1000th
 (`provider::GUARD_LOG_EVERY`). The counters are shown on the
 settings page.
+
+### The cadences of the request path's warnings
+
+A warning on the request path costs a `write(2)` and a global lock on
+**every** request it is written for, so the gateway uses several
+cadences, and which one a warning gets depends on what it describes:
+
+| Cadence | Used for | Why |
+| ------- | -------- | --- |
+| the first, then every Nth | the rate limiter's rejection log, the origin guard's rejection log | The condition is still happening. The count grows with the traffic, so the operator keeps seeing a problem that has not been fixed. |
+| the first at `error`, the following at `warn` | a failed provider-range refresh | The first failure is the one the operator has to act on; the ones after it are the same condition, repeated. |
+| once per routing revision | the empty-allowlist warning, and the refusals (a `file://` backend behind a tunnel, a WebSocket upgrade to a `file://` backend, a backend that refuses the connection) | The condition is a **static configuration error**: one line describes it, and the line re-arms when the operator changes the configuration. "The first, then every 1000th" would still write a line every ten seconds on a 100 rps site — 8.6k lines a day for a condition one line already said. |
+| debug level | the per-request trace of a tun request | The tun log and the access log carry it, so the line costs nothing at the default level. |
+
+Throttling a warning is only allowed when the information has a
+**side-channel equivalent** — the access log, the tun log or the
+admin UI. A warning without one keeps its level; only its repetition
+is throttled. The streaming refusal on a `file://` backend is the
+example: it writes neither an access-log row nor a tun-log row, so
+the log line is its only trace (see
+[`sse-reconnect.md`](sse-reconnect.md)).
+
+The registry of the warnings already written lives on `App` and is
+cleared when `App::reload_indexes` publishes a new revision — so a
+warning re-arms exactly when the configuration it describes changed.
+A reload that fails keeps the old revision in force, and the old
+warnings with it.
 
 ## The 403 page
 

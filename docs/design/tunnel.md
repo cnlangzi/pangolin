@@ -658,6 +658,15 @@ death of a session as an **error**, and the gateway logs it:
 tunnel: the tunnel stream failed: the tunnel session ended
 ```
 
+The line is written **once per routing revision** — a session that
+keeps dying is a condition the operator has to fix, not one that
+needs a line per request. The tun log's `error_kind=stream_broken`
+row keeps the per-request trace, and it names the tun and the target
+the stream was dialled for, which the log line does not. The same
+cadence applies to the line for a backend that refuses the
+connection, and that line names the tun and the target itself. The
+cadences are described in [`provider.md`](provider.md).
+
 A request whose response has not started yet fails with the gateway's
 own error — the **502** above — and never with the backend's answer to
 a request the backend never received whole.

@@ -29,6 +29,7 @@ use crate::supervisor::{SupervisedTask, SupervisorConfig, WriterHealth};
 use crate::traffic::TrafficHub;
 use crate::tun_log::{TunLogBuffer, TunLogEntry};
 use crate::tunnel_session::SessionRegistry;
+use crate::warnings::WarnOnce;
 use crate::{
     AccessLogBuffer, AccessLogEntry, CertLinkCache, EventBuffer, EventType, Indexes,
     config::Config,
@@ -631,6 +632,18 @@ pub struct App {
     /// never reach the access log, so this counter is the only place
     /// the operator sees them.
     pub guard_rejections: Arc<GuardRejectionCounter>,
+    /// The warnings this process has already written (issue #327).
+    ///
+    /// The request path warns about **static** configuration errors —
+    /// an empty allowlist, a `file://` backend behind a tunnel — and
+    /// one such error is worth one line. A warning per request is a
+    /// `write(2)` under a global lock on every request that reaches
+    /// the site.
+    ///
+    /// The registry is cleared when a new routing revision is
+    /// published, so a warning re-arms when the configuration it
+    /// describes changed. See `warnings.rs`.
+    pub warn_once: Arc<WarnOnce>,
 }
 
 /// Build the IP reputation library from the operator's settings
@@ -887,6 +900,7 @@ impl App {
             rate_limiter,
             provider_ranges: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             guard_rejections: Arc::new(GuardRejectionCounter::new()),
+            warn_once: Arc::new(WarnOnce::new()),
         })
     }
 
@@ -1182,6 +1196,12 @@ impl App {
             std::mem::replace(&mut *slot, Arc::new(indexes))
         };
         drop(previous);
+        // The warnings re-arm with the revision (issue #327): they
+        // describe a **configuration**, and a new configuration may
+        // have fixed the condition they named. A failed reload — the
+        // early return above — keeps the old revision in force, and
+        // the old warnings with it.
+        self.warn_once.clear();
         *self.dns_index.write().await = dns_index;
         // fix-client-ip: publish the singleton. It was read above
         // (before the index build) so the effective provider of every
