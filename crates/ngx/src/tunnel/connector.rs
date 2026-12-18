@@ -61,7 +61,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use pangolin_core::tun_log::error_kind;
-use pangolin_core::{TunLogEntry, TunLogKind};
+use pangolin_core::{TunLogEntry, TunLogKind, WarnOnce};
 use pangolin_tun::{
     TunnelStream, TunnelTransport, decode_connect_reply, encode_connect, read_crlf_line,
 };
@@ -128,7 +128,13 @@ impl L4Connect for TunnelConnector {
         // hangs) would hold a pingora worker for as long as it liked.
         let exchange = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            connect_exchange(transport.as_ref(), &self.host, self.port),
+            connect_exchange(
+                transport.as_ref(),
+                &self.app.warn_once,
+                &self.tun_name,
+                &self.host,
+                self.port,
+            ),
         )
         .await;
 
@@ -258,8 +264,16 @@ const COPY_BUFFER_LEN: usize = 64 * 1024;
 ///
 /// Every failure carries its classification with it — see
 /// [`tun_error`].
+///
+/// The `warn_once` registry throttles the warning about a refused
+/// backend: a backend that refuses the connection keeps refusing it
+/// until it comes back, so the line is written **once per routing
+/// revision** (issue #327). The tun log's `backend_refused` row is
+/// the side channel that keeps the per-request trace.
 async fn connect_exchange(
     transport: &dyn TunnelTransport,
+    warn_once: &WarnOnce,
+    tun_name: &str,
     host: &str,
     port: u16,
 ) -> Result<pangolin_tun::TunnelStream> {
@@ -304,7 +318,16 @@ async fn connect_exchange(
     {
         Ok(()) => Ok(stream),
         Err(reason) => {
-            warn!("tunnel: the backend refused the connection: {reason}");
+            // The line names the tun and the target: with several
+            // tunnels in a fleet, "the backend refused the connection"
+            // alone does not say which one refused which target
+            // (issue #327).
+            if warn_once.should_warn(tun_name, &format!("backend-refused|{host}:{port}")) {
+                warn!(
+                    "tunnel {tun_name}: the backend refused the connection to \
+                     {host}:{port}: {reason}"
+                );
+            }
             // The reason the **tun** gave is the reason the operator
             // needs — it is the tun's own words about the backend it
             // could not reach.
@@ -435,7 +458,19 @@ async fn bridge_tunnel_to_socket(tunnel: TunnelStream, socket: TcpStream, ctx: B
             // *report*: a session that died under a request is an
             // event the operator has to see, and one that reads as
             // "the tun finished sending" is not one.
-            warn!("tunnel: the tunnel stream failed: {e}");
+            //
+            // The warning is written **once per routing revision**
+            // (issue #327); the tun log's `stream_broken` row below
+            // is the side channel that keeps the per-request trace —
+            // and it names the tun and the target, which this line
+            // does not.
+            if ctx
+                .app
+                .warn_once
+                .should_warn(&ctx.tun_name, &format!("stream-failed|{}", ctx.target))
+            {
+                warn!("tunnel: the tunnel stream failed: {e}");
+            }
             ctx.app.push_tun_log(TunLogEntry {
                 target: Some(ctx.target),
                 transport: Some(ctx.transport),

@@ -43,7 +43,7 @@ use bytes::Bytes;
 use http::HeaderMap;
 use http::Method;
 use http::header::HeaderValue;
-use log::{debug, error, info, warn};
+use log::{debug, error, warn};
 use pingora::cache::cache_control::CacheControl;
 use pingora::cache::key::HashBinary;
 use pingora::cache::{CacheKey, CacheMeta, NoCacheReason, PurgeAction, RespCacheable};
@@ -654,11 +654,25 @@ impl ProxyHttp for AppProxy {
                 // been fetched). That must not be silent — the
                 // operator has to know the guard is not protecting
                 // anything.
-                warn!(
-                    "origin guard: {} has an empty allowlist (provider {}) — \
-                     the guard is not rejecting anything",
-                    site.name, provider_cfg.provider
-                );
+                //
+                // The warning is written **once per routing
+                // revision** (issue #327): the condition is a static
+                // configuration error, and a warning per request is
+                // a `write(2)` under a global lock on every request
+                // that reaches the site. The admin UI shows the same
+                // state on the provider's status page, so nothing is
+                // lost by writing it once.
+                if self
+                    .app
+                    .warn_once
+                    .should_warn(&site.name, "origin-guard/empty-allowlist")
+                {
+                    warn!(
+                        "origin guard: {} has an empty allowlist (provider {}) — \
+                         the guard is not rejecting anything",
+                        site.name, provider_cfg.provider
+                    );
+                }
             }
             if !provider_cfg.allows_peer(peer_ip, &provider_ranges) {
                 // The rejection is counted per provider and logged at
@@ -922,10 +936,22 @@ impl ProxyHttp for AppProxy {
         //                `request_filter`).
         if is_streaming {
             if is_file_backend {
-                warn!(
-                    "SSE: refused on file:// backend for {} (file:// has no streaming concept)",
-                    host
-                );
+                // The warning is written **once per routing revision**
+                // (issue #327). Its level stays `warn`: this refusal
+                // has **no** side-channel equivalent — it writes
+                // neither an access-log row nor a tun-log row, so
+                // the log line is the only trace of it. Only the
+                // repetition is throttled.
+                if self
+                    .app
+                    .warn_once
+                    .should_warn(&site.name, "sse-on-file-backend")
+                {
+                    warn!(
+                        "SSE: refused on file:// backend for {} (file:// has no streaming concept)",
+                        host
+                    );
+                }
                 respond_streaming_unsupported_on_file(session).await;
                 return Ok(true);
             }
@@ -1012,10 +1038,19 @@ impl ProxyHttp for AppProxy {
         // The only case that cannot work is a `file://` backend: it
         // has no host:port to dial.
         if is_upgrade && !tun_name.is_empty() && is_file_backend {
-            warn!(
-                "WS upgrade: refused on file:// backend for {} (no host:port to dial)",
-                host
-            );
+            // The warning is written **once per routing revision**
+            // (issue #327); the tun log's refusal row below is the
+            // side channel that keeps the per-request trace.
+            if self
+                .app
+                .warn_once
+                .should_warn(&site.name, "ws-upgrade-on-file-backend")
+            {
+                warn!(
+                    "WS upgrade: refused on file:// backend for {} (no host:port to dial)",
+                    host
+                );
+            }
             record_tun_refusal(
                 &self.app,
                 ctx,
@@ -1038,11 +1073,20 @@ impl ProxyHttp for AppProxy {
         // only dials a host:port, so there is nothing to relay.
         if !tun_name.is_empty() {
             if is_file_backend {
-                warn!(
-                    "tunnel: refused a file:// backend for {} — the tunnel relays \
-                     bytes to a host:port and cannot serve a local file",
-                    host
-                );
+                // The warning is written **once per routing revision**
+                // (issue #327); the tun log's refusal row below is the
+                // side channel that keeps the per-request trace.
+                if self
+                    .app
+                    .warn_once
+                    .should_warn(&site.name, "tunnel-on-file-backend")
+                {
+                    warn!(
+                        "tunnel: refused a file:// backend for {} — the tunnel relays \
+                         bytes to a host:port and cannot serve a local file",
+                        host
+                    );
+                }
                 record_tun_refusal(
                     &self.app,
                     ctx,
@@ -1052,7 +1096,13 @@ impl ProxyHttp for AppProxy {
                 let _ = session.respond_error(501).await;
                 return Ok(true);
             }
-            info!(
+            // The default level is `info`, and a line per tun request
+            // is a `write(2)` under a global lock on every request
+            // the tunnel carries (issue #327). The same facts are
+            // already in the tun log (`record_tun_request`) and in
+            // the access log, so the line drops to `debug` — where it
+            // is still there for an operator who asks for it.
+            debug!(
                 "Tunnel: {} → tun {} ({})",
                 host,
                 tun_name,
