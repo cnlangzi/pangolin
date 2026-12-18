@@ -48,6 +48,16 @@ pub const LATENCY_BOUNDS_MS: [u64; 12] =
     [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000];
 
 const RING_LEN: usize = 60;
+
+/// How long the aggregator waits for a sample before it wakes up on
+/// its own, and — since issue #336 — the shortest interval between
+/// two published snapshots.
+///
+/// The two are the same on purpose: a snapshot clones every host and
+/// path row and sorts them, so publishing one per batch turns a busy
+/// gateway into a snapshot storm (thousands of publishes a second),
+/// the aggregator cannot keep up and the side channel starts dropping
+/// samples. One snapshot per tick bounds that cost.
 const AGGREGATOR_TICK: Duration = Duration::from_millis(200);
 
 /// How the request was routed. Recorded on the request ctx at site
@@ -262,6 +272,11 @@ pub struct TrafficHub {
     started_at: Instant,
     published: Arc<parking_lot::RwLock<Arc<TrafficSnapshot>>>,
     shutdown: Arc<AtomicBool>,
+    /// How many snapshots the aggregator has published. Private: it
+    /// is the throttle's evidence (issue #336), not part of the
+    /// hub's surface — the admin UI reads the snapshot, not the
+    /// count.
+    publishes: Arc<AtomicU64>,
     thread: parking_lot::Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -279,12 +294,14 @@ impl TrafficHub {
         let started_at = Instant::now();
         let dropped = Arc::new(AtomicU64::new(0));
         let active = Arc::new(AtomicU64::new(0));
+        let publishes = Arc::new(AtomicU64::new(0));
 
         let thread = if enabled {
             let published_t = Arc::clone(&published);
             let shutdown_t = Arc::clone(&shutdown);
             let dropped_t = Arc::clone(&dropped);
             let active_t = Arc::clone(&active);
+            let publishes_t = Arc::clone(&publishes);
             Some(
                 std::thread::Builder::new()
                     .name("pangolin-traffic".into())
@@ -296,6 +313,8 @@ impl TrafficHub {
                             shutdown_t,
                             dropped_t,
                             active_t,
+                            AGGREGATOR_TICK,
+                            publishes_t,
                         );
                     })
                     .expect("spawn pangolin-traffic thread"),
@@ -313,6 +332,7 @@ impl TrafficHub {
             started_at,
             published,
             shutdown,
+            publishes,
             thread: parking_lot::Mutex::new(thread),
         })
     }
@@ -549,7 +569,20 @@ struct Inner {
     latency_sum_ms: u64,
     latency_count: u64,
     by_host: HashMap<String, HostRow>,
-    top_paths: HashMap<(String, String), u64>,
+    /// Distinct `(host, path)` pairs, nested: the outer key is the
+    /// host, the inner one the path.
+    ///
+    /// Nested rather than a single `HashMap<(String, String), u64>`
+    /// so that a **known** pair is found without building a key: two
+    /// lookups by `&str` and no allocation at all (issue #336).
+    /// Joining host and path into one string would be just as fast,
+    /// but it would need an escaping rule — and no separator is safe
+    /// here, because a configured host may be a wildcard
+    /// (`*.example.com`).
+    top_paths: HashMap<String, HashMap<String, u64>>,
+    /// How many `(host, path)` pairs the table holds. The cap
+    /// ([`MAX_PATHS`]) counts pairs, not hosts.
+    top_paths_len: usize,
     by_status: HashMap<u16, u64>,
     ring_1s: Ring,
     ring_1m: Ring,
@@ -594,6 +627,7 @@ impl Inner {
             latency_count: 0,
             by_host: HashMap::new(),
             top_paths: HashMap::new(),
+            top_paths_len: 0,
             by_status: HashMap::new(),
             ring_1s: Ring::new(),
             ring_1m: Ring::new(),
@@ -694,13 +728,32 @@ impl Inner {
                 self.dropped_hosts += 1;
             }
             if let Some(path) = s.path.as_ref() {
-                let key = (s.host.clone(), path.clone());
-                if let Some(hits) = self.top_paths.get_mut(&key) {
-                    *hits += 1;
-                } else if self.top_paths.len() < MAX_PATHS {
-                    self.top_paths.insert(key, 1);
-                } else {
-                    self.dropped_paths += 1;
+                // A known pair costs two hash lookups and nothing
+                // else: the strings are borrowed, not copied
+                // (issue #336). Only a **new** pair allocates — the
+                // host's inner map, the path, and the host key.
+                match self.top_paths.get_mut(s.host.as_str()) {
+                    Some(paths) => match paths.get_mut(path.as_str()) {
+                        Some(hits) => *hits += 1,
+                        None => {
+                            if self.top_paths_len < MAX_PATHS {
+                                paths.insert(path.clone(), 1);
+                                self.top_paths_len += 1;
+                            } else {
+                                self.dropped_paths += 1;
+                            }
+                        }
+                    },
+                    None => {
+                        if self.top_paths_len < MAX_PATHS {
+                            let mut paths = HashMap::new();
+                            paths.insert(path.clone(), 1);
+                            self.top_paths.insert(s.host.clone(), paths);
+                            self.top_paths_len += 1;
+                        } else {
+                            self.dropped_paths += 1;
+                        }
+                    }
                 }
             }
         }
@@ -772,10 +825,12 @@ impl Inner {
         let mut top_paths: Vec<PathSnap> = self
             .top_paths
             .iter()
-            .map(|((host, path), hits)| PathSnap {
-                host: host.clone(),
-                path: path.clone(),
-                hits: *hits,
+            .flat_map(|(host, paths)| {
+                paths.iter().map(move |(path, hits)| PathSnap {
+                    host: host.clone(),
+                    path: path.clone(),
+                    hits: *hits,
+                })
             })
             .collect();
         top_paths.sort_by_key(|b| std::cmp::Reverse(b.hits));
@@ -883,6 +938,43 @@ fn quantile(buckets: &[u64; 13], q: f64) -> Option<f64> {
     Some(LATENCY_BOUNDS_MS[LATENCY_BOUNDS_MS.len() - 1] as f64)
 }
 
+/// Decides when the aggregator may publish a snapshot.
+///
+/// The first snapshot goes out at once — a process that has just
+/// started must not serve an empty page — and after that at most one
+/// snapshot per interval (issue #336).
+///
+/// The interval also bounds the **idle** publish: the 1s and 1min
+/// rings advance inside `publish`, so an idle aggregator has to keep
+/// publishing or `rps` would freeze at the last non-zero value.
+/// Since the interval *is* the aggregator tick, an idle gateway
+/// still publishes five snapshots a second.
+struct PublishThrottle {
+    last: Option<Instant>,
+    interval: Duration,
+}
+
+impl PublishThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            last: None,
+            interval,
+        }
+    }
+
+    /// True when a snapshot is due; remembers the publication time.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = match self.last {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= self.interval,
+        };
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+}
+
 fn aggregator_loop(
     rx: mpsc::Receiver<Msg>,
     started_at: Instant,
@@ -890,8 +982,11 @@ fn aggregator_loop(
     shutdown: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     active: Arc<AtomicU64>,
+    publish_interval: Duration,
+    publishes: Arc<AtomicU64>,
 ) {
     let mut inner = Inner::new(started_at);
+    let mut throttle = PublishThrottle::new(publish_interval);
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
@@ -910,13 +1005,21 @@ fn aggregator_loop(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        inner.publish(
-            Instant::now(),
-            &published,
-            active.load(Ordering::Relaxed),
-            dropped.load(Ordering::Relaxed),
-            true,
-        );
+        // One snapshot per interval at most. The publish clones
+        // every host and path row and sorts them, so a snapshot per
+        // batch costs more than the aggregation it follows — and the
+        // aggregator is the thread the side channel depends on
+        // (issue #336).
+        if throttle.due(Instant::now()) {
+            inner.publish(
+                Instant::now(),
+                &published,
+                active.load(Ordering::Relaxed),
+                dropped.load(Ordering::Relaxed),
+                true,
+            );
+            publishes.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
