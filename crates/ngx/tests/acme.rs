@@ -178,6 +178,10 @@ async fn build_ecdsa_http01_client(
             24,
             ngx::acme::KeyType::Ecdsa,
             None, // no DNS provider → HTTP-01
+            // The parsed-certificate cache the client invalidates
+            // after every blob write (issue #328). The test does not
+            // serve handshakes, so an empty cache is enough.
+            Arc::new(ngx::cert_cache::ParsedCertCache::new()),
         )
         .await
         .expect("ACME client init"),
@@ -200,6 +204,7 @@ async fn build_rsa_http01_client(
             24,
             ngx::acme::KeyType::Rsa,
             None,
+            Arc::new(ngx::cert_cache::ParsedCertCache::new()),
         )
         .await
         .expect("ACME client init"),
@@ -428,6 +433,7 @@ async fn acme_account_persistence_across_restart() {
             24,
             ngx::acme::KeyType::Ecdsa,
             None,
+            Arc::new(ngx::cert_cache::ParsedCertCache::new()),
         )
         .await
         .expect("second boot client");

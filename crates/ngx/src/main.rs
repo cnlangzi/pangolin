@@ -33,6 +33,7 @@ mod acme;
 mod backend_resolver;
 mod badbots_feed;
 mod cache;
+mod cert_cache;
 mod check;
 mod dashboard_client;
 mod dns;
@@ -279,7 +280,14 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
     //         failure there fails the process (fail-fast). The
     //         `CertRetrier` bridge that wires admin's `POST /certs/retry`
     //         to this state is installed inside the host runtime below.
-    let acme_state = Arc::new(crate::acme::AcmeState::empty());
+    //
+    // The parsed-certificate cache (issue #328) is the SNI callback's
+    // hot path: it holds the parsed leaf/chain/key per cert, so a
+    // handshake does not read the blob from disk. The ACME client
+    // invalidates the entry it just rewrote; a background service
+    // re-checks the file fingerprints once a minute.
+    let parsed_certs = Arc::new(crate::cert_cache::ParsedCertCache::new());
+    let acme_state = Arc::new(crate::acme::AcmeState::empty(parsed_certs.clone()));
 
     // The ports the handover has to see bound before it may replace
     // the running generation (issue #234).
@@ -301,9 +309,10 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
         let shutdown = shutdown.clone();
         let quick = quick_shutdown.clone();
         let config = config.clone();
+        let parsed_certs = parsed_certs.clone();
         std::thread::Builder::new()
             .name("pangolin-pingora".to_string())
-            .spawn(move || run_pingora(app, config, shutdown, quick))?
+            .spawn(move || run_pingora(app, config, shutdown, quick, parsed_certs))?
     };
 
     // ---- Host runtime: signals + non-pingora services -------------------
@@ -415,6 +424,13 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
             // hyper server. A bind that fails degrades the admin UI
             // and nothing else: the proxy keeps serving.
             Box::new(crate::serve::AdminService::new(config.admin.addr.clone())),
+            // Issue #328: the fallback half of the parsed-certificate
+            // cache's invalidation. The ACME client invalidates the
+            // entry it rewrote; this service catches the writes
+            // nobody announced — an operator replacing a blob by hand.
+            Box::new(crate::cert_cache::CertCacheService::new(
+                parsed_certs.clone(),
+            )),
         ];
 
         // `ServiceContext` takes ownership of the `App`; keep a
@@ -574,8 +590,9 @@ fn run_pingora(
     config: Config,
     shutdown: CancellationToken,
     quick_shutdown: Arc<AtomicBool>,
+    parsed_certs: Arc<crate::cert_cache::ParsedCertCache>,
 ) -> anyhow::Result<()> {
-    let outcome = start_pingora(app, config, shutdown.clone(), quick_shutdown);
+    let outcome = start_pingora(app, config, shutdown.clone(), quick_shutdown, parsed_certs);
     if outcome.is_err() {
         shutdown.cancel();
     }
@@ -589,6 +606,7 @@ fn start_pingora(
     config: Config,
     shutdown: CancellationToken,
     quick_shutdown: Arc<AtomicBool>,
+    parsed_certs: Arc<crate::cert_cache::ParsedCertCache>,
 ) -> anyhow::Result<()> {
     // The pingora configuration: the worker threads, the accept tasks
     // and the upstream keepalive pool (issue #325). The plan travels
@@ -691,7 +709,8 @@ fn start_pingora(
         // `pangolin_core::App::tunnel_classification` for the data it
         // consults.
         let cert_dir = std::path::PathBuf::from(&app.config.acme.cert_dir);
-        let tls_settings = crate::tls::build_sni_settings(cert_dir.clone(), app.clone())?;
+        let tls_settings =
+            crate::tls::build_sni_settings(cert_dir.clone(), app.clone(), parsed_certs.clone())?;
         proxy_service.add_tls_with_settings(
             &config.addr.https,
             Some(sock_opt.clone()),

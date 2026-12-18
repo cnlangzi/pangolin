@@ -253,6 +253,11 @@ mod admin_harness;
 #[cfg(feature = "integration")]
 mod real_e2e;
 
+// The parsed-certificate cache in front of the SNI callback (issue
+// #328): a real handshake that is served from the cache.
+#[cfg(feature = "integration")]
+mod tls_cert_cache;
+
 #[cfg(feature = "integration")]
 mod sse_e2e;
 

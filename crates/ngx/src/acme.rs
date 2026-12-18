@@ -32,6 +32,7 @@ use instant_acme::{
 };
 use tokio::time::sleep;
 
+use crate::cert_cache::ParsedCertCache;
 use crate::dns::{DnsProvider, wait_for_txt_propagation};
 
 /// Account credentials file — instant-acme `AccountCredentials` JSON.
@@ -413,6 +414,13 @@ pub struct AcmeClient {
     /// scenario A: when the server does not offer the chosen kind, the
     /// operator needs to know which server rejected them).
     directory_url: String,
+    /// The parsed-certificate cache (issue #328).
+    ///
+    /// The client is the only writer of the certificate blobs, so it
+    /// is also the only place that has to tell the cache a blob
+    /// changed: the entry is dropped right after the write, and the
+    /// next handshake parses the new blob.
+    parsed_certs: Arc<ParsedCertCache>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,6 +465,7 @@ async fn write_file_0600(path: &Path, content: impl AsRef<[u8]>) -> Result<()> {
 
 impl AcmeClient {
     /// Create ACME client using native root CAs for TLS verification.
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         cert_dir: PathBuf,
         email: Option<String>,
@@ -465,6 +474,7 @@ impl AcmeClient {
         renew_check_interval_hours: u32,
         key_type: KeyType,
         dns_provider: Option<Arc<dyn DnsProvider>>,
+        parsed_certs: Arc<ParsedCertCache>,
     ) -> Result<Self> {
         // Three-state semantics, locked by the user:
         //   Some(cred) → load and continue
@@ -511,6 +521,7 @@ impl AcmeClient {
             key_type,
             dns_provider,
             directory_url: acme_directory.to_string(),
+            parsed_certs,
         })
     }
 
@@ -525,6 +536,7 @@ impl AcmeClient {
         renew_check_interval_hours: u32,
         key_type: KeyType,
         dns_provider: Option<Arc<dyn DnsProvider>>,
+        parsed_certs: Arc<ParsedCertCache>,
     ) -> Result<Self> {
         // Same three-state semantics as `new` — see comment there.
         let account = match load_account_credentials(&cert_dir).await? {
@@ -567,6 +579,7 @@ impl AcmeClient {
             key_type,
             dns_provider,
             directory_url: acme_directory.to_string(),
+            parsed_certs,
         })
     }
 
@@ -747,6 +760,11 @@ impl AcmeClient {
                 .await
                 .with_context(|| format!("write blob for {}", domain))?;
             log::info!("ACME blob written: {}", path.display());
+            // The blob on disk changed — the cached parse of it is
+            // worthless (issue #328). The invalidation happens right
+            // after the write and before the database write: the blob
+            // on disk is the thing the SNI callback serves.
+            self.parsed_certs.invalidate_blob(&filename);
             written.push((path.clone(), path)); // cert_path == key_path (blob is combined)
         }
         if is_wildcard {
@@ -758,6 +776,7 @@ impl AcmeClient {
                         .await
                         .with_context(|| format!("write wildcard blob for {}", domain))?;
                     log::info!("ACME wildcard blob written: {}", path.display());
+                    self.parsed_certs.invalidate_blob(&filename);
                 }
             }
         }
@@ -1569,6 +1588,11 @@ impl AcmeClient {
                 .await
                 .with_context(|| format!("write blob for {}", domain))?;
             emit("blob-write", format!("{}", path.display()));
+            // The blob on disk changed — the cached parse of it is
+            // worthless (issue #328). The invalidation happens right
+            // after the write and before the database write: the blob
+            // on disk is the thing the SNI callback serves.
+            self.parsed_certs.invalidate_blob(&filename);
             written.push((path.clone(), path));
         }
 
@@ -2157,16 +2181,23 @@ pub struct AcmeState {
     /// drive an out-of-band issuance from an admin HTTP handler without
     /// the caller passing `app` in. `None` until `install_on(app)` runs.
     app: RwLock<Option<Arc<App>>>,
+    /// The parsed-certificate cache the client invalidates after every
+    /// blob write (issue #328).
+    parsed_certs: Arc<ParsedCertCache>,
 }
 
 impl AcmeState {
     /// Create an empty state (no DNS providers yet, no client). Call
     /// `reload(app)` to populate from the DB.
-    pub fn empty() -> Self {
+    ///
+    /// `parsed_certs` is the cache the client invalidates when it
+    /// writes a new blob; it is the same cache the SNI callback reads.
+    pub fn empty(parsed_certs: Arc<ParsedCertCache>) -> Self {
         Self {
             dns_providers: RwLock::new(HashMap::new()),
             client: RwLock::new(None),
             app: RwLock::new(None),
+            parsed_certs,
         }
     }
 
@@ -2242,6 +2273,7 @@ impl AcmeState {
             app.config.acme.renew_check_interval_hours,
             key_type,
             dns_provider,
+            self.parsed_certs.clone(),
         )
         .await?;
         let arc = Arc::new(client);

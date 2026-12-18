@@ -94,7 +94,11 @@ fn run_check_in(config: Config, db_path: &Path) -> anyhow::Result<()> {
 
     // 7. The SNI callback. Building it is what proves that the
     // certificate blobs the gateway will serve can be loaded.
-    let _settings = crate::tls::build_sni_settings(cert_dir, app.clone())?;
+    //
+    // The parsed-certificate cache (issue #328) is empty here: the
+    // check does not serve traffic, so nothing would ever fill it.
+    let parsed_certs = Arc::new(crate::cert_cache::ParsedCertCache::new());
+    let _settings = crate::tls::build_sni_settings(cert_dir, app.clone(), parsed_certs)?;
 
     Ok(())
 }
