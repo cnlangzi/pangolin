@@ -4,13 +4,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 impl BackendResolver {
     /// Expire a cached entry — the test helper for the
     /// stale-while-revalidate path.
-    fn expire(&self, key: &BackendKey) {
+    fn expire(&self, host: &str, port: u16) {
         if let Ok(mut cache) = self.cache.write()
-            && let Some(entry) = cache.get(key)
+            && let Some(entry) = cache.get_mut(host)
+            && let Some(resolved) = entry.get_mut(&port)
         {
-            let mut stale = (**entry).clone();
+            let mut stale = (**resolved).clone();
             stale.valid_until = Instant::now() - Duration::from_secs(1);
-            cache.insert(key.clone(), Arc::new(stale));
+            entry.insert(port, Arc::new(stale));
         }
     }
 }
@@ -150,10 +151,7 @@ async fn a_stale_entry_is_served_while_it_is_refreshed() {
     assert_eq!(lookup.calls(), 1);
 
     // The entry goes stale.
-    resolver.expire(&BackendKey {
-        host: "api.internal".to_string(),
-        port: 80,
-    });
+    resolver.expire("api.internal", 80);
 
     // The next request is served the **stale** address …
     let addr = resolver.address("api.internal", 80, 0).await.unwrap();
