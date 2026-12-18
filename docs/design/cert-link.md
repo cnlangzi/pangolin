@@ -44,6 +44,11 @@ One read lock, a single DashMap lookup and one filesystem `stat()`.
 The SNI callback no longer makes a policy decision — the decision was made when the
 domain or cert was last touched, and is now just a map entry.
 
+Since issue #328 the last two steps happen **once per certificate**,
+not once per handshake: the parsed certificate is cached by its cert
+primary domain (§8), so a handshake that hits that cache does no file
+system call at all.
+
 The cache is a **derived view** of the (already-existing) `domains`
 and `certs` tables. There is no new column, no migration, no
 `linked_cert_domain` field. The cache can be dropped and rebuilt from
@@ -78,11 +83,12 @@ the DB at any time with no information loss.
 | ---- | ----- |
 | Wildcard certs (`*.example.com`) cover subdomains at handshake time | The user-expected behavior, matches certbot/Caddy. |
 | Hot path is O(1) | One read lock plus a single DashMap lookup per SNI. The policy decision ("which cert covers this domain") is pre-computed. |
+| The handshake reads no file | The parsed certificate is cached per cert primary domain (§8), so a handshake that hits the cache does no file system call at all. |
 | DB schema is unchanged | Link is derived data, not a primary fact. No migration, no `linked_cert_domain` column. |
 | Survives restart | `load_from_db` rebuilds the cache from `domains` × `certs` at startup. |
 | Stays in sync under CRUD | Domain/cert changes call `relink_for_*` to maintain the cache. |
 | No `www.` or bare-domain surprises | Only single-level wildcard is honored — `api.v2.example.com` is NOT covered by `*.example.com`. |
-| Stale cache ≠ serving the wrong cert | SNI callback still does a final `is_file()` on the linked cert; a missing file fails the handshake cleanly. |
+| Stale cache ≠ serving the wrong cert | The parsed certificate is invalidated when the blob changes: the ACME client drops the entry right after it writes a new blob, and a background round re-checks the file fingerprints once a minute (§8). |
 
 ---
 
@@ -276,52 +282,183 @@ process the affected set directly; the `_cert_domain` parameter on
 
 ## 7. The SNI callback (hot path)
 
-The change in `crates/ngx/src/tls.rs`:
+The callback in `crates/ngx/src/tls.rs` resolves the SNI to a
+**parsed** certificate (§8). The two steps are:
 
 ```rust
 async fn certificate_callback(&self, ssl: &mut TlsRef) {
     let sni = match ssl.servername(NameType::HOST_NAME) {
-        Some(s) => s.to_lowercase(),
+        Some(s) => normalize_sni(s).into_owned(),
         None => return,
     };
-    let sni = sni.trim_end_matches('.');  // defensive: some clients send "example.com."
 
-    let cert_domain = match self.cert_links.lookup(sni) {
+    // The cache: link lookup, then the parsed certificate.
+    let cert = match self.resolve(&sni).await {
         Some(c) => c,
-        None => {
-            log::debug!("TLS: no cert link for SNI '{}', handshake will fail", sni);
-            return;
-        }
+        None => return,
     };
 
-    // File-level +rsa fallback preserved (ECDSA vs RSA is a property of
-    // the cert, not the link). The link tells us WHICH cert to use;
-    // +rsa is the same cert under a different filename.
-    let ecdsa = self.cert_dir.join(&cert_domain);
-    let rsa   = self.cert_dir.join(format!("{}+rsa", &cert_domain));
-    let blob_path = if ecdsa.is_file()      { ecdsa }
-                    else if rsa.is_file()   { rsa   }
-                    else {
-                        log::debug!(
-                            "TLS: link stale for SNI '{}' → cert '{}' not on disk",
-                            sni, cert_domain,
-                        );
-                        return;
-                    };
-
-    // load + install cert ... (unchanged)
+    // install the leaf, the key and the chain on the handshake
 }
 ```
 
-The `is_file()` check on the linked cert is the **defense against
-a stale cache entry pointing at a cert that was deleted from disk
-by an out-of-band tool**. With it, the worst case is "handshake
-fails with `unrecognized_name`," never "handshake succeeds with a
-cert the user no longer wants served."
+and `resolve()` is the part that used to do the file system work:
+
+```rust
+async fn resolve(&self, sni: &str) -> Option<Arc<ParsedCert>> {
+    let cert_domain = self.cert_links.lookup(sni)?;   // one read lock + one DashMap walk
+
+    // The hit path: one DashMap lookup, **no file system call**.
+    if let Some(cert) = self.parsed_certs.get(&cert_domain) {
+        return Some(cert);
+    }
+
+    // The miss path. File-level +rsa fallback preserved (ECDSA vs RSA
+    // is a property of the cert, not the link). The link tells us
+    // WHICH cert to use; +rsa is the same cert under a different
+    // filename.
+    let (blob_path, stamp) = self.blob_path(&cert_domain)?;   // one stat per candidate
+
+    let epoch = self.parsed_certs.epoch();   // read BEFORE the blob (§8)
+    let blob = tokio::fs::read_to_string(&blob_path).await.ok()?;
+    // ... parse the PEM ...
+    // The publish is refused when the epoch moved while we parsed.
+    self.parsed_certs.publish(&cert_domain, epoch, cert.clone());
+    Some(cert)
+}
+```
+
+The `is_file()` check on the linked cert used to be the **defense
+against a stale cache entry pointing at a cert that was deleted from
+disk by an out-of-band tool**. On the hit path there is no file system
+call left, so that defense became the fallback round of §8: the
+certificate stays in the cache for up to a minute after the file is
+gone, and the handshake keeps succeeding with it. The worst case is
+still "handshake succeeds with a certificate the user removed less
+than a minute ago", never "handshake succeeds with the wrong
+certificate".
 
 ---
 
-## 8. Why a derived view, not a new column
+## 8. The parsed-certificate cache
+
+The link cache answers *which* certificate serves an SNI. It does not
+answer *what is in it*: before issue #328 the SNI callback read the
+blob from disk and parsed the PEM on **every** handshake — blocking
+I/O plus CPU-bound parsing on a pingora worker thread. A gateway with
+many short-lived connections was bounded by the disk, not by the
+network.
+
+The parsed-certificate cache (`crates/ngx/src/cert_cache.rs`) holds
+the parsed result:
+
+```
+key   = the cert primary domain (the `certs.domain` the link points at)
+value = Arc<ParsedCert { leaf: X509, chain: Vec<X509>, key: PKey<Private>,
+                          source: PathBuf, stamp: FileStamp }>
+```
+
+The key is the **cert primary domain**, not the SNI and not the file
+path. One wildcard certificate covers many SNIs and therefore occupies
+exactly one entry — the hit rate is the number of certificates, not
+the number of handshakes.
+
+### The two paths
+
+| | Hit | Miss |
+| --- | --- | --- |
+| Link lookup | `cert_links.lookup(sni)` — one read lock, one DashMap walk | the same |
+| Certificate | one DashMap lookup | `tokio::fs::read_to_string`, then `split_blob`, `PKey::private_key_from_pem` and one `X509::from_pem` per block |
+| File system calls | **none** | one `stat` per candidate blob, one read |
+| Worker thread | never blocked | the read is async; the parse is CPU-bound and only happens on a miss |
+
+The hit path ends in `ssl_use_certificate` / `ssl_use_private_key` /
+`ssl_add_chain_cert`. Each of those takes its own reference on the
+openssl object, so one parsed certificate serves any number of
+concurrent handshakes.
+
+### Reconciliation with the disk (invariant 3)
+
+The cache is **derived data**: the disk holds the certificate, the
+cache holds a parse of it. It is reconciled on two levels.
+
+1. **The explicit level.** The ACME client is the only writer of the
+   certificate blobs, so it invalidates the entry itself: right after
+   `write_file_0600`, before the database write. The blob on disk is
+   the thing the SNI callback serves, and it changed.
+2. **The fallback level.** A background service (`CertCacheService`)
+   re-checks every entry against the `(mtime, len)` fingerprint of the
+   file it was parsed from, once a minute. An entry whose file is gone
+   or whose fingerprint moved is dropped, and the next handshake parses
+   the file again.
+
+The fallback bounds the visibility window of a write nobody announced
+— an operator replacing a blob by hand. The explicit level is what
+makes a renewal visible at once.
+
+The fallback period is a constant, not a configuration key: the
+configuration keys are a published contract (invariant 7) and this
+knob is not worth one.
+
+**Known blind spots.** A rewrite that keeps both the modification time
+and the length of the file is invisible to the fallback. The ACME path
+is not affected — it invalidates explicitly.
+
+The fallback also re-checks only the file an entry was parsed from,
+so it cannot see a **sibling** blob appearing: an entry parsed from
+`example.com+rsa` (because the ECDSA blob was absent at the time)
+keeps being served after an ECDSA `example.com` appears out of band,
+even though a callback that re-resolved the candidates would prefer
+it. The ACME path is not affected — it invalidates explicitly.
+
+### The epoch guard
+
+A handshake reads the cache's **write epoch** before it reads the
+blob and hands it back when it publishes the parse. An invalidation
+that lands in between moves the epoch, and the parse is refused.
+
+Without the guard, a renewal that collides with a concurrent
+handshake would leave the *old* certificate in the cache until the
+next fallback round: the handshake that read the file before the write
+would publish its stale parse over the fresh one.
+
+The epoch is global: one invalidation cancels the pending publishes of
+every other domain as well. The price is one extra parse; the
+alternative is a per-domain epoch and a second map.
+
+### What is not cached
+
+A failed read or a failed parse is **not** cached, and there is no
+negative cache. A transient I/O error would otherwise turn into a
+minute of failed handshakes (invariant 6 — failures stay local).
+
+### The behaviour change
+
+The `is_file()` check on the linked blob was the defense against a
+stale link pointing at a certificate that was deleted from disk by an
+out-of-band tool. On the hit path there is no file system call left,
+so that defense became the fallback round:
+
+| Situation | Before | Now |
+| --- | --- | --- |
+| The blob is deleted by hand | the next handshake fails cleanly with `unrecognized_name` | up to a minute of handshakes still succeed with the cached certificate; after the fallback round the handshake fails cleanly |
+| The blob is replaced by hand | the next handshake serves the new certificate | the fallback round notices the changed fingerprint and the next handshake serves the new certificate (up to a minute) |
+
+This is the price of "no file system call on the hit path", and it is
+accepted deliberately.
+
+### Where to look
+
+| What | Where |
+| --- | --- |
+| The cache itself | `crates/ngx/src/cert_cache.rs` |
+| The SNI callback | `crates/ngx/src/tls.rs` (`resolve`, `normalize_sni`) |
+| The invalidation on renewal | `crates/ngx/src/acme.rs` (the blob writes) and `crates/ngx/src/cert_cache.rs` (`ParsedCertCache::invalidate_blob`) |
+| The fallback round | `crates/ngx/src/cert_cache.rs` (`CertCacheService`) |
+
+---
+
+## 9. Why a derived view, not a new column
 
 Storing the link in `domains` (a `linked_cert_domain` column) is the
 alternative design. It was considered and rejected:
@@ -342,7 +479,7 @@ domains and a hundred certs that's well under a second.
 
 ---
 
-## 9. Edge cases & failure modes
+## 10. Edge cases & failure modes
 
 | Situation | Behavior |
 | --- | --- |
@@ -357,13 +494,18 @@ domains and a hundred certs that's well under a second.
 | The rebuild fails part-way (transient DB error) | The new table is discarded before it is published, so the live table keeps every link it already had. `App::reload_indexes` logs a warning and continues — handshakes are unaffected. |
 | A rebuild overlaps a TLS handshake | The handshake holds the read lock for its whole lookup, so it resolves against one complete table — the old one before the swap, the new one after. It never sees an empty or half-filled table. |
 | The cert-link table is published independently of the routing revision | `App::reload_indexes` publishes the routing revision first and the cert-link table second. For a domain added by that same reload there is a window where the domain is routable but has no cert link, so its TLS handshake fails until the swap lands. The two are separate derived views; the routing table and the tunnel classification are published atomically with each other (issue #212), the cert-link table is not. |
-| Cert on disk deleted out-of-band (no `certs` row change) | SNI callback's `is_file()` returns false → handshake fails with a debug log. User is told via the log that the link is stale. |
+| Cert on disk deleted out-of-band (no `certs` row change) | The parsed certificate stays in the cache for up to a minute (§8), so the handshake keeps succeeding with it; the fallback round then drops the entry and the handshake fails cleanly with `unrecognized_name`. This is the behavior change the cache buys. |
+| Cert on disk replaced out-of-band (no `certs` row change) | The fallback round notices the changed `(mtime, len)` fingerprint and drops the entry; the next handshake parses the new blob. Up to a minute of delay. |
+| The blob is rewritten with the same mtime **and** the same length | The fallback does not notice it. A known blind spot of the fingerprint; the ACME path is not affected because it invalidates explicitly. |
+| The blob of the *other* key type appears next to an existing one (`example.com` next to `example.com+rsa`) | The cached entry keeps being served: the fallback re-checks the file the entry was parsed from, not the candidate that would be preferred now. The ACME path is not affected because it invalidates explicitly. |
+| A cert is deleted in the admin (the `certs` row goes; the blob stays on disk) | The link cache drops the link, so the SNI no longer resolves to that cert. The parsed entry stays in memory until the process restarts — the blob is still on disk, so the fallback has no reason to drop it. The retention mirrors the blob's own retention on disk and is bounded by the number of certificates the gateway ever served. |
+| The blob cannot be read or parsed | The handshake fails with the same log lines as before ("failed to read cert blob" / "failed to parse cert blob"). Nothing is cached — a transient error must not become a minute of failed handshakes. |
 | `App::new` cannot build the cache at startup (DB unreachable, cert table corrupt) | `App::new` fails and the process refuses to start. This is intentional: a process that booted with a broken cache would silently serve the wrong certs (or no certs) on the TLS hot path, which is harder to debug than a loud startup failure. Operator must fix the DB and restart. |
 | Out-of-band DB edit (e.g., manual SQL adds a cert row, bypassing the admin API) | The cache is not rebuilt until the next CRUD event for that cert, or until the next process restart. If the operator wants the change live immediately, they can call `POST /api/reload` (when that endpoint is extended to refresh `cert_links`) or restart. |
 
 ---
 
-## 10. What this doc does *not* cover
+## 11. What this doc does *not* cover
 
 - The autocert blob layout on disk — see `tunnel.md` and
   `acme.rs::blob_filename`. The cache returns a `cert.domain`; the

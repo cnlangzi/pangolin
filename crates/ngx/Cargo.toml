@@ -89,6 +89,15 @@ pem = "4"
 x509-parser = "0.15"
 rustls-native-certs = "0.7"
 
+# The parsed-certificate cache (issue #328). The SNI callback keeps
+# the parsed leaf/chain/key per cert, so a handshake does not read the
+# blob from disk: `dashmap` is the concurrent map the entries live in
+# and `parking_lot` guards the publish/invalidate gate. Both are
+# workspace dependencies the tree already carries, so no new package
+# enters the lockfile.
+dashmap.workspace = true
+parking_lot.workspace = true
+
 # Serialization
 mime_guess = "2"
 

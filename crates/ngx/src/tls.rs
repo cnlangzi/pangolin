@@ -11,6 +11,17 @@
 //! with a single fixed host (config-driven). The v2 listener is SNI-based
 //! to support multi-tenant wildcard + per-domain certs in one listener.
 //!
+//! ## The parsed-certificate cache (issue #328)
+//!
+//! The blob is parsed **once per certificate**, not once per
+//! handshake: the parsed result lives in the [`ParsedCertCache`],
+//! keyed by the cert primary domain. A cache hit costs two map
+//! lookups and no file system call; a miss reads the blob, parses it
+//! and publishes it. The cache reconciles itself against the disk on
+//! two levels — the ACME client invalidates the entry it just
+//! rewrote, and a background service re-checks the file fingerprints
+//! once a minute. See `docs/design/cert-link.md`.
+//!
 //! ## Per-SNI dynamic ALPN
 //!
 //! [`build_sni_settings`] installs an ALPN selection callback that
@@ -37,7 +48,8 @@
 //! WebSocket-tunneled site is transparent to clients — no 4xx, no 421,
 //! no manual retry, just a fallback to h1 inside the handshake.
 
-use std::path::Path;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -50,64 +62,90 @@ use pingora::listeners::TlsAccept;
 use pingora_core::protocols::tls::TlsRef;
 use pingora_core::tls::ssl::NameType;
 
+use crate::cert_cache::{FileStamp, ParsedCert, ParsedCertCache};
+
 /// Callback invoked during the TLS handshake to install a per-SNI cert.
+///
 /// The cert directory lookup happens here, in the handshake path, so
 /// newly-issued certs are picked up automatically without restarting
-/// the listener.
+/// the listener. The *parsing* of the blob does not: it happens once
+/// per certificate, and the result is kept in the
+/// [`ParsedCertCache`] (issue #328).
 pub struct SniCertCallback {
     pub cert_dir: Arc<std::path::PathBuf>,
     pub cert_links: CertLinkCache,
+    /// The parsed certificates, keyed by cert primary domain.
+    pub parsed_certs: Arc<ParsedCertCache>,
 }
 
 impl SniCertCallback {
-    pub fn new(cert_dir: Arc<std::path::PathBuf>, cert_links: CertLinkCache) -> Self {
+    pub fn new(
+        cert_dir: Arc<std::path::PathBuf>,
+        cert_links: CertLinkCache,
+        parsed_certs: Arc<ParsedCertCache>,
+    ) -> Self {
         Self {
             cert_dir,
             cert_links,
+            parsed_certs,
         }
     }
-}
 
-#[async_trait]
-impl TlsAccept for SniCertCallback {
-    async fn certificate_callback(&self, ssl: &mut TlsRef) {
-        // Pull SNI from the handshake.
-        let sni = match ssl.servername(NameType::HOST_NAME) {
-            Some(s) => s.to_lowercase(),
-            None => return, // no SNI → no cert → handshake fails
-        };
-
+    /// Resolve an SNI to a parsed certificate.
+    ///
+    /// The cache is consulted first: a hit costs two map lookups and
+    /// **no file system call at all**. A miss reads the blob from
+    /// disk, parses it and publishes the result under the epoch
+    /// guard, so the next handshake for the same certificate is a
+    /// hit.
+    ///
+    /// `None` means the handshake has to fail — no link, no blob on
+    /// disk, or an unreadable/unparsable blob. Every case logs the
+    /// reason; none of them is cached (a transient I/O error must not
+    /// turn into a minute of failed handshakes).
+    async fn resolve(&self, sni: &str) -> Option<Arc<ParsedCert>> {
         // Resolve the link: domain → cert primary. The cache does the
         // single-level wildcard walk (api.example.com → *.example.com
         // etc.) so the file system only sees an exact cert primary.
-        let cert_domain = match self.cert_links.lookup(&sni) {
+        let cert_domain = match self.cert_links.lookup(sni) {
             Some(c) => c,
             None => {
                 log::debug!("TLS: no cert link for SNI '{}', handshake will fail", sni);
-                return;
+                return None;
             }
         };
 
-        // Try ECDSA blob first, then +rsa variant. The link points to the
-        // cert primary (e.g. "example.com" for a *.example.com wildcard
-        // cert); both filenames are written with identical content.
-        let ecdsa = self.cert_dir.join(&cert_domain);
-        let rsa = self.cert_dir.join(format!("{}+rsa", &cert_domain));
-        let blob_path = if ecdsa.is_file() {
-            ecdsa
-        } else if rsa.is_file() {
-            rsa
-        } else {
-            log::debug!(
-                "TLS: link stale for SNI '{}' → cert '{}' not on disk",
-                sni,
-                cert_domain
-            );
-            return;
+        // The hit path: two map lookups, no file system call.
+        if let Some(cert) = self.parsed_certs.get(&cert_domain) {
+            return Some(cert);
+        }
+
+        // The miss path. Try ECDSA blob first, then +rsa variant. The
+        // link points to the cert primary (e.g. "example.com" for a
+        // *.example.com wildcard cert); both filenames are written
+        // with identical content.
+        let (blob_path, stamp) = match self.blob_path(&cert_domain) {
+            Some(p) => p,
+            None => {
+                log::debug!(
+                    "TLS: link stale for SNI '{}' → cert '{}' not on disk",
+                    sni,
+                    cert_domain
+                );
+                return None;
+            }
         };
 
-        // Load + parse the combined key+cert PEM blob.
-        let blob = match std::fs::read_to_string(&blob_path) {
+        // Read the epoch *before* the blob: an invalidation that
+        // lands while we parse has to keep the parse out of the
+        // cache (see `ParsedCertCache::publish`).
+        let epoch = self.parsed_certs.epoch();
+
+        // Load the combined key+cert PEM blob. The read is async, so
+        // the blocking part of a cold handshake does not park the
+        // pingora worker thread on the disk; the candidate `stat`s
+        // above are metadata-only.
+        let blob = match tokio::fs::read_to_string(&blob_path).await {
             Ok(s) => s,
             Err(e) => {
                 log::error!(
@@ -115,7 +153,7 @@ impl TlsAccept for SniCertCallback {
                     blob_path.display(),
                     e
                 );
-                return;
+                return None;
             }
         };
         let (key_pem, cert_pems) = match split_blob(&blob) {
@@ -126,7 +164,7 @@ impl TlsAccept for SniCertCallback {
                     blob_path.display(),
                     e
                 );
-                return;
+                return None;
             }
         };
 
@@ -134,7 +172,7 @@ impl TlsAccept for SniCertCallback {
             Ok(k) => k,
             Err(e) => {
                 log::error!("TLS: private key parse failed: {}", e);
-                return;
+                return None;
             }
         };
 
@@ -152,7 +190,7 @@ impl TlsAccept for SniCertCallback {
                 Ok(c) => parsed_certs.push(c),
                 Err(e) => {
                     log::error!("TLS: certificate parse failed: {}", e);
-                    return;
+                    return None;
                 }
             }
         }
@@ -160,17 +198,70 @@ impl TlsAccept for SniCertCallback {
         let leaf = parsed_certs.remove(0);
         let intermediates = parsed_certs;
 
+        let cert = Arc::new(ParsedCert {
+            leaf,
+            chain: intermediates,
+            key: pkey,
+            source: blob_path.clone(),
+            stamp,
+        });
+
+        // Publish under the epoch guard. A refused publish only costs
+        // one extra parse later; publishing a stale parse would serve
+        // the old certificate until the next fallback round.
+        if !self.parsed_certs.publish(&cert_domain, epoch, cert.clone()) {
+            log::debug!(
+                "TLS: cert for '{}' was not cached — it was invalidated while it was parsed",
+                cert_domain
+            );
+        }
+
+        Some(cert)
+    }
+
+    /// The blob file of a cert primary domain, with its fingerprint.
+    ///
+    /// `None` when neither the ECDSA nor the `+rsa` file is there.
+    /// The fingerprint is taken **before** the blob is read, so a
+    /// concurrent replacement leaves the entry looking older than it
+    /// is — the fallback round then drops it. The other order would
+    /// make a stale entry look fresh.
+    fn blob_path(&self, cert_domain: &str) -> Option<(PathBuf, FileStamp)> {
+        let ecdsa = self.cert_dir.join(cert_domain);
+        if let Some(stamp) = FileStamp::of(&ecdsa) {
+            return Some((ecdsa, stamp));
+        }
+        let rsa = self.cert_dir.join(format!("{}+rsa", cert_domain));
+        FileStamp::of(&rsa).map(|stamp| (rsa, stamp))
+    }
+}
+
+#[async_trait]
+impl TlsAccept for SniCertCallback {
+    async fn certificate_callback(&self, ssl: &mut TlsRef) {
+        // Pull SNI from the handshake.
+        let sni = match ssl.servername(NameType::HOST_NAME) {
+            Some(s) => normalize_sni(s).into_owned(),
+            None => return, // no SNI → no cert → handshake fails
+        };
+
+        // The cached certificate, or a fresh read + parse.
+        let cert = match self.resolve(&sni).await {
+            Some(c) => c,
+            None => return,
+        };
+
         // Hand the cert + key + chain to the in-progress handshake.
         // Any error here aborts the handshake, which is what we want.
-        if let Err(e) = pingora_openssl::ext::ssl_use_certificate(ssl, &leaf) {
+        if let Err(e) = pingora_openssl::ext::ssl_use_certificate(ssl, &cert.leaf) {
             log::error!("TLS: ssl_use_certificate failed: {}", e);
             return;
         }
-        if let Err(e) = pingora_openssl::ext::ssl_use_private_key(ssl, &pkey) {
+        if let Err(e) = pingora_openssl::ext::ssl_use_private_key(ssl, &cert.key) {
             log::error!("TLS: ssl_use_private_key failed: {}", e);
             return;
         }
-        for ca in &intermediates {
+        for ca in &cert.chain {
             // `ssl_add_chain_cert` bumps the X509 refcount so the cert
             // outlives this local — see pingora-openssl/src/ext.rs.
             if let Err(e) = pingora_openssl::ext::ssl_add_chain_cert(ssl, ca) {
@@ -181,8 +272,29 @@ impl TlsAccept for SniCertCallback {
         log::debug!(
             "TLS: cert installed for SNI '{}' ({} intermediate(s))",
             sni,
-            intermediates.len()
+            cert.chain.len()
         );
+    }
+}
+
+/// Lowercase the SNI, without allocating when it is already
+/// lowercase.
+///
+/// Both the certificate callback and the ALPN callback normalize the
+/// SNI, and they **must** agree: a host that finds a certificate (so
+/// the handshake reaches ALPN) yet is classified as non-tunnel in the
+/// other callback would be offered h2 on the yamux path — the
+/// h2+tunnel race of issue #66. One helper, one normalization.
+///
+/// The fast path is ASCII: a DNS name in a handshake is ASCII, and an
+/// ASCII string without uppercase letters *is* its own lowercase
+/// form. Anything else falls back to `str::to_lowercase`, which is
+/// Unicode-aware.
+fn normalize_sni(sni: &str) -> Cow<'_, str> {
+    if sni.is_ascii() && !sni.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(sni)
+    } else {
+        Cow::Owned(sni.to_lowercase())
     }
 }
 
@@ -268,10 +380,14 @@ fn split_blob(blob: &str) -> anyhow::Result<(String, Vec<String>)> {
 pub fn build_sni_settings(
     cert_dir: std::path::PathBuf,
     app: Arc<App>,
+    parsed_certs: Arc<ParsedCertCache>,
 ) -> anyhow::Result<pingora::listeners::tls::TlsSettings> {
     let cert_links = app.cert_links.clone();
-    let cb: pingora::listeners::TlsAcceptCallbacks =
-        Box::new(SniCertCallback::new(Arc::new(cert_dir), cert_links));
+    let cb: pingora::listeners::TlsAcceptCallbacks = Box::new(SniCertCallback::new(
+        Arc::new(cert_dir),
+        cert_links,
+        parsed_certs,
+    ));
     let mut settings = pingora::listeners::tls::TlsSettings::with_callbacks(cb)?;
 
     // Install per-SNI dynamic ALPN selection.
@@ -293,7 +409,7 @@ fn install_dynamic_alpn(settings: &mut pingora::listeners::tls::TlsSettings, app
         //    route; return NOACK so openssl closes the handshake. The cert
         //    callback will also fail because it can't find a cert blob.
         let sni = match ssl_ref.servername(NameType::HOST_NAME) {
-            Some(s) => s.to_lowercase(),
+            Some(s) => normalize_sni(s),
             None => return Err(AlpnError::NOACK),
         };
 

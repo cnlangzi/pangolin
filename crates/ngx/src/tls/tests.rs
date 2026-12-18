@@ -1,5 +1,6 @@
 use super::*;
 use openssl::ssl::AlpnError;
+use std::path::Path;
 
 // ---- split_blob tests (fix-cert-valid) ----
 //
@@ -324,4 +325,133 @@ fn select_alpn_no_noack_when_neither_protocol_offered() {
         select_alpn(false, None, false, &wire),
         Err(AlpnError::NOACK)
     );
+}
+
+// ---- the parsed-certificate cache (issue #328) ----
+//
+// The SNI callback used to read the blob from disk and parse the PEM
+// on every handshake. These tests pin the cache in front of it: the
+// hit path does no file system call at all, and a renewal is visible
+// as soon as the cache is invalidated.
+
+// A cert-link cache that maps `example.com` to the cert primary
+// `example.com`.
+//
+// The link cache is derived from the database, so the test builds a
+// database. The full migration history is overkill here — the two
+// tables the link derivation reads are enough.
+fn cert_link_cache() -> CertLinkCache {
+    let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+    conn.execute_batch(
+        "CREATE TABLE domains (domain TEXT PRIMARY KEY);
+         CREATE TABLE certs (domain TEXT PRIMARY KEY, sans TEXT NOT NULL, status TEXT NOT NULL);",
+    )
+    .expect("schema");
+    conn.execute("INSERT INTO domains (domain) VALUES ('example.com')", [])
+        .expect("domain row");
+    conn.execute(
+        "INSERT INTO certs (domain, sans, status)
+         VALUES ('example.com', '[\"example.com\"]', 'issued')",
+        [],
+    )
+    .expect("cert row");
+    CertLinkCache::load_from_db(&conn).expect("load the link cache")
+}
+
+/// Write a certificate blob for `host` into `dir`.
+///
+/// The layout is the autocert one: the key PEM first, then the
+/// certificate PEM.
+fn write_blob(dir: &Path, host: &str) -> std::path::PathBuf {
+    let (key_pem, cert_pem) = crate::cert_cache::tests::self_signed(host);
+    let path = dir.join(host);
+    std::fs::write(
+        &path,
+        format!("{}\n{}\n", key_pem.trim_end(), cert_pem.trim_end()),
+    )
+    .expect("write blob");
+    path
+}
+
+/// An SNI callback over `dir`, with its own parsed-cert cache.
+fn callback(dir: &Path, parsed_certs: Arc<ParsedCertCache>) -> SniCertCallback {
+    SniCertCallback::new(Arc::new(dir.to_path_buf()), cert_link_cache(), parsed_certs)
+}
+
+/// The second handshake for the same SNI does not read the disk.
+///
+/// The blob is renamed away between the two resolutions: a callback
+/// that read the disk would not find it any more, so the second
+/// resolution can only succeed on a cache hit.
+#[tokio::test]
+async fn sni_callback_reuses_parsed_cert_without_disk_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let blob = write_blob(dir.path(), "example.com");
+    let parsed_certs = Arc::new(ParsedCertCache::new());
+    let cb = callback(dir.path(), parsed_certs.clone());
+
+    let first = cb.resolve("example.com").await.expect("resolved");
+    let first_der = first.leaf.to_der().expect("der");
+
+    std::fs::rename(&blob, dir.path().join("moved-away")).expect("rename the blob");
+
+    let second = cb.resolve("example.com").await.expect("still resolved");
+    assert_eq!(
+        second.leaf.to_der().expect("der"),
+        first_der,
+        "the cached certificate is served, not one read from the disk"
+    );
+}
+
+/// A renewed certificate is served as soon as the cache is invalidated.
+///
+/// The invalidation is what the ACME client does right after it
+/// writes the new blob.
+#[tokio::test]
+async fn renewed_cert_is_served_after_cache_invalidation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_blob(dir.path(), "example.com");
+    let parsed_certs = Arc::new(ParsedCertCache::new());
+    let cb = callback(dir.path(), parsed_certs.clone());
+
+    let first = cb.resolve("example.com").await.expect("resolved");
+    let first_der = first.leaf.to_der().expect("der");
+
+    // The renewal: a new blob on disk, then the invalidation.
+    write_blob(dir.path(), "example.com");
+    parsed_certs.invalidate_blob("example.com");
+
+    let second = cb.resolve("example.com").await.expect("resolved");
+    assert_ne!(
+        second.leaf.to_der().expect("der"),
+        first_der,
+        "the renewed certificate is served"
+    );
+}
+
+/// An SNI with no link resolves to nothing — and nothing is cached
+/// for it, so a later link is picked up immediately.
+#[tokio::test]
+async fn sni_without_a_cert_link_resolves_to_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let parsed_certs = Arc::new(ParsedCertCache::new());
+    let cb = callback(dir.path(), parsed_certs.clone());
+
+    assert!(
+        cb.resolve("other.test").await.is_none(),
+        "no link, no certificate"
+    );
+    assert_eq!(parsed_certs.len(), 0, "a failure is not cached");
+}
+
+/// The SNI is normalized the same way in both callbacks.
+#[test]
+fn normalize_sni_lowercases_only_when_it_has_to() {
+    assert_eq!(normalize_sni("example.com"), "example.com");
+    assert_eq!(normalize_sni("EXAMPLE.com"), "example.com");
+    assert_eq!(normalize_sni("Example.COM"), "example.com");
+    // A trailing dot is trimmed by the link lookup, not here.
+    assert_eq!(normalize_sni("example.com."), "example.com.");
+    // Non-ASCII falls back to the Unicode-aware lowercase.
+    assert_eq!(normalize_sni("ÉXAMPLE.com"), "éxample.com");
 }

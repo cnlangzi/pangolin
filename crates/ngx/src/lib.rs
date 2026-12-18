@@ -6,6 +6,7 @@ pub mod acme;
 pub mod backend_resolver;
 pub mod badbots_feed;
 pub mod cache;
+pub mod cert_cache;
 pub mod dashboard_client;
 pub mod dns;
 pub mod http_client;
