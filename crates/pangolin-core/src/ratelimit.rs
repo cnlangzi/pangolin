@@ -99,7 +99,11 @@ const MAX_BLOCKED_IPS: usize = 1024;
 ///
 /// The window matches the default `throttle_secs` of 600 seconds, so
 /// the operator's list reads as "the rejections of the last ten
-/// minutes".
+/// minutes". It is deliberately **not** derived from the site's own
+/// `throttle_secs`: a site configured with a longer penalty window
+/// would then remember a client for that whole window, and a site
+/// configured with `throttle_secs = 0` would remember nothing at all
+/// (issue #329).
 const BLOCKED_IP_TTL: Duration = Duration::from_secs(600);
 
 /// Upper bound on the length of a recorded user agent, in bytes.
@@ -679,9 +683,13 @@ struct SiteState {
     /// How many rejections this site dropped because the list of
     /// blocked clients was full (issue #329).
     ///
-    /// It is the cadence counter of the site-level summary line: the
-    /// summary says how many rejections the site is no longer
-    /// remembering.
+    /// It is the cadence counter of the site-level summary line, and
+    /// it counts the **current saturation episode** — the rejections
+    /// dropped since the list last had room again. A counter that
+    /// ran for the life of the process would leave the operator
+    /// without a line for the whole of a second episode: its first
+    /// drop would carry a lifetime count of, say, 1001, and the
+    /// summary's cadence would not fire until 2000.
     blocked_dropped: u64,
 }
 
@@ -1060,6 +1068,58 @@ impl SiteState {
         stat.user_agent_at = Some(Instant::now());
     }
 
+    /// Log a rejection of a client.
+    ///
+    /// A client the limiter **remembers** gets a line of its own, on
+    /// its own counter's cadence. A client the list of blocked
+    /// clients is too full to hold gets no line — the site writes
+    /// one summary line instead, on the dropped-rejection counter's
+    /// cadence (issue #329).
+    ///
+    /// The two lines live here, not at the call sites, so that a
+    /// rejection path added later cannot drift from the others.
+    fn log_rejection(
+        &self,
+        site: &str,
+        ip: IpAddr,
+        outcome: RejectionOutcome,
+        reason: &str,
+        action: &str,
+        retry_after: Option<u64>,
+    ) {
+        match outcome {
+            RejectionOutcome::Remembered { total } if should_log(total) => {
+                if let Some(retry_after) = retry_after {
+                    log::warn!(
+                        "ratelimit: site={} ip={} reason={} action={} retry_after={}",
+                        site,
+                        ip,
+                        reason,
+                        action,
+                        retry_after
+                    );
+                } else {
+                    log::warn!(
+                        "ratelimit: site={} ip={} reason={} action={}",
+                        site,
+                        ip,
+                        reason,
+                        action
+                    );
+                }
+            }
+            RejectionOutcome::Dropped { dropped } if should_log(dropped) => {
+                log::warn!(
+                    "ratelimit: site={} blocked_clients_full entries={} dropped_rejections={}",
+                    site,
+                    MAX_BLOCKED_IPS,
+                    dropped
+                );
+            }
+            _ => {}
+        }
+    }
+
     /// Whether this rejection of the client should be logged.
     ///
     /// A client the limiter **remembers** has a counter, and the line
@@ -1087,11 +1147,26 @@ impl SiteState {
     /// once does not stay saturated — and its log flood with it — for
     /// the life of the process (issue #329).
     ///
+    /// A list that has room again starts a new saturation episode,
+    /// so the drop counter restarts with it — see
+    /// [`SiteState::blocked_dropped`].
+    ///
     /// `now` is a parameter so the test can move the clock forward
     /// instead of waiting for it.
     fn sweep_expired_blocked_ips(&mut self, now: Instant) {
-        self.blocked_ips
-            .retain(|_, stat| now.duration_since(stat.last_seen) < BLOCKED_IP_TTL);
+        self.blocked_ips.retain(|_, stat| {
+            // `saturating_duration_since`, not `duration_since`: a
+            // request thread can record a rejection between the
+            // clock reading and this lock, so `last_seen` may be
+            // *after* `now`.
+            now.saturating_duration_since(stat.last_seen) < BLOCKED_IP_TTL
+        });
+        if self.blocked_ips.len() < MAX_BLOCKED_IPS {
+            // The list has room again: the next client is
+            // remembered, and the next episode's drops start their
+            // count from one.
+            self.blocked_dropped = 0;
+        }
     }
 }
 
@@ -1416,11 +1491,10 @@ impl RateLimiter {
                     }
                     // The list of blocked clients ages out here, on
                     // the publisher thread (issue #329): the sweep
-                    // takes the site lock the snapshot below takes
+                    // rides on the site lock the snapshot takes
                     // anyway, and a rejected request — the hottest
                     // path in the gateway — never pays for it.
-                    sweep_expired_clients(&sites_t);
-                    let snap = build_snapshot(&sites_t, started_t);
+                    let snap = build_snapshot(&sites_t, started_t, true);
                     *published_t.write() = Arc::new(snap);
                     // Sleep until the next tick — or until the
                     // shutdown wakes us, so `Drop` never waits for
@@ -1588,8 +1662,12 @@ impl RateLimiter {
     ///
     /// Used by the publisher thread itself and by tests that need a
     /// fresh reading.
+    ///
+    /// The list of blocked clients is **not** swept here: the sweep
+    /// belongs to the publisher's tick, so that a reading never
+    /// mutates the state it reads.
     pub fn snapshot_now(&self) -> Arc<RateLimitSnapshot> {
-        Arc::new(build_snapshot(&self.sites, self.started_at))
+        Arc::new(build_snapshot(&self.sites, self.started_at, false))
     }
 
     /// Stop the publisher thread.
@@ -1637,24 +1715,17 @@ struct MergedBlocked {
     ua_at: Option<Instant>,
 }
 
-/// Forget the clients that have not been rejected for a while, in
-/// every site.
-///
-/// The publisher thread runs this once a second. It is deliberately
-/// **not** part of the request path: a rejected request is the
-/// hottest path in the gateway, and it must not walk the list of
-/// blocked clients to expire it (issue #329).
-fn sweep_expired_clients(sites: &RwLock<HashMap<String, Arc<Mutex<SiteState>>>>) {
-    let now = Instant::now();
-    for state in sites.read().values() {
-        state.lock().sweep_expired_blocked_ips(now);
-    }
-}
-
 /// Build the snapshot from the current runtime state.
+///
+/// `sweep` says whether the list of blocked clients is expired as
+/// part of the build. The publisher sweeps on its tick, so that the
+/// list ages out once a second without the request path ever walking
+/// it (issue #329); a reader that only wants a reading does not
+/// mutate the state it reads.
 fn build_snapshot(
     sites: &RwLock<HashMap<String, Arc<Mutex<SiteState>>>>,
     started_at: Instant,
+    sweep: bool,
 ) -> RateLimitSnapshot {
     let sites = sites.read();
     let now = Instant::now();
@@ -1665,7 +1736,12 @@ fn build_snapshot(
     let mut blocked: HashMap<IpAddr, MergedBlocked> = HashMap::new();
 
     for (name, state) in sites.iter() {
-        let state = state.lock();
+        let mut state = state.lock();
+        if sweep {
+            // The sweep rides on the lock the snapshot takes anyway
+            // — one lock per site per tick, not two.
+            state.sweep_expired_blocked_ips(now);
+        }
         let tracked = state
             .req_ring
             .iter()
@@ -1820,24 +1896,8 @@ impl SiteState {
             }
             Some(RuleKind::Blacklist) => {
                 self.rule_blocks += 1;
-                match self.record_rejection(ip, /* rule_block */ true, geo, bot_name) {
-                    RejectionOutcome::Remembered { total } if should_log(total) => {
-                        log::warn!(
-                            "ratelimit: site={} ip={} reason=blacklist action=403",
-                            site,
-                            ip
-                        );
-                    }
-                    RejectionOutcome::Dropped { dropped } if should_log(dropped) => {
-                        log::warn!(
-                            "ratelimit: site={} blocked_clients_full entries={} dropped_rejections={}",
-                            site,
-                            MAX_BLOCKED_IPS,
-                            dropped
-                        );
-                    }
-                    _ => {}
-                }
+                let outcome = self.record_rejection(ip, /* rule_block */ true, geo, bot_name);
+                self.log_rejection(site, ip, outcome, "blacklist", "403", None);
                 return LimitDecision::Blocked;
             }
             None => {}
@@ -1865,25 +1925,8 @@ impl SiteState {
         if let Some(remaining) = self.penalty_remaining(ip, now) {
             self.throttled += 1;
             let retry_after = remaining.as_secs().max(1);
-            match self.record_rejection(ip, /* rule_block */ false, geo, bot_name) {
-                RejectionOutcome::Remembered { total } if should_log(total) => {
-                    log::warn!(
-                        "ratelimit: site={} ip={} reason=penalty action=429 retry_after={}",
-                        site,
-                        ip,
-                        retry_after
-                    );
-                }
-                RejectionOutcome::Dropped { dropped } if should_log(dropped) => {
-                    log::warn!(
-                        "ratelimit: site={} blocked_clients_full entries={} dropped_rejections={}",
-                        site,
-                        MAX_BLOCKED_IPS,
-                        dropped
-                    );
-                }
-                _ => {}
-            }
+            let outcome = self.record_rejection(ip, /* rule_block */ false, geo, bot_name);
+            self.log_rejection(site, ip, outcome, "penalty", "429", Some(retry_after));
             return LimitDecision::Throttled { retry_after };
         }
 
@@ -1939,25 +1982,8 @@ impl SiteState {
                 retry_after =
                     retry_after.max(self.page_window_remaining(now, policy.page_window_secs));
             }
-            match self.record_rejection(ip, /* rule_block */ false, geo, bot_name) {
-                RejectionOutcome::Remembered { total } if should_log(total) => {
-                    log::warn!(
-                        "ratelimit: site={} ip={} reason=limit action=429 retry_after={}",
-                        site,
-                        ip,
-                        retry_after
-                    );
-                }
-                RejectionOutcome::Dropped { dropped } if should_log(dropped) => {
-                    log::warn!(
-                        "ratelimit: site={} blocked_clients_full entries={} dropped_rejections={}",
-                        site,
-                        MAX_BLOCKED_IPS,
-                        dropped
-                    );
-                }
-                _ => {}
-            }
+            let outcome = self.record_rejection(ip, /* rule_block */ false, geo, bot_name);
+            self.log_rejection(site, ip, outcome, "limit", "429", Some(retry_after));
             return LimitDecision::Throttled { retry_after };
         }
 

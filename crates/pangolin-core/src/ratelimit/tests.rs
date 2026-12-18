@@ -2224,3 +2224,117 @@ fn an_unremembered_client_is_not_logged_by_the_badbot_path() {
         "a site the limiter does not know fails open"
     );
 }
+
+#[test]
+fn the_dropped_counter_restarts_with_a_new_saturation_episode() {
+    // The summary's cadence is per **episode**, not per process: a
+    // counter that ran for the life of the process would leave the
+    // operator without a line for the whole of a second episode —
+    // its first drop would carry a lifetime count of 6 and the
+    // cadence would not fire until 1000 (issue #329).
+    let mut state = SiteState::new(&policy(0, 0), &BTreeSet::new());
+    // The first episode: the list fills up, and a few clients do not
+    // fit into it.
+    for n in 0..MAX_BLOCKED_IPS as u32 {
+        state.record_rejection(
+            nth_ip(0, n),
+            /* rule_block */ true,
+            ClientGeo::default(),
+            None,
+        );
+    }
+    for n in 0..5u32 {
+        assert!(
+            matches!(
+                state.record_rejection(
+                    nth_ip(1, n),
+                    /* rule_block */ true,
+                    ClientGeo::default(),
+                    None,
+                ),
+                RejectionOutcome::Dropped { .. }
+            ),
+            "the list is full: the client must not be remembered"
+        );
+    }
+    assert_eq!(state.blocked_dropped, 5);
+    assert!(
+        !should_log(state.blocked_dropped),
+        "the summary is throttled between the first and the LOG_EVERY-th drop"
+    );
+
+    // The list ages out: it has room again, so a new episode starts.
+    state.sweep_expired_blocked_ips(Instant::now() + Duration::from_secs(601));
+    assert_eq!(state.blocked_ips.len(), 0);
+    assert_eq!(
+        state.blocked_dropped, 0,
+        "the counter restarts with the episode"
+    );
+
+    // The list fills up again, and the first client that does not fit
+    // is logged — the summary must not wait for the lifetime count.
+    for n in 0..MAX_BLOCKED_IPS as u32 {
+        state.record_rejection(
+            nth_ip(2, n),
+            /* rule_block */ true,
+            ClientGeo::default(),
+            None,
+        );
+    }
+    assert_eq!(
+        state.record_rejection(
+            nth_ip(3, 0),
+            /* rule_block */ true,
+            ClientGeo::default(),
+            None,
+        ),
+        RejectionOutcome::Dropped { dropped: 1 },
+        "the first drop of the new episode is logged"
+    );
+}
+
+#[test]
+fn the_publisher_sweeps_the_expired_clients() {
+    // The sweep has to run on the publisher's tick: a test that
+    // calls the sweep itself stays green if the publisher stops
+    // calling it — and the list would then stay saturated for the
+    // life of the process (issue #329).
+    let (limiter, _cfg) = limiter_with(policy(0, 0));
+    let client = ip(192, 0, 2, 9);
+    {
+        let state = limiter
+            .sites
+            .read()
+            .get("site")
+            .cloned()
+            .expect("the site is known to the limiter");
+        let mut st = state.lock();
+        st.record_rejection(
+            client,
+            /* rule_block */ true,
+            ClientGeo::default(),
+            None,
+        );
+        // Age the entry past the TTL, so the next sweep must take it.
+        st.blocked_ips
+            .get_mut(&client)
+            .expect("the client is remembered")
+            .last_seen = Instant::now() - Duration::from_secs(BLOCKED_IP_TTL.as_secs() + 60);
+    }
+
+    // The publisher ticks once a second.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        let state = limiter
+            .sites
+            .read()
+            .get("site")
+            .cloned()
+            .expect("the site is known to the limiter");
+        if state.lock().blocked_ips.is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the publisher must sweep the expired clients");
+}

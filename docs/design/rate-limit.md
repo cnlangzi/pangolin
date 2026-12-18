@@ -223,7 +223,11 @@ The table is a **live view** of the rejections, not an audit log:
 - An entry that has not been refreshed for **600 seconds** is
   dropped. The publisher thread sweeps the table once a second, so a
   site that was attacked once does not stay saturated — and its log
-  flood with it — for the life of the process.
+  flood with it — for the life of the process. The window is a fixed
+  600 seconds and does **not** follow the site's own
+  `throttle_secs`: a site with a longer penalty window would then
+  remember a client for that whole window, and a site with
+  `throttle_secs = 0` would remember nothing at all.
 - A client that is **not** in the table is still rejected, it is just
   not remembered: it gets no row, no counters and no evidence. That
   is what happens to every *new* client once the table holds its 1024
@@ -398,10 +402,17 @@ site, the client IP and the reason. There are two cadences:
 - A client the limiter does **not** remember, because the table is
   full, has no counter of its own. It produces **no line of its
   own**; the site writes one **summary** line instead — the first
-  dropped rejection and then every 1000th — naming the site, the
-  capacity of the table and the number of rejections the site has
-  dropped so far. The operator sees that the limiter is losing
-  records, without a line per rejected client.
+  dropped rejection of the current **saturation episode** and then
+  every 1000th — naming the site, the capacity of the table and the
+  number of rejections dropped so far. The operator sees that the
+  limiter is losing records, without a line per rejected client.
+
+The episode is the time the table spends full. When the table ages
+out and has room again, the drop counter restarts with it: a counter
+that ran for the life of the process would leave the operator without
+a line for the whole of the second episode, because its first drop
+would carry a lifetime count of, say, 1001 and the cadence would not
+fire until 2000.
 
 The escalation the reputation check produces (issue #141) follows the
 first cadence: it asks the limiter whether the client's own line is
