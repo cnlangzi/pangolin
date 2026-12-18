@@ -5,30 +5,29 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 impl MemoryTier {
-    /// The tier's occupancy: the byte counter and the sum of the LRU's
-    /// weights, read as **one** snapshot.
+    /// The tier's occupancy: the byte counter and the sum of the
+    /// entries' sizes, read as **one** snapshot.
     ///
-    /// Every class lock is held at once, so the two numbers describe
-    /// the same instant. The byte counter is only ever changed while a
-    /// class lock is held, so it cannot move under the reader.
+    /// The tier's lock is held at once, so the two numbers describe
+    /// the same instant. The byte counter is only ever changed while
+    /// that lock is held, so it cannot move under the reader.
     ///
     /// The two must be equal: the counter is the tier's occupancy, and
-    /// the weights are the occupancy itself. A counter that drifted
-    /// away from them would make the tier believe it is full — or
-    /// empty — and the next eviction would underflow it.
+    /// the sizes are the occupancy itself. A counter that drifted away
+    /// from them would make the tier believe it is full — or empty —
+    /// and the next eviction would underflow it.
     fn occupancy(&self) -> (u64, u64) {
-        let guards: Vec<_> = self
-            .classes
-            .iter()
-            .filter_map(|class| class.lru.read().ok())
-            .collect();
-        let weights: u64 = guards
-            .iter()
-            .map(|guard| guard.entries.values().map(|node| node.weight).sum::<u64>())
+        let Ok(state) = self.state.read() else {
+            return (self.bytes(), 0);
+        };
+        let sizes: u64 = state
+            .entries
+            .values()
+            .map(|entry| entry.body.len() as u64)
             .sum();
         let bytes = self.bytes();
-        drop(guards);
-        (bytes, weights)
+        drop(state);
+        (bytes, sizes)
     }
 }
 
@@ -346,35 +345,35 @@ async fn the_clear_empties_both_tiers() {
 /// A clear that races with an insert leaves the counters right.
 ///
 /// The byte counter is the tier's occupancy. If the accounting
-/// were not taken under the same lock as the LRU write, a clear
-/// could land between the two: the counter would describe an entry
-/// that is no longer there, and the next eviction would underflow
-/// it — leaving the tier convinced it is full until the process
-/// restarts (issue #260).
+/// were not taken under the same lock as the write it describes, a
+/// clear could land between the two: the counter would describe an
+/// entry that is no longer there, and the next eviction would
+/// underflow it — leaving the tier convinced it is full until the
+/// process restarts (issue #260).
 #[test]
 fn a_clear_that_races_with_an_insert_leaves_the_counters_right() {
     let tier = Arc::new(MemoryTier::new(1024 * 1024, 1024 * 1024));
-    let body = Arc::new(vec![b'x'; 4096]);
-    let entry = Arc::new(MemoryEntry {
-        meta: RwLock::new((Vec::new(), Vec::new())),
-        body,
-    });
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let writers: Vec<_> = (0..4)
         .map(|worker| {
             let tier = tier.clone();
-            let entry = entry.clone();
             std::thread::spawn(move || {
                 for i in 0..20_000 {
-                    tier.insert((worker * 20_000 + i) as u128, entry.clone());
-                    // The byte counter must describe the tier:
-                    // it is the sum of the LRU's weights.
-                    let (bytes, weights) = tier.occupancy();
-                    assert_eq!(
-                        bytes, weights,
-                        "the byte counter drifted away from the tier"
+                    // Every digest gets its own entry: an entry
+                    // belongs to exactly one digest, and the index
+                    // and the ring have to agree about where it
+                    // sits.
+                    let digest = (worker * 20_000 + i) as u128;
+                    tier.store(
+                        digest,
+                        (Vec::new(), Vec::new()),
+                        Bytes::from(vec![b'x'; 4096]),
                     );
+                    // The byte counter must describe the tier:
+                    // it is the sum of the entries' sizes.
+                    let (bytes, sizes) = tier.occupancy();
+                    assert_eq!(bytes, sizes, "the byte counter drifted away from the tier");
                 }
             })
         })
@@ -394,9 +393,9 @@ fn a_clear_that_races_with_an_insert_leaves_the_counters_right() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     clearer.join().expect("the clearer thread");
 
-    let (bytes, weights) = tier.occupancy();
+    let (bytes, sizes) = tier.occupancy();
     assert_eq!(
-        bytes, weights,
+        bytes, sizes,
         "the counter must describe the tier the clear left behind"
     );
     assert!(
@@ -404,6 +403,146 @@ fn a_clear_that_races_with_an_insert_leaves_the_counters_right() {
         "the tier must not believe it is over its budget: {bytes} > {}",
         tier.budget
     );
+}
+
+/// A hit hands out a view of the stored body, not a copy of it.
+///
+/// The bytes the client receives are the bytes the tier holds: the
+/// two hits of an entry point at the same buffer, and at the buffer
+/// the tier stored. A copy would put the body at another address —
+/// and the copy is what a 1 MiB asset costs on every hit.
+#[tokio::test]
+async fn memory_tier_hit_does_not_copy_body() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = storage(
+        dir.path(),
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+    );
+    let key = test_key("/a.css");
+    let body = b"body{color:red}";
+    store(storage, &key, body).await;
+
+    let span = Span::inactive().handle();
+    let (_meta, mut first) = storage
+        .lookup(&key, &span)
+        .await
+        .expect("lookup")
+        .expect("hit");
+    let first_body = first.read_body().await.expect("read").expect("a body");
+    let (_meta, mut second) = storage
+        .lookup(&key, &span)
+        .await
+        .expect("lookup")
+        .expect("hit");
+    let second_body = second.read_body().await.expect("read").expect("a body");
+
+    // The body the tier holds.
+    let stored = storage.memory.get(key::digest(&key)).expect("the entry");
+    assert_eq!(
+        first_body.as_ptr(),
+        stored.body.as_ptr(),
+        "the served body must be the stored body"
+    );
+    assert_eq!(
+        second_body.as_ptr(),
+        stored.body.as_ptr(),
+        "the served body must be the stored body"
+    );
+    assert_eq!(first_body.len(), body.len());
+    assert_eq!(first_body, second_body);
+
+    // A range of the body is a view of the same buffer: it starts
+    // four bytes into the stored body, not at another address.
+    let (_meta, mut ranged) = storage
+        .lookup(&key, &span)
+        .await
+        .expect("lookup")
+        .expect("hit");
+    ranged.seek(4, Some(8)).expect("seek");
+    let ranged_body = ranged.read_body().await.expect("read").expect("a body");
+    let offset = (ranged_body.as_ptr() as usize).wrapping_sub(stored.body.as_ptr() as usize);
+    assert_eq!(offset, 4, "the range must be a view of the stored body");
+    assert_eq!(&ranged_body[..], &body[4..8]);
+}
+
+/// A hit does not take the write lock.
+///
+/// The reader below holds the tier's read lock. A hit that took the
+/// write lock would wait for it — forever, as far as the hit is
+/// concerned. The hit must answer while the lock is held: the
+/// timeout is what the assertion is about, not the answer.
+#[test]
+fn memory_tier_concurrent_hits_do_not_take_write_lock() {
+    let tier = Arc::new(MemoryTier::new(1024 * 1024, 1024 * 1024));
+    let digest = 1u128;
+    tier.store(
+        digest,
+        (Vec::new(), Vec::new()),
+        Bytes::from_static(b"body"),
+    );
+
+    // One thread holds the read lock.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let reader_tier = tier.clone();
+    let reader = std::thread::spawn(move || {
+        let _guard = reader_tier.state.read().expect("the read lock");
+        held_tx.send(()).expect("signal");
+        // The lock is held until the release arrives. The sender is
+        // dropped when the test fails, and the wait ends with it.
+        let _ = release_rx.recv();
+    });
+    held_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the reader must hold the lock");
+
+    // The hit must answer while the read lock is held.
+    let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+    let hit_tier = tier.clone();
+    let hit = std::thread::spawn(move || {
+        let found = hit_tier.get(digest);
+        hit_tx.send(found.is_some()).expect("signal");
+    });
+    let answered = hit_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a hit must not wait for the write lock");
+    assert!(answered, "the hit must find the entry");
+
+    release_tx.send(()).expect("release");
+    reader.join().expect("the reader thread");
+    hit.join().expect("the hit thread");
+}
+
+/// The eviction keeps the entry that was hit.
+///
+/// The tier is over its budget and the eviction walks the ring: an
+/// entry that was used since the last look gets a second chance
+/// (the CLOCK's second chance), and the entry that was not used is
+/// the one that goes.
+#[test]
+fn memory_tier_keeps_a_hot_entry_while_the_cold_ones_go() {
+    // The budget holds three of the four entries.
+    let body = Bytes::from_static(b"0123456789abcdef");
+    let tier = MemoryTier::new(3 * 16, 1024 * 1024);
+    for index in 0..3u128 {
+        tier.store(index, (Vec::new(), Vec::new()), body.clone());
+    }
+    // The first entry is hit: the eviction has to give it a second
+    // chance.
+    assert!(tier.get(0).is_some(), "the entry must be there");
+
+    // The fourth entry does not fit: one of the three has to go.
+    tier.store(3, (Vec::new(), Vec::new()), body.clone());
+
+    assert!(tier.get(0).is_some(), "the hot entry must stay");
+    assert!(tier.get(1).is_none(), "the cold entry must go");
+    assert!(tier.get(2).is_some(), "the cold entry stays this once");
+    assert!(tier.get(3).is_some(), "the new entry must be there");
+    assert_eq!(tier.entry_count(), 3, "the tier must hold three entries");
+    assert_eq!(tier.bytes(), 3 * 16, "the tier must hold three bodies");
 }
 
 /// A purge drops the entry it names.

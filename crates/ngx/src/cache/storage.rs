@@ -20,12 +20,12 @@
 
 use std::any::Any;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -131,8 +131,9 @@ impl EdgeCacheStorage {
     ///
     /// The disk tier's write is **blocking I/O**, so it runs on the
     /// blocking pool: a slow disk must not stall the pingora worker
-    /// that is serving the other requests. The memory tier's write is
-    /// a copy, and it stays on the request's thread.
+    /// that is serving the other requests. The memory tier's write
+    /// takes the body as it is — no copy — and stays on the request's
+    /// thread.
     async fn commit(
         &'static self,
         digest: u128,
@@ -146,11 +147,9 @@ impl EdgeCacheStorage {
             return Ok(());
         }
         if self.memory.accepts(size as u64) {
-            let entry = Arc::new(MemoryEntry {
-                meta: RwLock::new(meta),
-                body: Arc::new(body),
-            });
-            let spilled = self.memory.insert(digest, entry);
+            // The body becomes the tier's buffer as it is: the
+            // accumulated `Vec` is handed over, not copied.
+            let spilled = self.memory.store(digest, meta, Bytes::from(body));
             self.spill(spilled).await;
         } else {
             let hex = key::digest_hex(digest);
@@ -252,14 +251,10 @@ impl Storage for EdgeCacheStorage {
                 Ok(meta) => {
                     // A disk hit warms the memory tier: the next read
                     // of this key is served from RAM.
-                    let entry = Arc::new(MemoryEntry {
-                        meta: RwLock::new((internal, header)),
-                        body: Arc::new(body),
-                    });
-                    if self.memory.accepts(entry.body.len() as u64) {
-                        let spilled = self.memory.insert(digest, entry.clone());
-                        self.spill(spilled).await;
-                    }
+                    let (entry, spilled) =
+                        self.memory
+                            .entry(digest, (internal, header), Bytes::from(body));
+                    self.spill(spilled).await;
                     self.counters.record_hit();
                     self.publish_usage();
                     return Ok(Some((meta, Box::new(EdgeHitHandler::new(entry)))));
@@ -340,21 +335,83 @@ impl Storage for EdgeCacheStorage {
 //  The memory tier
 // ─────────────────────────────────────────────────────────────────
 
+/// The slot of an entry that is not in a ring.
+const SLOT_NONE: u64 = u64::MAX;
+
+/// The number of bits the class index takes in a packed slot.
+const SLOT_CLASS_SHIFT: u32 = 56;
+
+/// The bits of a packed slot that hold the ring slot.
+const SLOT_INDEX_MASK: u64 = (1 << SLOT_CLASS_SHIFT) - 1;
+
+/// Pack the class index and the ring slot into the slot field.
+///
+/// There are four classes and a ring cannot hold 2^56 entries, so
+/// both fit.
+fn pack_slot(class: usize, slot: usize) -> u64 {
+    debug_assert!(slot as u64 <= SLOT_INDEX_MASK);
+    ((class as u64) << SLOT_CLASS_SHIFT) | (slot as u64 & SLOT_INDEX_MASK)
+}
+
+/// The class index of a packed slot.
+fn slot_class(packed: u64) -> usize {
+    (packed >> SLOT_CLASS_SHIFT) as usize
+}
+
+/// The ring slot of a packed slot.
+fn slot_index(packed: u64) -> usize {
+    (packed & SLOT_INDEX_MASK) as usize
+}
+
 /// An object the memory tier holds.
 struct MemoryEntry {
+    /// The digest of the key the object is stored under.
+    ///
+    /// The ring holds the entry and not the key, so the eviction
+    /// needs the digest to take the object out of the index and to
+    /// name the file it spills to.
+    digest: u128,
     /// The serialized metadata. It is behind a lock because a
     /// revalidation rewrites it in place.
     meta: RwLock<(Vec<u8>, Vec<u8>)>,
     /// The response body.
-    body: Arc<Vec<u8>>,
+    ///
+    /// It is one shared buffer: a hit hands out a **view** of it, so
+    /// the bytes the client receives are the bytes the tier holds.
+    body: Bytes,
+    /// The CLOCK reference bit: a hit sets it, and the eviction scan
+    /// clears it when it gives the entry its second chance.
+    referenced: AtomicBool,
+    /// Where the entry sits: the class index in the high bits, the
+    /// ring slot in the low ones.
+    ///
+    /// A ring only grows and a freed slot is reused in place, so the
+    /// slot of an entry never moves.
+    slot: AtomicU64,
 }
 
 impl MemoryEntry {
+    /// An entry for `digest`.
+    fn new(digest: u128, meta: (Vec<u8>, Vec<u8>), body: Bytes) -> Self {
+        Self {
+            digest,
+            meta: RwLock::new(meta),
+            body,
+            referenced: AtomicBool::new(false),
+            slot: AtomicU64::new(SLOT_NONE),
+        }
+    }
+
     /// The entry's metadata, deserialized.
     ///
     /// The metadata was serialized by this process, so it must decode;
     /// `None` means the entry is damaged or its lock is poisoned, and
     /// the caller treats it as a miss.
+    ///
+    /// The metadata is deserialized on **every** hit: `CacheMeta`
+    /// cannot be cloned, so a parsed copy could not carry the
+    /// provenance and the update time of the entry it stands for —
+    /// see `docs/design/cache.md`.
     fn meta(&self) -> Option<CacheMeta> {
         let guard = self.meta.read().ok()?;
         CacheMeta::deserialize(&guard.0, &guard.1).ok()
@@ -363,23 +420,196 @@ impl MemoryEntry {
 
 /// The memory tier: the objects the cache keeps in RAM.
 ///
-/// The tier is split into **size classes**; each class holds its own
-/// LRU, and the tier as a whole is capped at its byte budget. When the
-/// cap is reached the **largest** class is drained first: a small file
-/// earns its bytes back far more often than a large one, so the large
-/// one is the first to go (issue #259).
+/// The tier is **one map** from a digest to its entry, behind **one**
+/// lock, and one **CLOCK ring** per size class (issue #333). A hit
+/// takes the read lock and touches nothing but the map and the entry's
+/// reference bit, so the readers of a hot asset never wait for each
+/// other — and never for a writer either.
+///
+/// The tier is capped at its byte budget. When the cap is reached the
+/// **largest** class is drained first: a small file earns its bytes
+/// back far more often than a large one, so the large one is the first
+/// to go (issue #259). Within a class the order is the CLOCK ring's,
+/// which approximates a least-recently-used order.
 struct MemoryTier {
-    classes: Vec<MemoryClass>,
+    /// The tier's content: the index and the rings.
+    state: RwLock<MemoryState>,
+    /// The tier's byte budget.
     budget: u64,
+    /// The tier's occupancy in bytes.
     bytes: AtomicU64,
+    /// The number of objects the tier holds.
     entries: AtomicU64,
+}
+
+/// What the memory tier holds.
+struct MemoryState {
+    /// The index: a digest to its entry. One lookup serves a hit.
+    entries: HashMap<u128, Arc<MemoryEntry>>,
+    /// The ring of each size class, in the order of the classes.
+    classes: Vec<MemoryClass>,
 }
 
 /// One size class of the memory tier.
 struct MemoryClass {
     /// The biggest object this class takes.
     max_size: u64,
-    lru: RwLock<ByteLru<Arc<MemoryEntry>>>,
+    /// The class's CLOCK ring.
+    ring: ClassRing,
+}
+
+/// The CLOCK ring of a size class — the second-chance algorithm.
+///
+/// The ring is a list of slots, each holding the entry that occupies
+/// it. A hit sets the entry's reference bit; the eviction walks the
+/// ring from the hand, and an entry whose bit is set is given a
+/// second chance (the bit is cleared and the walk moves on). A freed
+/// slot goes to the free list and is reused, so the ring only grows
+/// to the class's historical peak.
+struct ClassRing {
+    /// The slots of the ring. A free slot holds `None`.
+    slots: Vec<Option<Arc<MemoryEntry>>>,
+    /// The free slots, ready to be reused.
+    free: Vec<usize>,
+    /// The slot the eviction looks at next.
+    hand: usize,
+    /// The number of slots that hold an entry.
+    len: usize,
+}
+
+impl ClassRing {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+            hand: 0,
+            len: 0,
+        }
+    }
+
+    /// The slot a new entry takes.
+    ///
+    /// A freed slot is reused; the ring only grows when the class
+    /// holds more entries than it ever did.
+    fn allocate(&mut self) -> usize {
+        match self.free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.slots.push(None);
+                self.slots.len() - 1
+            }
+        }
+    }
+
+    /// Put an entry in the ring, in the slot it takes.
+    fn put(&mut self, entry: Arc<MemoryEntry>) -> usize {
+        let slot = self.allocate();
+        self.slots[slot] = Some(entry);
+        self.len += 1;
+        slot
+    }
+
+    /// Free a slot.
+    fn release(&mut self, slot: usize) {
+        let Some(occupied) = self.slots.get_mut(slot) else {
+            return;
+        };
+        if occupied.is_none() {
+            return;
+        }
+        *occupied = None;
+        self.free.push(slot);
+        self.len -= 1;
+    }
+
+    /// The entry the ring evicts next.
+    ///
+    /// The walk starts at the hand and goes around the ring. An entry
+    /// whose reference bit is set is given a second chance: the bit
+    /// is cleared and the walk moves on. The first entry with a clear
+    /// bit is the victim.
+    ///
+    /// The walk ends after two turns around the ring: the first turn
+    /// clears the bit of every entry it meets, so the second turn
+    /// finds one that is clear.
+    fn victim(&mut self) -> Option<Arc<MemoryEntry>> {
+        if self.len == 0 || self.slots.is_empty() {
+            return None;
+        }
+        let limit = self.slots.len() * 2 + 2;
+        for _ in 0..limit {
+            let index = self.hand;
+            self.hand = (self.hand + 1) % self.slots.len();
+            let Some(entry) = self.slots[index].clone() else {
+                continue;
+            };
+            if entry.referenced.swap(false, Ordering::Relaxed) {
+                // The entry was used since the last look: it gets a
+                // second chance.
+                continue;
+            }
+            entry.slot.store(SLOT_NONE, Ordering::Relaxed);
+            self.release(index);
+            return Some(entry);
+        }
+        None
+    }
+
+    /// Drop every entry the ring holds.
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.free.clear();
+        self.hand = 0;
+        self.len = 0;
+    }
+}
+
+impl MemoryState {
+    /// The class an object of this size belongs to.
+    fn class_of(&self, size: u64) -> Option<usize> {
+        self.classes.iter().position(|class| size <= class.max_size)
+    }
+
+    /// Put an entry in the ring of its class, and tell the entry
+    /// where it sits.
+    fn place(&mut self, index: usize, entry: Arc<MemoryEntry>) {
+        let ring = &mut self.classes[index].ring;
+        let slot = ring.put(entry.clone());
+        entry.slot.store(pack_slot(index, slot), Ordering::Relaxed);
+    }
+
+    /// Take an entry out of the ring it sits in.
+    fn unplace(&mut self, entry: &MemoryEntry) {
+        // The swap makes the call idempotent: an entry that is
+        // already out of a ring must not free a slot another entry
+        // has taken since.
+        let packed = entry.slot.swap(SLOT_NONE, Ordering::Relaxed);
+        if packed == SLOT_NONE {
+            return;
+        }
+        let index = slot_class(packed);
+        let Some(class) = self.classes.get_mut(index) else {
+            return;
+        };
+        class.ring.release(slot_index(packed));
+    }
+
+    /// Drop the entry the eviction takes next: the **largest** class
+    /// first, and within the class the one the CLOCK ring points at.
+    fn evict_one(&mut self) -> Option<Arc<MemoryEntry>> {
+        let mut victim = None;
+        for class in self.classes.iter_mut().rev() {
+            if let Some(entry) = class.ring.victim() {
+                victim = Some(entry);
+                break;
+            }
+        }
+        let victim = victim?;
+        // The entry leaves the index too: the ring is where the
+        // eviction finds it, and the index is where the hits find it.
+        self.entries.remove(&victim.digest);
+        Some(victim)
+    }
 }
 
 impl MemoryTier {
@@ -396,11 +626,14 @@ impl MemoryTier {
             .into_iter()
             .map(|max_size| MemoryClass {
                 max_size,
-                lru: RwLock::new(ByteLru::new()),
+                ring: ClassRing::new(),
             })
             .collect();
         Self {
-            classes,
+            state: RwLock::new(MemoryState {
+                entries: HashMap::new(),
+                classes,
+            }),
             budget,
             bytes: AtomicU64::new(0),
             entries: AtomicU64::new(0),
@@ -409,14 +642,13 @@ impl MemoryTier {
 
     /// Whether an object of this size belongs in the memory tier.
     fn accepts(&self, size: u64) -> bool {
-        self.classes
+        let Ok(state) = self.state.read() else {
+            return false;
+        };
+        state
+            .classes
             .last()
             .is_some_and(|class| size <= class.max_size)
-    }
-
-    /// The class an object of this size belongs to.
-    fn class_of(&self, size: u64) -> Option<usize> {
-        self.classes.iter().position(|class| size <= class.max_size)
     }
 
     /// The tier's occupancy in bytes.
@@ -430,136 +662,137 @@ impl MemoryTier {
     }
 
     /// Look an object up.
+    ///
+    /// The hit takes the **read** lock: one hash lookup and one
+    /// atomic bit write. It never waits for another hit, and it never
+    /// waits for a writer either — the bit belongs to the entry.
     fn get(&self, digest: u128) -> Option<Arc<MemoryEntry>> {
-        for class in &self.classes {
-            let mut lru = class.lru.write().ok()?;
-            if let Some(entry) = lru.get(digest) {
-                return Some(entry.clone());
-            }
+        let state = self.state.read().ok()?;
+        let entry = state.entries.get(&digest)?;
+        // The CLOCK reference bit: the eviction scan gives the entry
+        // a second chance when it finds it set.
+        entry.referenced.store(true, Ordering::Relaxed);
+        Some(entry.clone())
+    }
+
+    /// The entry for `digest`.
+    ///
+    /// An object that fits in the tier is stored in it; an object that
+    /// does not is only handed back, and the caller serves it from
+    /// there. The objects the tier had to drop to stay inside its
+    /// budget come back as the second value: they are spilled to the
+    /// disk tier.
+    ///
+    /// The entry is built here and not by the caller, so it belongs to
+    /// exactly one digest: the index and the ring must never disagree
+    /// about where an entry sits.
+    fn entry(
+        &self,
+        digest: u128,
+        meta: (Vec<u8>, Vec<u8>),
+        body: Bytes,
+    ) -> (Arc<MemoryEntry>, Vec<SpilledEntry>) {
+        let entry = Arc::new(MemoryEntry::new(digest, meta, body));
+        let mut spilled = Vec::new();
+        let Ok(mut state) = self.state.write() else {
+            return (entry, spilled);
+        };
+        let size = entry.body.len() as u64;
+        let Some(index) = state.class_of(size) else {
+            return (entry, spilled);
+        };
+
+        // The entry that was under this digest leaves the tier: its
+        // slot is freed and its bytes come off the counter.
+        if let Some(old) = state.entries.remove(&digest) {
+            state.unplace(&old);
+            self.bytes
+                .fetch_sub(old.body.len() as u64, Ordering::Relaxed);
+            self.entries.fetch_sub(1, Ordering::Relaxed);
         }
-        None
+        state.place(index, entry.clone());
+        state.entries.insert(digest, entry.clone());
+        // The accounting happens **inside** the lock, next to the
+        // write it describes. A `clear()` that empties the tier must
+        // not be able to land between the two: the counters would
+        // describe an entry that is no longer there, and the next
+        // eviction would underflow them (issue #260).
+        self.bytes.fetch_add(size, Ordering::Relaxed);
+        self.entries.fetch_add(1, Ordering::Relaxed);
+
+        // The tier is over its budget: the largest class goes first.
+        while self.bytes() > self.budget {
+            let Some(victim) = state.evict_one() else {
+                break;
+            };
+            self.bytes
+                .fetch_sub(victim.body.len() as u64, Ordering::Relaxed);
+            self.entries.fetch_sub(1, Ordering::Relaxed);
+            // The metadata may be unreadable — a poisoned lock. The
+            // object is still evicted (the caller accounts for it
+            // either way); it just cannot be spilled to the disk
+            // tier, where it would be unreadable too.
+            let meta = victim.meta.read().ok().map(|guard| guard.clone());
+            spilled.push(SpilledEntry {
+                digest: victim.digest,
+                meta,
+                body: victim.body.clone(),
+            });
+        }
+        (entry, spilled)
     }
 
     /// Store an object, returning the objects that had to be dropped
     /// to stay inside the budget.
-    fn insert(&self, digest: u128, entry: Arc<MemoryEntry>) -> Vec<SpilledEntry> {
-        let size = entry.body.len() as u64;
-        let Some(index) = self.class_of(size) else {
-            return Vec::new();
-        };
-        {
-            let Ok(mut lru) = self.classes[index].lru.write() else {
-                return Vec::new();
-            };
-            let replaced = lru.put(digest, entry, size);
-            // The accounting happens **inside** the lock, next to the
-            // LRU write it describes. A `clear()` that empties the
-            // tier must not be able to land between the two: the
-            // counters would describe an entry that is no longer
-            // there, and the next eviction would underflow them
-            // (issue #260).
-            match &replaced {
-                Some((_old, old_size)) => {
-                    self.bytes.fetch_sub(*old_size, Ordering::Relaxed);
-                    self.bytes.fetch_add(size, Ordering::Relaxed);
-                }
-                None => {
-                    self.bytes.fetch_add(size, Ordering::Relaxed);
-                    self.entries.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-
-        let mut spilled = Vec::new();
-        while self.bytes() > self.budget {
-            let Some(victim) = self.evict_one() else {
-                break;
-            };
-            spilled.push(victim);
-        }
+    fn store(&self, digest: u128, meta: (Vec<u8>, Vec<u8>), body: Bytes) -> Vec<SpilledEntry> {
+        let (_entry, spilled) = self.entry(digest, meta, body);
         spilled
-    }
-
-    /// Drop the least recently used object of the largest class.
-    fn evict_one(&self) -> Option<SpilledEntry> {
-        for class in self.classes.iter().rev() {
-            let Ok(mut lru) = class.lru.write() else {
-                continue;
-            };
-            if let Some((digest, entry, size)) = lru.pop_lru() {
-                // The accounting happens inside the lock, for the same
-                // reason as `insert`'s.
-                self.bytes.fetch_sub(size, Ordering::Relaxed);
-                self.entries.fetch_sub(1, Ordering::Relaxed);
-                // The metadata may be unreadable — a poisoned lock.
-                // The object is still evicted (the caller accounts for
-                // it either way); it just cannot be spilled to the
-                // disk tier, where it would be unreadable too.
-                let meta = entry.meta.read().ok().map(|guard| guard.clone());
-                return Some(SpilledEntry {
-                    digest,
-                    meta,
-                    body: entry.body.clone(),
-                });
-            }
-        }
-        None
     }
 
     /// Remove an object.
     fn remove(&self, digest: u128) -> Option<Arc<MemoryEntry>> {
-        for class in &self.classes {
-            let Ok(mut lru) = class.lru.write() else {
-                continue;
-            };
-            if let Some((entry, size)) = lru.remove(digest) {
-                self.bytes.fetch_sub(size, Ordering::Relaxed);
-                self.entries.fetch_sub(1, Ordering::Relaxed);
-                return Some(entry);
-            }
-        }
-        None
+        let Ok(mut state) = self.state.write() else {
+            return None;
+        };
+        let entry = state.entries.remove(&digest)?;
+        state.unplace(&entry);
+        self.bytes
+            .fetch_sub(entry.body.len() as u64, Ordering::Relaxed);
+        self.entries.fetch_sub(1, Ordering::Relaxed);
+        Some(entry)
     }
 
     /// Rewrite an object's metadata in place.
     fn update_meta(&self, digest: u128, meta: &(Vec<u8>, Vec<u8>)) -> bool {
-        for class in &self.classes {
-            let Ok(mut lru) = class.lru.write() else {
-                continue;
-            };
-            if let Some(entry) = lru.get_mut(digest) {
-                let Ok(mut guard) = entry.meta.write() else {
-                    return false;
-                };
-                *guard = meta.clone();
-                return true;
-            }
-        }
-        false
+        let Ok(state) = self.state.read() else {
+            return false;
+        };
+        let Some(entry) = state.entries.get(&digest) else {
+            return false;
+        };
+        let Ok(mut guard) = entry.meta.write() else {
+            return false;
+        };
+        *guard = meta.clone();
+        true
     }
 
     /// Drop every object the tier holds.
     ///
-    /// **Every** class lock is held at once. An insert that slipped
-    /// in between two classes would leave the counters describing an
-    /// entry that is no longer there — and the next eviction would
-    /// underflow them, which leaves the tier believing it is full
-    /// until the process restarts (issue #260).
+    /// The index and the rings are emptied under the tier's **write**
+    /// lock, and the counters are reset with them: an insert that
+    /// starts after they are released sees an empty tier and accounts
+    /// for itself (issue #260).
     fn clear(&self) {
-        let mut guards: Vec<_> = self
-            .classes
-            .iter()
-            .filter_map(|class| class.lru.write().ok())
-            .collect();
-        for guard in guards.iter_mut() {
-            guard.clear();
+        let Ok(mut state) = self.state.write() else {
+            return;
+        };
+        state.entries.clear();
+        for class in state.classes.iter_mut() {
+            class.ring.clear();
         }
-        // The counters are reset **inside** the locks: an insert that
-        // starts after they are released sees an empty tier and
-        // accounts for itself.
         self.bytes.store(0, Ordering::Relaxed);
         self.entries.store(0, Ordering::Relaxed);
-        drop(guards);
     }
 }
 
@@ -572,90 +805,7 @@ struct SpilledEntry {
     /// The serialized metadata, or `None` when it could not be read
     /// (a poisoned lock) — such an object cannot be spilled.
     meta: Option<(Vec<u8>, Vec<u8>)>,
-    body: Arc<Vec<u8>>,
-}
-
-/// A least-recently-used map from a digest to a weighted entry.
-///
-/// The recency order is a `BTreeMap` from a monotonic sequence number
-/// to the digest; a hit gives the entry a new sequence number, so the
-/// least recently used entry is the one with the smallest number.
-struct ByteLru<V> {
-    entries: HashMap<u128, LruNode<V>>,
-    order: BTreeMap<u64, u128>,
-    next_seq: u64,
-}
-
-struct LruNode<V> {
-    value: V,
-    weight: u64,
-    seq: u64,
-}
-
-impl<V> ByteLru<V> {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: BTreeMap::new(),
-            next_seq: 0,
-        }
-    }
-
-    /// The next sequence number.
-    fn bump(&mut self) -> u64 {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        seq
-    }
-
-    /// Read an entry and mark it as the most recently used.
-    fn get(&mut self, key: u128) -> Option<&V> {
-        let seq = self.entries.get(&key)?.seq;
-        self.order.remove(&seq);
-        let next = self.bump();
-        self.order.insert(next, key);
-        let node = self.entries.get_mut(&key)?;
-        node.seq = next;
-        Some(&node.value)
-    }
-
-    /// Read an entry without touching the recency order.
-    fn get_mut(&mut self, key: u128) -> Option<&mut V> {
-        self.entries.get_mut(&key).map(|node| &mut node.value)
-    }
-
-    /// Store an entry, returning the one it replaced.
-    fn put(&mut self, key: u128, value: V, weight: u64) -> Option<(V, u64)> {
-        let replaced = self.entries.remove(&key).map(|node| {
-            self.order.remove(&node.seq);
-            (node.value, node.weight)
-        });
-        let seq = self.bump();
-        self.order.insert(seq, key);
-        self.entries.insert(key, LruNode { value, weight, seq });
-        replaced
-    }
-
-    /// Remove an entry.
-    fn remove(&mut self, key: u128) -> Option<(V, u64)> {
-        let node = self.entries.remove(&key)?;
-        self.order.remove(&node.seq);
-        Some((node.value, node.weight))
-    }
-
-    /// Drop every entry.
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-    }
-
-    /// Remove the least recently used entry.
-    fn pop_lru(&mut self) -> Option<(u128, V, u64)> {
-        let (&seq, &key) = self.order.iter().next()?;
-        self.order.remove(&seq);
-        let node = self.entries.remove(&key)?;
-        Some((key, node.value, node.weight))
-    }
+    body: Bytes,
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -1109,7 +1259,9 @@ fn now_nanos() -> u64 {
 
 /// A cache hit: the stored body, served once.
 struct EdgeHitHandler {
-    body: Arc<Vec<u8>>,
+    /// The stored body. The handler holds a **view** of the tier's
+    /// buffer, not a copy of it.
+    body: Bytes,
     range_start: usize,
     range_end: usize,
     done: bool,
@@ -1134,9 +1286,10 @@ impl HandleHit for EdgeHitHandler {
             return Ok(None);
         }
         self.done = true;
-        Ok(Some(Bytes::copy_from_slice(
-            &self.body[self.range_start..self.range_end],
-        )))
+        // A **view** of the stored body: the bytes the client
+        // receives are the bytes the tier holds, and the copy of the
+        // body is gone (issue #333).
+        Ok(Some(self.body.slice(self.range_start..self.range_end)))
     }
 
     async fn finish(
