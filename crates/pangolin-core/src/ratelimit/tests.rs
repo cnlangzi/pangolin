@@ -2060,3 +2060,281 @@ fn the_merged_row_keeps_a_user_agent_a_later_rejection_did_not_carry() {
         "a site that recorded no user agent must not clear the recorded one"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────
+//  Issue #329 — a full list of blocked clients must not flood the
+//  log, and it must not stay full for the life of the process.
+// ─────────────────────────────────────────────────────────────────
+
+/// The n-th address of the `10.0.0.0/8` block, in the range that
+/// `second` selects — two ranges never overlap, so a test can fill
+/// the list of blocked clients with distinct addresses.
+fn nth_ip(second: u8, n: u32) -> IpAddr {
+    ip(10, second, (n / 256) as u8, (n % 256) as u8)
+}
+
+#[test]
+fn full_blocked_list_does_not_log_every_new_ip_rejection() {
+    // R1 (issue #329): once the list of blocked clients is full, the
+    // rejection of a client that is not in it must not produce a log
+    // line of its own — the site writes one summary line instead.
+    let mut state = SiteState::new(&policy(0, 0), &BTreeSet::new());
+    for n in 0..MAX_BLOCKED_IPS as u32 {
+        let outcome = state.record_rejection(
+            nth_ip(0, n),
+            /* rule_block */ true,
+            ClientGeo::default(),
+            None,
+        );
+        assert!(
+            matches!(outcome, RejectionOutcome::Remembered { .. }),
+            "the client fits in the list and must be remembered"
+        );
+    }
+    assert_eq!(state.blocked_ips.len(), MAX_BLOCKED_IPS);
+
+    // The list is full: every new client is rejected but not
+    // remembered, and only the summary is logged — the first drop
+    // and then every LOG_EVERY-th one.
+    let mut summaries = 0;
+    for n in 0..LOG_EVERY as u32 {
+        match state.record_rejection(
+            nth_ip(1, n),
+            /* rule_block */ true,
+            ClientGeo::default(),
+            None,
+        ) {
+            RejectionOutcome::Remembered { .. } => {
+                panic!("the list is full: the client must not be remembered")
+            }
+            RejectionOutcome::Dropped { dropped } => {
+                if should_log(dropped) {
+                    summaries += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        summaries, 2,
+        "only the first and the LOG_EVERY-th dropped rejection are logged"
+    );
+    assert_eq!(
+        state.blocked_ips.len(),
+        MAX_BLOCKED_IPS,
+        "the list must not grow past its cap"
+    );
+    assert_eq!(state.blocked_dropped, LOG_EVERY);
+
+    // The real caller: a blacklisted client is still **rejected**,
+    // it is just not remembered — the rejection goes to the summary,
+    // not to a line of its own.
+    let mut cfg = config(policy(0, 0));
+    cfg.blacklist.insert("10.1.0.0/24").unwrap();
+    assert_eq!(
+        state.check("site", &cfg, nth_ip(1, 0), None, None, ClientGeo::default()),
+        LimitDecision::Blocked
+    );
+    assert_eq!(
+        state.blocked_dropped,
+        LOG_EVERY + 1,
+        "the rejection of an unremembered client is a drop"
+    );
+    assert_eq!(
+        state.blocked_ips.len(),
+        MAX_BLOCKED_IPS,
+        "the client must not be remembered"
+    );
+}
+
+#[test]
+fn blocked_ips_entries_age_out_after_the_ttl() {
+    // R2 (issue #329): the list of blocked clients must not stay full
+    // for the life of the process — an entry that has not been
+    // refreshed for the TTL is forgotten.
+    let mut state = SiteState::new(&policy(0, 0), &BTreeSet::new());
+    state.record_rejection(
+        ip(192, 0, 2, 5),
+        /* rule_block */ true,
+        ClientGeo::default(),
+        None,
+    );
+    assert_eq!(state.blocked_ips.len(), 1);
+
+    let now = Instant::now();
+    // Not expired yet.
+    state.sweep_expired_blocked_ips(now + Duration::from_secs(BLOCKED_IP_TTL.as_secs() - 1));
+    assert_eq!(
+        state.blocked_ips.len(),
+        1,
+        "a fresh entry must survive the sweep"
+    );
+
+    // Expired.
+    state.sweep_expired_blocked_ips(now + Duration::from_secs(601));
+    assert_eq!(
+        state.blocked_ips.len(),
+        0,
+        "an entry past the TTL must be dropped"
+    );
+
+    // A client can be remembered again.
+    let outcome = state.record_rejection(
+        ip(192, 0, 2, 6),
+        /* rule_block */ true,
+        ClientGeo::default(),
+        None,
+    );
+    assert!(
+        matches!(outcome, RejectionOutcome::Remembered { .. }),
+        "a client must be remembered again once the list has room"
+    );
+}
+
+#[test]
+fn an_unremembered_client_is_not_logged_by_the_badbot_path() {
+    // R4 (issue #329): the escalation line the reputation check
+    // writes asks the limiter whether to log — a client the limiter
+    // does not remember has no counter of its own and must not
+    // produce a line.
+    let mut state = SiteState::new(&policy(0, 0), &BTreeSet::new());
+    for n in 0..MAX_BLOCKED_IPS as u32 {
+        state.record_rejection(
+            nth_ip(0, n),
+            /* rule_block */ true,
+            ClientGeo::default(),
+            None,
+        );
+    }
+    // A client in the list: its first rejection is logged.
+    assert!(
+        state.should_log_rejection(nth_ip(0, 0)),
+        "the first rejection of a remembered client is logged"
+    );
+    // A client that is not in the list — the list is full: not
+    // logged.
+    assert!(
+        !state.should_log_rejection(nth_ip(1, 0)),
+        "a client the limiter does not remember must not be logged"
+    );
+
+    // An unknown site fails open: the line is written.
+    let limiter = RateLimiter::new();
+    assert!(
+        limiter.should_log_rejection("site", nth_ip(1, 0)),
+        "a site the limiter does not know fails open"
+    );
+}
+
+#[test]
+fn the_dropped_counter_restarts_with_a_new_saturation_episode() {
+    // The summary's cadence is per **episode**, not per process: a
+    // counter that ran for the life of the process would leave the
+    // operator without a line for the whole of a second episode —
+    // its first drop would carry a lifetime count of 6 and the
+    // cadence would not fire until 1000 (issue #329).
+    let mut state = SiteState::new(&policy(0, 0), &BTreeSet::new());
+    // The first episode: the list fills up, and a few clients do not
+    // fit into it.
+    for n in 0..MAX_BLOCKED_IPS as u32 {
+        state.record_rejection(
+            nth_ip(0, n),
+            /* rule_block */ true,
+            ClientGeo::default(),
+            None,
+        );
+    }
+    for n in 0..5u32 {
+        assert!(
+            matches!(
+                state.record_rejection(
+                    nth_ip(1, n),
+                    /* rule_block */ true,
+                    ClientGeo::default(),
+                    None,
+                ),
+                RejectionOutcome::Dropped { .. }
+            ),
+            "the list is full: the client must not be remembered"
+        );
+    }
+    assert_eq!(state.blocked_dropped, 5);
+    assert!(
+        !should_log(state.blocked_dropped),
+        "the summary is throttled between the first and the LOG_EVERY-th drop"
+    );
+
+    // The list ages out: it has room again, so a new episode starts.
+    state.sweep_expired_blocked_ips(Instant::now() + Duration::from_secs(601));
+    assert_eq!(state.blocked_ips.len(), 0);
+    assert_eq!(
+        state.blocked_dropped, 0,
+        "the counter restarts with the episode"
+    );
+
+    // The list fills up again, and the first client that does not fit
+    // is logged — the summary must not wait for the lifetime count.
+    for n in 0..MAX_BLOCKED_IPS as u32 {
+        state.record_rejection(
+            nth_ip(2, n),
+            /* rule_block */ true,
+            ClientGeo::default(),
+            None,
+        );
+    }
+    assert_eq!(
+        state.record_rejection(
+            nth_ip(3, 0),
+            /* rule_block */ true,
+            ClientGeo::default(),
+            None,
+        ),
+        RejectionOutcome::Dropped { dropped: 1 },
+        "the first drop of the new episode is logged"
+    );
+}
+
+#[test]
+fn the_publisher_sweeps_the_expired_clients() {
+    // The sweep has to run on the publisher's tick: a test that
+    // calls the sweep itself stays green if the publisher stops
+    // calling it — and the list would then stay saturated for the
+    // life of the process (issue #329).
+    let (limiter, _cfg) = limiter_with(policy(0, 0));
+    let client = ip(192, 0, 2, 9);
+    {
+        let state = limiter
+            .sites
+            .read()
+            .get("site")
+            .cloned()
+            .expect("the site is known to the limiter");
+        let mut st = state.lock();
+        st.record_rejection(
+            client,
+            /* rule_block */ true,
+            ClientGeo::default(),
+            None,
+        );
+        // Age the entry past the TTL, so the next sweep must take it.
+        st.blocked_ips
+            .get_mut(&client)
+            .expect("the client is remembered")
+            .last_seen = Instant::now() - Duration::from_secs(BLOCKED_IP_TTL.as_secs() + 60);
+    }
+
+    // The publisher ticks once a second.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        let state = limiter
+            .sites
+            .read()
+            .get("site")
+            .cloned()
+            .expect("the site is known to the limiter");
+        if state.lock().blocked_ips.is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the publisher must sweep the expired clients");
+}
