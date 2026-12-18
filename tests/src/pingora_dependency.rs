@@ -27,7 +27,9 @@
 //! The policy these tests enforce is written down in
 //! `docs/design/pingora-dependency.md`.
 
-use crate::common::{dependency_tables, lock_packages, parse_toml, workspace_members};
+use crate::common::{
+    dependency_tables, lock_packages, parse_toml, workspace_dependencies, workspace_members,
+};
 
 /// The dependency the gateway is built on.
 const CRATE: &str = "pingora";
@@ -84,12 +86,7 @@ fn the_root_manifest_has_no_patch_table() {
 /// requirement on the 0.9 line, and no git/path key of any kind.
 #[test]
 fn the_workspace_depends_on_the_published_crate() {
-    let manifest = parse_toml("Cargo.toml");
-    let dependencies = manifest
-        .get("workspace")
-        .and_then(|w| w.get("dependencies"))
-        .and_then(|d| d.as_table())
-        .expect("Cargo.toml has a [workspace.dependencies] table");
+    let dependencies = workspace_dependencies();
 
     for crate_name in ["pingora", "pingora-core"] {
         let dependency = dependencies
@@ -126,14 +123,9 @@ fn the_workspace_depends_on_the_published_crate() {
 /// line the project does not use.
 #[test]
 fn the_unused_pingora_http_dependency_is_gone() {
-    let manifest = parse_toml("Cargo.toml");
-    let workspace_dependencies = manifest
-        .get("workspace")
-        .and_then(|w| w.get("dependencies"))
-        .and_then(|d| d.as_table())
-        .expect("Cargo.toml has a [workspace.dependencies] table");
+    let dependencies = workspace_dependencies();
     assert!(
-        !workspace_dependencies.contains_key("pingora-http"),
+        !dependencies.contains_key("pingora-http"),
         "the workspace must not declare pingora-http — nothing uses it"
     );
 

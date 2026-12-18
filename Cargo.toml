@@ -258,6 +258,20 @@ tempfile = "3"
 # us building a sharded map by hand.
 dashmap = "6"
 
+# The gateway's global allocator (issue #341).  It is a published
+# crate — the Rust binding to the vendored mimalloc C library — and
+# it is compiled by `cc`, so the macOS x64 cross compile needs no
+# autotools toolchain.
+#
+# The default features are the ones the gateway wants: no `secure`
+# (it protects the allocator's own metadata, not the secrets the
+# gateway keeps alive for the life of the process, and it costs about
+# 10 % on every free), no `override` (the allocator is installed by
+# the `ngx` binary itself, not by interposing malloc) and no `v2`
+# (the vendored mimalloc v3 is the default).  The reasoning is in
+# docs/development.md.
+mimalloc = "0.1.52"
+
 
 # Build profile
 [profile.release]

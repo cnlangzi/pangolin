@@ -172,6 +172,36 @@ snapshotted into the binary by `rust-embed`
 
 ---
 
+## The global allocator
+
+The gateway binary installs **mimalloc** as its global allocator
+(`crates/ngx/src/main.rs`), not the system one: the gateway is a
+multi-threaded process — the pingora runtime, the host runtime and the
+services that run on it — and the system allocator gives every thread
+an arena of its own: the arenas contend for their free lists, and each
+of them keeps the blocks it has released resident, so the RSS of the
+gateway grows with the number of threads instead of with the traffic.
+
+mimalloc is the Rust binding to the vendored mimalloc C library, so it
+is published on crates.io and compiles with `cc` — the macOS x64 cross
+compile needs no autotools toolchain, which is why the gateway does
+not use jemalloc (jemalloc is built with autotools, and its macOS x64
+cross compile does not go through).
+
+The dependency carries **no feature**. `secure` compiles the vendored
+mimalloc with `MI_SECURE=4`, which protects the *allocator's own
+metadata* — the guard pages around the page metadata and the encoded
+free-list pointers — and costs about 10 % on every `free`; the
+gateway's secrets (the dashboard token, the ACME account key, the TLS
+private keys) are allocations that live for the whole life of the
+process, so they are never freed and are not covered by it either.
+`override` interposes `malloc` process-wide, which the binary's own
+`#[global_allocator]` does not need. Turning `secure` on is a
+one-line change, but it has to be measured on its own: its cost does
+not show up in the diff.
+
+---
+
 ## The crates.io mirror
 
 `build/cargo-mirror.toml` is the **single canonical mirror block**.

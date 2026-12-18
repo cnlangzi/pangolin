@@ -72,6 +72,13 @@ mod pangolin_tun_dependency;
 #[cfg(test)]
 mod pingora_dependency;
 
+// The gateway's global allocator (issue #341).  Like the dependency
+// tests above, these need neither the `integration` feature nor a
+// real binary: they parse the manifests and the lockfile, and read
+// the binary's crate root.
+#[cfg(test)]
+mod ngx_allocator;
+
 // Migration regression tests for the badbots / knownbots upgrade
 // (issue #151).  Like the dependency tests above, these need neither
 // the `integration` feature nor a real binary: they drive refinery

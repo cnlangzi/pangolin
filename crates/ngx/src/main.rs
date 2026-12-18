@@ -66,12 +66,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
+use mimalloc::MiMalloc;
 use pingora::listeners::TcpSocketOptions;
 use pingora::proxy::http_proxy_service;
 use pingora::server::{RunArgs, Server};
 
 use pangolin_core::config::Config;
 use tokio_util::sync::CancellationToken;
+
+// ---- The global allocator ----
+
+/// The gateway's allocator: mimalloc, not the system one.
+///
+/// It is declared in the **binary**, not the library: the library is
+/// linked into the test suite, whose test binaries install an
+/// allocator of their own (`crates/ngx/tests/header_rewrite.rs`), and
+/// a process cannot carry two.
+///
+/// Why mimalloc, and why the dependency carries no feature, is in
+/// docs/development.md.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: MiMalloc = MiMalloc;
 
 // ---- CLI entry point ----
 

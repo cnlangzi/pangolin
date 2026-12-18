@@ -41,6 +41,20 @@ pub fn parse_toml(relative: &str) -> toml::Value {
     toml::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
 }
 
+/// The workspace's `[workspace.dependencies]` table.
+///
+/// Derived, not hardcoded: every module that checks how a dependency
+/// is declared reads the table from here, so a change to the manifest's
+/// shape cannot leave one module silently stale.
+pub fn workspace_dependencies() -> toml::value::Table {
+    parse_toml("Cargo.toml")
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(|d| d.as_table())
+        .expect("Cargo.toml has a [workspace.dependencies] table")
+        .clone()
+}
+
 /// The `[[package]]` array of the lockfile.
 pub fn lock_packages() -> Vec<toml::Value> {
     parse_toml("Cargo.lock")
