@@ -2567,3 +2567,84 @@ fn the_snapshot_counts_the_tracked_clients() {
     let snap = limiter.snapshot_now();
     assert_eq!(snap.sites[0].tracked_clients, 3);
 }
+
+#[test]
+fn the_window_turnover_clears_the_tracked_clients() {
+    // The counter of the tracked clients has two halves: a client
+    // that takes over a slot adds one, and the window that ends
+    // clears the counter — the slots it held are free again. Without
+    // the second half the figure would grow across the windows and
+    // the admin's "tracked clients" column would be a lie.
+    let (limiter, cfg) = limiter_with(policy(10, 0));
+    let runtime = cfg.runtime().expect("the limiter reconciled the site");
+    assert_eq!(
+        limiter.check(
+            "site",
+            &cfg,
+            Some(ip(198, 51, 100, 120)),
+            None,
+            Some("/"),
+            ClientGeo::default()
+        ),
+        LimitDecision::Allow
+    );
+    assert_eq!(limiter.snapshot_now().sites[0].tracked_clients, 1);
+
+    // The counting window elapses: the next request opens a new one.
+    {
+        let mut state = runtime.limiter.lock();
+        state.req_epoch_start = Instant::now() - Duration::from_secs(70);
+    }
+    assert_eq!(
+        limiter.check(
+            "site",
+            &cfg,
+            Some(ip(198, 51, 100, 121)),
+            None,
+            Some("/"),
+            ClientGeo::default()
+        ),
+        LimitDecision::Allow
+    );
+    let snap = limiter.snapshot_now();
+    assert_eq!(
+        snap.sites[0].tracked_clients, 1,
+        "the client of the window that ended must not be counted any more"
+    );
+}
+
+#[test]
+fn a_configuration_change_clears_the_tracked_clients() {
+    // A configuration change releases the site's state — the counting
+    // windows and the penalty box — so the clients the request ring
+    // held are gone with it.
+    let mut cfg = config(policy(10, 0));
+    let limiter = RateLimiter::new();
+    let mut configs = HashMap::new();
+    configs.insert("site".to_string(), Arc::new(cfg.clone()));
+    limiter.reconfigure(&configs);
+    assert_eq!(
+        limiter.check(
+            "site",
+            &cfg,
+            Some(ip(198, 51, 100, 122)),
+            None,
+            Some("/"),
+            ClientGeo::default()
+        ),
+        LimitDecision::Allow
+    );
+    assert_eq!(limiter.snapshot_now().sites[0].tracked_clients, 1);
+
+    // The operator changes the bot list: the site's state is
+    // released.
+    cfg.bot_limited.insert("googlebot".to_string());
+    let mut configs = HashMap::new();
+    configs.insert("site".to_string(), Arc::new(cfg.clone()));
+    limiter.reconfigure(&configs);
+    assert_eq!(
+        limiter.snapshot_now().sites[0].tracked_clients,
+        0,
+        "a released state tracks no clients"
+    );
+}
