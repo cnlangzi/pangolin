@@ -1352,12 +1352,19 @@ impl SiteRuntime {
         user_agent: Option<&str>,
         verdict: Option<crate::reputation::BadbotVerdict>,
     ) -> bool {
+        // The user agent is cut down and copied **before** the lock:
+        // the truncation depends on the argument alone, and the copy
+        // is an allocation — neither belongs in the critical section
+        // (issue #330).
+        let user_agent = user_agent
+            .filter(|u| !u.is_empty())
+            .map(|ua| Arc::from(truncate_user_agent(ua)));
         let mut blocked = self.blocked.lock();
         let Some(stat) = blocked.get_mut(&ip) else {
             return false;
         };
-        if let Some(ua) = user_agent.filter(|u| !u.is_empty()) {
-            stat.user_agent = Some(Arc::from(truncate_user_agent(ua)));
+        if let Some(ua) = user_agent {
+            stat.user_agent = Some(ua);
             stat.user_agent_at = Some(Instant::now());
         }
         if let Some(verdict) = verdict {
@@ -1857,11 +1864,13 @@ impl RateLimiter {
                 // The site is gone: its runtime state goes with it.
                 return false;
             };
-            if entry.config.policy != cfg.policy || entry.config.bot_limited != cfg.bot_limited {
-                entry.runtime.apply_config(&entry.config, cfg);
-            }
+            // `apply_config` owns the comparison: an unchanged
+            // configuration keeps the state, and it decides that
+            // before it takes the site's lock.
+            entry.runtime.apply_config(&entry.config, cfg);
             true
         });
+
         for (name, cfg) in configs {
             let runtime = cfg
                 .runtime()
