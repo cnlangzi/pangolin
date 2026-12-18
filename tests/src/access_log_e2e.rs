@@ -738,3 +738,91 @@ async fn access_log_all_backend_types_emit_entries() {
         );
     }
 }
+
+/// The access log carries the status the **client** received, even
+/// when the file backend fails to open the file it announced
+/// (issue #332).
+///
+/// The file backend answers a big file with the range of a file on
+/// disk: the file is opened by the transport, **after** the answer
+/// was built. An answer that cannot be opened is a 500 — and the log
+/// has to say 500, not the 200 the answer was born with. Before the
+/// fix the log said 200 while the client got a 500.
+///
+/// The file is unreadable (`chmod 000`), so the open fails while the
+/// `stat` succeeds. The test is skipped when it runs as root: root
+/// reads the file whatever its mode says.
+#[cfg(unix)]
+#[tokio::test]
+async fn access_log_file_backend_reports_the_status_the_client_got() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let doc_root = tempfile::TempDir::new().expect("tempdir");
+    let doc_root_path = doc_root.path().to_path_buf();
+    // The file has to be bigger than the streaming threshold: a small
+    // file is read by the file backend itself, and its failure was
+    // already in the answer the log carried.
+    let big = doc_root_path.join("big.bin");
+    std::fs::write(&big, vec![7u8; 512 * 1024]).expect("write big.bin");
+    std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+    // Root reads the file whatever its mode says: the test would see
+    // a 200 and fail for the wrong reason.
+    let owner = std::fs::metadata(&big).expect("stat big.bin");
+    use std::os::unix::fs::MetadataExt;
+    if owner.uid() == 0 {
+        eprintln!("skipping: the test runs as root, which reads the file anyway");
+        return;
+    }
+
+    let doc_root_uri = format!("file://{}", doc_root_path.display());
+    let ngx = NgxProcess::start({
+        let doc_root_uri = doc_root_uri.clone();
+        move |db_path| {
+            init_pangolin_db(db_path);
+            let conn = Connection::open(db_path).expect("open db");
+            seed_site(&conn, "file-site", &doc_root_uri);
+            seed_domain(&conn, "file.test", "file-site");
+        }
+    })
+    .await;
+
+    let sse_cookie = admin_session_cookie(&ngx).await;
+    let sse_addr = format!("127.0.0.1:{}", ngx.admin_port);
+    let sse_task = tokio::spawn(async move {
+        read_sse_data_frames(
+            &sse_addr,
+            "/api/logs/stream",
+            Duration::from_secs(5),
+            Some(&sse_cookie),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let http_addr = format!("127.0.0.1:{}", ngx.http_port);
+    let (status, _body) = raw_request(&http_addr, "file.test", "GET", "/big.bin", b"").await;
+    assert_eq!(
+        status,
+        500,
+        "a file the gateway cannot read must be a 500. ngx log:\n{}",
+        ngx.log_string()
+    );
+
+    let frames = sse_task.await.expect("sse task join").expect("sse frames");
+    let entry = frames
+        .iter()
+        .filter_map(|frame| serde_json::from_str::<serde_json::Value>(frame).ok())
+        .find(|v| v.get("path").and_then(|p| p.as_str()) == Some("/big.bin"))
+        .unwrap_or_else(|| {
+            panic!(
+                "no SSE frame for /big.bin. frames={frames:?}\nngx log:\n{}",
+                ngx.log_string()
+            )
+        });
+    assert_eq!(
+        entry.get("status").and_then(|s| s.as_u64()),
+        Some(500),
+        "the access log must carry the status the client received. entry={entry:?}"
+    );
+}

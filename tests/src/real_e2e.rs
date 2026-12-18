@@ -25,7 +25,7 @@ use tokio::sync::Mutex;
 
 use crate::harness::{
     InspectingBackend, NgxProcess, RecordedRequest, TunProcess, find_double_crlf, init_pangolin_db,
-    seed_googlebot_registry,
+    raw_request_raw, seed_googlebot_registry,
 };
 
 /// Issue a raw HTTP/1.1 GET to `addr` with the given `Host` header,
@@ -1351,6 +1351,228 @@ async fn real_e2e_static_file() {
         "expected 'hello world' in body, got: {} (binary log: {})",
         body,
         ngx.log_string()
+    );
+}
+
+/// The bytes of the file the static-file e2e tests serve.
+///
+/// The content is generated, not random: the test asserts on the
+/// exact bytes, and a file that is written twice (once by the
+/// gateway's fixture, once by the test) has to be the same file.
+fn static_file_bytes(size: usize) -> Vec<u8> {
+    (0..size).map(|i| (i % 251) as u8).collect()
+}
+
+/// A big file reaches the client byte for byte, and a range of it is
+/// the slice the client asked for.
+///
+/// The regression this pins (issue #332): the file backend read the
+/// whole file into memory — on the worker thread — and wrote it in
+/// one go. The answer is now the same bytes, read in chunks, and two
+/// concurrent requests both get them.
+#[tokio::test]
+async fn real_e2e_static_file_large_file_streams() {
+    let size = 4 * 1024 * 1024;
+    let content = static_file_bytes(size);
+    let ngx = NgxProcess::start(|db_path| {
+        init_pangolin_db(db_path);
+        let backend = format!("file://{}/data/static", db_path.parent().unwrap().display());
+        let conn = Connection::open(db_path).expect("open db");
+        seed_site(&conn, "static-site", &backend);
+        seed_domain(&conn, "static.example.com", "static-site");
+
+        let static_dir = db_path.parent().unwrap().join("data").join("static");
+        std::fs::create_dir_all(&static_dir).expect("mkdir static");
+        std::fs::write(static_dir.join("big.bin"), static_file_bytes(size)).expect("write big.bin");
+    })
+    .await;
+
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+
+    // The whole file.
+    let resp = raw_request_raw(&addr, "static.example.com", "GET", "/big.bin", b"", &[]).await;
+    assert_eq!(resp.status, 200, "ngx log:\n{}", ngx.log_string());
+    assert_eq!(resp.header("Content-Length"), Some("4194304"));
+    assert_eq!(
+        resp.body.len(),
+        size,
+        "the body must carry every byte of the file"
+    );
+    assert!(resp.body == content, "the body is not the file");
+
+    // A range of it.
+    let resp = raw_request_raw(
+        &addr,
+        "static.example.com",
+        "GET",
+        "/big.bin",
+        b"",
+        &[("Range", "bytes=100-199")],
+    )
+    .await;
+    assert_eq!(resp.status, 206, "ngx log:\n{}", ngx.log_string());
+    assert_eq!(resp.header("Content-Range"), Some("bytes 100-199/4194304"));
+    assert_eq!(resp.body, content[100..200].to_vec());
+
+    // Two requests at the same time: neither may cut the other
+    // short.
+    let (first, second) = tokio::join!(
+        raw_request_raw(&addr, "static.example.com", "GET", "/big.bin", b"", &[]),
+        raw_request_raw(&addr, "static.example.com", "GET", "/big.bin", b"", &[]),
+    );
+    assert_eq!(first.status, 200);
+    assert_eq!(second.status, 200);
+    assert!(first.body == content, "the first body is not the file");
+    assert!(second.body == content, "the second body is not the file");
+}
+
+/// A HEAD carries the headers a GET would carry, and no body.
+#[tokio::test]
+async fn real_e2e_static_file_head() {
+    let ngx = NgxProcess::start(|db_path| {
+        init_pangolin_db(db_path);
+        let backend = format!("file://{}/data/static", db_path.parent().unwrap().display());
+        let conn = Connection::open(db_path).expect("open db");
+        seed_site(&conn, "static-site", &backend);
+        seed_domain(&conn, "static.example.com", "static-site");
+
+        let static_dir = db_path.parent().unwrap().join("data").join("static");
+        std::fs::create_dir_all(&static_dir).expect("mkdir static");
+        std::fs::write(static_dir.join("a.txt"), b"hello world").expect("write a.txt");
+    })
+    .await;
+
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+    let resp = raw_request_raw(&addr, "static.example.com", "HEAD", "/a.txt", b"", &[]).await;
+    assert_eq!(resp.status, 200, "ngx log:\n{}", ngx.log_string());
+    assert_eq!(
+        resp.header("Content-Length"),
+        Some("11"),
+        "the HEAD must announce the length of the representation"
+    );
+    assert!(
+        resp.body.is_empty(),
+        "a HEAD must not carry a body, got {} bytes",
+        resp.body.len()
+    );
+}
+
+/// A range that starts behind the end of the file cannot be
+/// satisfied: the answer is a 416 that says how long the file is.
+#[tokio::test]
+async fn real_e2e_static_file_range_not_satisfiable() {
+    let ngx = NgxProcess::start(|db_path| {
+        init_pangolin_db(db_path);
+        let backend = format!("file://{}/data/static", db_path.parent().unwrap().display());
+        let conn = Connection::open(db_path).expect("open db");
+        seed_site(&conn, "static-site", &backend);
+        seed_domain(&conn, "static.example.com", "static-site");
+
+        let static_dir = db_path.parent().unwrap().join("data").join("static");
+        std::fs::create_dir_all(&static_dir).expect("mkdir static");
+        std::fs::write(static_dir.join("a.txt"), b"hello world").expect("write a.txt");
+    })
+    .await;
+
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+    let resp = raw_request_raw(
+        &addr,
+        "static.example.com",
+        "GET",
+        "/a.txt",
+        b"",
+        &[("Range", "bytes=100-200")],
+    )
+    .await;
+    assert_eq!(resp.status, 416, "ngx log:\n{}", ngx.log_string());
+    assert_eq!(resp.header("Content-Range"), Some("bytes */11"));
+}
+
+/// Only GET and HEAD are served by a `file://` backend, and the 405
+/// says which ones are.
+#[tokio::test]
+async fn real_e2e_static_file_method_not_allowed() {
+    let ngx = NgxProcess::start(|db_path| {
+        init_pangolin_db(db_path);
+        let backend = format!("file://{}/data/static", db_path.parent().unwrap().display());
+        let conn = Connection::open(db_path).expect("open db");
+        seed_site(&conn, "static-site", &backend);
+        seed_domain(&conn, "static.example.com", "static-site");
+
+        let static_dir = db_path.parent().unwrap().join("data").join("static");
+        std::fs::create_dir_all(&static_dir).expect("mkdir static");
+        std::fs::write(static_dir.join("a.txt"), b"hello world").expect("write a.txt");
+    })
+    .await;
+
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+    let resp = raw_request_raw(&addr, "static.example.com", "POST", "/a.txt", b"", &[]).await;
+    assert_eq!(resp.status, 405, "ngx log:\n{}", ngx.log_string());
+    assert_eq!(resp.header("Allow"), Some("GET, HEAD"));
+}
+
+/// The request path is percent-decoded before it is used, so a file
+/// whose name carries a space is reachable.
+#[tokio::test]
+async fn real_e2e_static_file_percent_encoded_path() {
+    let ngx = NgxProcess::start(|db_path| {
+        init_pangolin_db(db_path);
+        let backend = format!("file://{}/data/static", db_path.parent().unwrap().display());
+        let conn = Connection::open(db_path).expect("open db");
+        seed_site(&conn, "static-site", &backend);
+        seed_domain(&conn, "static.example.com", "static-site");
+
+        let static_dir = db_path.parent().unwrap().join("data").join("static");
+        std::fs::create_dir_all(&static_dir).expect("mkdir static");
+        std::fs::write(static_dir.join("a b.txt"), b"hello world").expect("write a b.txt");
+    })
+    .await;
+
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+    let resp = raw_request_raw(&addr, "static.example.com", "GET", "/a%20b.txt", b"", &[]).await;
+    assert_eq!(resp.status, 200, "ngx log:\n{}", ngx.log_string());
+    assert_eq!(resp.body, b"hello world".to_vec());
+}
+
+/// A conditional GET that carries the `ETag` of the representation is
+/// answered with a 304.
+#[tokio::test]
+async fn real_e2e_static_file_conditional_get() {
+    let ngx = NgxProcess::start(|db_path| {
+        init_pangolin_db(db_path);
+        let backend = format!("file://{}/data/static", db_path.parent().unwrap().display());
+        let conn = Connection::open(db_path).expect("open db");
+        seed_site(&conn, "static-site", &backend);
+        seed_domain(&conn, "static.example.com", "static-site");
+
+        let static_dir = db_path.parent().unwrap().join("data").join("static");
+        std::fs::create_dir_all(&static_dir).expect("mkdir static");
+        std::fs::write(static_dir.join("a.txt"), b"hello world").expect("write a.txt");
+    })
+    .await;
+
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+    let first = raw_request_raw(&addr, "static.example.com", "GET", "/a.txt", b"", &[]).await;
+    assert_eq!(first.status, 200, "ngx log:\n{}", ngx.log_string());
+    let etag = first
+        .header("ETag")
+        .expect("the response carries an ETag")
+        .to_string();
+
+    let second = raw_request_raw(
+        &addr,
+        "static.example.com",
+        "GET",
+        "/a.txt",
+        b"",
+        &[("If-None-Match", etag.as_str())],
+    )
+    .await;
+    assert_eq!(second.status, 304, "ngx log:\n{}", ngx.log_string());
+    assert!(
+        second.body.is_empty(),
+        "a 304 must not carry a body, got {} bytes",
+        second.body.len()
     );
 }
 

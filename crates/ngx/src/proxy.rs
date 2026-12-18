@@ -52,11 +52,10 @@ use pingora::proxy::{ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
 use pingora_core::prelude::*;
 
-use pangolin_core::proxy::{HttpRequest, HttpResponse};
-
 use pangolin_core::tun_log::error_kind;
 use pangolin_core::{
-    BackendTarget, HeaderPolicy, ProxyCtx, Scheme, TunLogEntry, TunLogKind, apply_proxy_policy,
+    BackendTarget, FileChunkReader, HeaderPolicy, HttpRequest, HttpResponse, ProxyCtx,
+    ResponseBody, Scheme, TunLogEntry, TunLogKind, apply_proxy_policy, error_response,
     parse_backend_to_target, serve_file_target,
 };
 
@@ -770,28 +769,28 @@ impl ProxyHttp for AppProxy {
                     geo,
                 )
             };
-            // The user agent of a rejected client is recorded for
-            // the operator (issue #149): it is what tells a scraper
-            // from a misconfigured crawler from a residential
-            // client. The address is the one the rejection was
-            // filed under — the peer fallback when there is no
-            // authoritative client IP.
+            // The evidence of a rejection — the user agent (issue
+            // #149) and the reputation verdict (issue #141) — is
+            // recorded in **one** call, under one lock (issue #330).
+            // The address is the one the rejection was filed under —
+            // the peer fallback when there is no authoritative client
+            // IP.
             //
-            // The recording happens **before** the reputation check
-            // below decides between 429 and 403, so an escalated
-            // client is recorded exactly once.
-            if !matches!(decision, pangolin_core::LimitDecision::Allow)
-                && let Some(ip) = limit_ip
-            {
-                self.app.rate_limiter.record_user_agent(
-                    &site.name,
-                    ip,
-                    request_user_agent(session.req_header()),
-                );
-            }
+            // The throttle path records it **after** the reputation
+            // check below has answered, so an escalated client is
+            // recorded exactly once.
             match decision {
                 pangolin_core::LimitDecision::Allow => {}
                 pangolin_core::LimitDecision::Blocked => {
+                    if let Some(ip) = limit_ip {
+                        self.app.rate_limiter.record_rejection_details(
+                            &site.name,
+                            Some(limit_cfg.as_ref()),
+                            ip,
+                            request_user_agent(session.req_header()),
+                            None,
+                        );
+                    }
                     // Issue #122: every 403 the gateway itself
                     // produces carries the site's own page.
                     respond_rejection(
@@ -828,42 +827,51 @@ impl ProxyHttp for AppProxy {
                             bot_name.as_deref(),
                         )
                     };
+                    // The user agent of a throttled client is recorded
+                    // for the operator, and so is the verdict — the
+                    // verdict is recorded even when it does not
+                    // escalate, because the rate-limit page shows
+                    // what the library said about every throttled
+                    // client.
+                    //
+                    // The return value is the limiter's own cadence:
+                    // the first rejection of a client and then every
+                    // LOG_EVERY-th one, so an attack cannot flood the
+                    // log.
+                    let escalation_is_due = match limit_ip {
+                        Some(ip) => self.app.rate_limiter.record_rejection_details(
+                            &site.name,
+                            Some(limit_cfg.as_ref()),
+                            ip,
+                            request_user_agent(session.req_header()),
+                            verdict,
+                        ),
+                        None => false,
+                    };
                     if let Some(verdict) = verdict
-                        && let Some(ip) = ctx.client_ip
+                        && verdict.escalates()
+                        && let Some(ip) = limit_ip
                     {
-                        // The verdict is recorded for the operator even
-                        // when it does not escalate — the rate-limit
-                        // page shows what the library said about every
-                        // throttled client.
-                        self.app
-                            .rate_limiter
-                            .record_badbot_verdict(&site.name, ip, verdict);
-                        if verdict.escalates() {
-                            // The line follows the limiter's own
-                            // cadence: the first rejection of a client
-                            // and then every LOG_EVERY-th one, so an
-                            // attack cannot flood the log.
-                            if self.app.rate_limiter.should_log_rejection(&site.name, ip) {
-                                warn!(
-                                    "ratelimit: site={} ip={} reason=badbot action=403 verdict={}",
-                                    site.name, ip, verdict,
-                                );
-                            }
-                            // The same 403 the gateway produces for a
-                            // blocked client: the site's own page, and
-                            // no `Retry-After` — a rejected address is
-                            // not expected to become acceptable by
-                            // waiting.
-                            respond_rejection(
-                                session,
-                                403,
-                                None,
-                                "text/html; charset=utf-8",
-                                &site_custom_403_body(Some(limit_cfg.as_ref())),
-                            )
-                            .await;
-                            return Ok(true);
+                        if escalation_is_due {
+                            warn!(
+                                "ratelimit: site={} ip={} reason=badbot action=403 verdict={}",
+                                site.name, ip, verdict,
+                            );
                         }
+                        // The same 403 the gateway produces for a
+                        // blocked client: the site's own page, and
+                        // no `Retry-After` — a rejected address is
+                        // not expected to become acceptable by
+                        // waiting.
+                        respond_rejection(
+                            session,
+                            403,
+                            None,
+                            "text/html; charset=utf-8",
+                            &site_custom_403_body(Some(limit_cfg.as_ref())),
+                        )
+                        .await;
+                        return Ok(true);
                     }
                     // The site's own page wins; otherwise the
                     // built-in default page is served.
@@ -978,6 +986,55 @@ impl ProxyHttp for AppProxy {
             );
         }
 
+        // ── A WebSocket upgrade on a file:// backend ───────────
+        // Since issue #153 the tunnel is a splice, so a WebSocket
+        // upgrade is just another byte stream: pingora performs the
+        // 101 handshake with the backend over the tunnel stream and
+        // then relays the frames. There is no separate relay path
+        // any more — the old one built a `TunnelHttpFrame` with
+        // `is_upgrade: true` and pumped the bytes by hand.
+        //
+        // The one case that cannot work is a `file://` backend: it
+        // has no host:port to dial. The check sits **before** the
+        // file branch — the direct branch used to answer an upgrade
+        // with the file's bytes, as if the request were a plain GET
+        // (issue #332).
+        if is_upgrade && is_file_backend {
+            // The warning is written **once per routing revision**
+            // (issue #327); the side channel below keeps the
+            // per-request trace.
+            if self
+                .app
+                .warn_once
+                .should_warn(&site.name, "ws-upgrade-on-file-backend")
+            {
+                warn!(
+                    "WS upgrade: refused on file:// backend for {} (no host:port to dial)",
+                    host
+                );
+            }
+            if tun_name.is_empty() {
+                // The direct path has no tunnel to refuse: the
+                // access log is the side channel that keeps the
+                // per-request trace.
+                record_access_log(
+                    &self.app,
+                    ctx,
+                    400,
+                    request_user_agent(session.req_header()),
+                );
+            } else {
+                record_tun_refusal(
+                    &self.app,
+                    ctx,
+                    400,
+                    "a WebSocket upgrade cannot be relayed to a file:// backend through a tunnel",
+                );
+            }
+            let _ = session.respond_error(400).await;
+            return Ok(true);
+        }
+
         // ── file:// direct (no tun) ──────────────────────────
         // Only when tun_name is empty — otherwise the file
         // lives on the tun's machine and must be served
@@ -1018,7 +1075,23 @@ impl ProxyHttp for AppProxy {
                 peer_ip: ctx.peer_ip.clone(),
             };
             apply_proxy_policy(&mut req, &proxy_ctx);
-            let resp = serve_file_target(&req, doc_root);
+            // The file is resolved and read off the worker thread
+            // (issue #332): the answer is the whole response, and a
+            // big file is streamed rather than held in memory.
+            let resp = serve_file_target(&req, doc_root).await;
+            let HttpResponse {
+                version: _,
+                status_line,
+                headers,
+                body,
+            } = resp;
+            // The body of a file answer is opened **before** the
+            // answer is logged: a file the gateway cannot read is a
+            // 500, and the access log has to carry the status the
+            // client receives — not the status the answer was born
+            // with (issue #332).
+            let (status_line, headers, source) =
+                open_response_body(status_line, headers, body).await;
             // Issue #73: file:// requests also short-circuit pingora
             // — record the access log here for parity with the
             // tunnel + direct paths. `ctx` (the trait's
@@ -1027,44 +1100,10 @@ impl ProxyHttp for AppProxy {
             record_access_log(
                 &self.app,
                 ctx,
-                parse_status_from_line(&resp.status_line),
+                parse_status_from_line(&status_line),
                 request_user_agent(session.req_header()),
             );
-            write_response_to_session(session, &resp).await;
-            return Ok(true);
-        }
-
-        // ── WS upgrade through a tun ───────────────────────────
-        // Since issue #153 the tunnel is a splice, so a WebSocket
-        // upgrade is just another byte stream: pingora performs the
-        // 101 handshake with the backend over the tunnel stream and
-        // then relays the frames. There is no separate relay path
-        // any more — the old one built a `TunnelHttpFrame` with
-        // `is_upgrade: true` and pumped the bytes by hand.
-        //
-        // The only case that cannot work is a `file://` backend: it
-        // has no host:port to dial.
-        if is_upgrade && !tun_name.is_empty() && is_file_backend {
-            // The warning is written **once per routing revision**
-            // (issue #327); the tun log's refusal row below is the
-            // side channel that keeps the per-request trace.
-            if self
-                .app
-                .warn_once
-                .should_warn(&site.name, "ws-upgrade-on-file-backend")
-            {
-                warn!(
-                    "WS upgrade: refused on file:// backend for {} (no host:port to dial)",
-                    host
-                );
-            }
-            record_tun_refusal(
-                &self.app,
-                ctx,
-                400,
-                "a WebSocket upgrade cannot be relayed to a file:// backend through a tunnel",
-            );
-            let _ = session.respond_error(400).await;
+            write_response_to_session(session, status_line, headers, source).await;
             return Ok(true);
         }
 
@@ -1936,8 +1975,18 @@ async fn build_request_from_session(
 /// proxy.
 ///
 /// See `real_e2e_tunnel_preserves_multiple_set_cookie`.
-async fn write_response_to_session(session: &mut Session, resp: &HttpResponse) {
-    let status = parse_status_from_line(&resp.status_line);
+///
+/// The answer arrives in its parts, the body already opened: the
+/// file body of a `file://` answer is opened before the access log
+/// is written, so that a file the gateway cannot read is a 500 the
+/// log carries, and not a 500 only the client sees.
+async fn write_response_to_session(
+    session: &mut Session,
+    status_line: String,
+    headers: Vec<(String, String)>,
+    source: BodySource,
+) {
+    let status = parse_status_from_line(&status_line);
     let mut hdr = match ResponseHeader::build(status, None) {
         Ok(h) => h,
         Err(e) => {
@@ -1946,7 +1995,7 @@ async fn write_response_to_session(session: &mut Session, resp: &HttpResponse) {
             return;
         }
     };
-    for (k, v) in &resp.headers {
+    for (k, v) in &headers {
         if let Ok(value) = HeaderValue::from_str(v) {
             // We can't pass `k.as_str()` here even though it's cheaper
             // — pingora's `ResponseHeader::append_header` requires
@@ -1967,28 +2016,160 @@ async fn write_response_to_session(session: &mut Session, resp: &HttpResponse) {
     // as a request-smuggling signal — and `encode_http_response` in
     // `pangolin-core` makes the same dual check.  Mirroring that guard keeps
     // the two code paths consistent for chunked upstream responses.
-    let has_content_length = resp
-        .headers
+    let has_content_length = headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
-    let has_transfer_encoding = resp
-        .headers
+    let has_transfer_encoding = headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"));
     if !has_content_length && !has_transfer_encoding {
-        hdr.append_header("Content-Length", resp.body.len().to_string())
+        hdr.append_header("Content-Length", source.len().to_string())
             .ok();
     }
     if let Err(e) = session.write_response_header(Box::new(hdr), false).await {
         error!("failed to write response header: {}", e);
         return;
     }
-    if let Err(e) = session
-        .write_response_body(Some(Bytes::from(resp.body.clone())), true)
-        .await
-    {
-        error!("failed to write response body: {}", e);
+    match source {
+        BodySource::Buffered(bytes) => {
+            if let Err(e) = session.write_response_body(Some(bytes), true).await {
+                error!("failed to write response body: {}", e);
+            }
+        }
+        BodySource::File(mut reader, _) => {
+            // The bytes are read in chunks and written as they
+            // arrive: the file never sits in memory in full
+            // (issue #332).
+            loop {
+                match reader.next_chunk().await {
+                    Ok(Some(chunk)) => {
+                        if let Err(e) = session
+                            .write_response_body(Some(Bytes::from(chunk)), false)
+                            .await
+                        {
+                            log_body_failure(&e);
+                            return;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        // The status code is already on the wire:
+                        // the transfer cannot be turned into an
+                        // error response. The answer stays short of
+                        // the `Content-Length` it announced, so
+                        // pingora's own length check fails the
+                        // response and the connection is not reused.
+                        warn!("failed to read the response body: {}", e);
+                        return;
+                    }
+                }
+            }
+            if reader.remaining() > 0 {
+                // The file ended before the bytes the response
+                // promised — it was truncated under the gateway. The
+                // answer is short, and the length check below closes
+                // the connection.
+                warn!(
+                    "the file ended {} bytes short of the announced length",
+                    reader.remaining()
+                );
+            }
+            if let Err(e) = session.write_response_body(None, true).await {
+                log_body_failure(&e);
+            }
+        }
     }
+}
+
+/// Open the body of an answer.
+///
+/// A file body is opened here — **before** the answer is logged — so
+/// that a file the gateway cannot read is a 500 the access log
+/// carries, and not a 500 only the client sees.
+async fn open_response_body(
+    status_line: String,
+    headers: Vec<(String, String)>,
+    body: ResponseBody,
+) -> (String, Vec<(String, String)>, BodySource) {
+    match body {
+        ResponseBody::Bytes(bytes) => (
+            status_line,
+            headers,
+            BodySource::Buffered(Bytes::from(bytes)),
+        ),
+        ResponseBody::File { path, offset, len } => {
+            match FileChunkReader::open(&path, offset, len).await {
+                Ok(reader) => (status_line, headers, BodySource::File(reader, len)),
+                Err(e) => {
+                    // The file cannot be opened: the answer is a 500
+                    // with the same shape as every other error of
+                    // the backend.
+                    let error = error_response(500, &format!("read error: {e}"));
+                    let HttpResponse {
+                        version: _,
+                        status_line,
+                        headers,
+                        body,
+                    } = error;
+                    let bytes = body
+                        .as_bytes()
+                        .map(Bytes::copy_from_slice)
+                        .unwrap_or_default();
+                    (status_line, headers, BodySource::Buffered(bytes))
+                }
+            }
+        }
+    }
+}
+
+/// The body of a response, ready to be written to the session.
+enum BodySource {
+    /// The whole body, in memory.
+    Buffered(Bytes),
+    /// A range of a file on disk, already opened, and how many
+    /// bytes it carries.
+    File(FileChunkReader<tokio::fs::File>, u64),
+}
+
+impl BodySource {
+    /// How many bytes the body carries.
+    fn len(&self) -> u64 {
+        match self {
+            BodySource::Buffered(bytes) => bytes.len() as u64,
+            BodySource::File(_, len) => *len,
+        }
+    }
+}
+
+/// Log a failed body write.
+///
+/// A client that walks away in the middle of a transfer is not a
+/// server error: the status code is already on the wire, the
+/// connection is simply closed. Anything else is worth a warning.
+fn log_body_failure(err: &pingora_core::Error) {
+    if is_client_gone(err) {
+        debug!("the client went away during the response body: {}", err);
+    } else {
+        warn!("failed to write the response body: {}", err);
+    }
+}
+
+/// Whether a failure is the client hanging up.
+///
+/// The root cause of a write failure is the socket error the write
+/// ran into, and a broken pipe is what a client that closed the
+/// connection looks like.
+fn is_client_gone(err: &pingora_core::Error) -> bool {
+    err.root_cause()
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+        })
 }
 
 /// Build an [`AccessLogEntry`](pangolin_core::AccessLogEntry) from the

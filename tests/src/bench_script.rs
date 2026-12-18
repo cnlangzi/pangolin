@@ -108,6 +108,8 @@ fn bench_script_passes_posix_shell_syntax_check() {
         "cache-hit",
         "cache-hit-big",
         "tls-new-connection",
+        "rl-off",
+        "rl-on",
     ] {
         assert!(
             text.contains(scenario),
