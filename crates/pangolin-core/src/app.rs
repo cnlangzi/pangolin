@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use arc_swap::{ArcSwap, ArcSwapOption};
 use pangolin_tun::{TransportKind, TunnelTransport};
 use rusqlite::Connection;
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -16,10 +17,9 @@ use crate::bot::{BotIdentity, verify_bot};
 use crate::bot_log::{BotLogBuffer, BotLogEntry, BotLogWriter};
 use crate::bot_stats::BotStats;
 use crate::cache::CacheAdmin;
-use crate::cidr::CidrSet;
 use crate::dashboard::DashboardStatus;
 use crate::index::TunnelClassification;
-use crate::provider::{GlobalProviderConfig, GuardRejectionCounter, ProviderKey};
+use crate::provider::{GlobalProviderConfig, GuardRejectionCounter, ProviderKey, ProviderRanges};
 use crate::ratelimit::RateLimiter;
 use crate::referer::RefererHit;
 use crate::referer_log::{RefererLogBuffer, RefererLogEntry, RefererLogWriter};
@@ -330,17 +330,19 @@ pub struct App {
     /// limits, the provider configuration).
     ///
     /// Rebuilt from the DB on startup and after each admin write. A
-    /// reload publishes a **new** revision with a single write, so
+    /// reload publishes a **new** revision with a single swap, so
     /// the routing table and the tunnel classification are never
     /// visible in different states: a reader that holds a revision
     /// sees a self-consistent one (issue #212).
     ///
-    /// The lock is a **sync** `parking_lot::RwLock` because the ALPN
+    /// An `ArcSwap` rather than a lock (issue #331): a reader takes
+    /// the revision with `load_full()` — one atomic load plus the
+    /// `Arc` clone the old `read().clone()` also paid — and a
+    /// publication swaps the whole revision in one write. The ALPN
     /// callback runs in a sync C context inside the handshake and
-    /// cannot await. The inner `Arc` lets a reader clone the revision
-    /// and release the lock immediately, so a request future never
-    /// holds a lock guard across an `.await`.
-    pub indexes: Arc<parking_lot::RwLock<Arc<Indexes>>>,
+    /// cannot await, which an `ArcSwap` satisfies without a lock; a
+    /// request future holds an owned `Arc`, never a guard.
+    pub indexes: ArcSwap<Indexes>,
     /// DNS provider + per-domain association index, rebuilt alongside `indexes`
     pub dns_index: Arc<RwLock<DnsIndex>>,
     /// System-level configuration (V7; fix-client-ip). Loaded once
@@ -353,14 +355,12 @@ pub struct App {
     /// doc comment for the per-mode semantics.
     ///
     /// Published as an `Arc` **snapshot**, like [`App::indexes`]:
-    /// the request path clones the handle and releases the lock
-    /// immediately, so a request future never holds a lock guard
-    /// across an `.await` and never deep-copies the configuration
-    /// (issue #253).
-    ///
-    /// The lock is a **sync** `parking_lot::RwLock`: the hot path
-    /// must not await to read a value that is replaced wholesale.
-    pub system_config: Arc<parking_lot::RwLock<Arc<SystemConfig>>>,
+    /// the request path takes the handle with `load_full()`, so a
+    /// request future never holds a guard across an `.await` and
+    /// never deep-copies the configuration (issue #253). The
+    /// publication is an `ArcSwap` for the reason given on
+    /// [`App::indexes`] (issue #331).
+    pub system_config: ArcSwap<SystemConfig>,
     /// Global configuration
     pub config: Config,
     /// The state of the outbound dashboard channel (issue #262).
@@ -494,16 +494,17 @@ pub struct App {
     /// starts without the check, because refusing to start would turn
     /// a misconfiguration into an outage.
     ///
-    /// The handle is behind a **sync** lock because the operator can
-    /// change the provider credentials from the admin dashboard, and a
-    /// new credential needs a new library instance: the key is baked
-    /// into the instance when it is built, so it cannot be changed in
-    /// place. [`App::rebuild_badbots`] swaps the instance after the
-    /// dashboard write.
+    /// The handle is published through an `ArcSwapOption` because the
+    /// operator can change the provider credentials from the admin
+    /// dashboard, and a new credential needs a new library instance:
+    /// the key is baked into the instance when it is built, so it
+    /// cannot be changed in place. [`App::rebuild_badbots`] publishes
+    /// the new instance; the throttle path reads it with `load()`
+    /// inside a synchronous scope (issue #331).
     ///
-    /// The lock is only taken on the throttle path, never on a request
+    /// The read happens only on the throttle path, never on a request
     /// that passed the rate limiter.
-    pub badbots: Arc<parking_lot::RwLock<Option<Arc<badbots::BadBots>>>>,
+    pub badbots: ArcSwapOption<badbots::BadBots>,
     /// `JoinHandle` for the background writer task. Populated by
     /// [`App::start_bot_writer`], consumed by
     /// [`App::shutdown_bot_writer`] so the await on shutdown can
@@ -621,11 +622,13 @@ pub struct App {
     /// The published source-IP ranges of every provider, in memory.
     ///
     /// Keyed by provider; the value is the union of the ranges
-    /// fetched from each of the provider's range URLs. The set is
-    /// swapped atomically by the fetch service
+    /// fetched from each of the provider's range URLs. The whole
+    /// table is published as one snapshot by the fetch service
     /// (`ngx::provider_ip`), so the request path never takes a
-    /// database lock to answer the origin guard.
-    pub provider_ranges: Arc<parking_lot::RwLock<HashMap<ProviderKey, Arc<CidrSet>>>>,
+    /// database lock to answer the origin guard, and a reader sees
+    /// either every provider's previous set or every provider's new
+    /// one — never a half-refreshed table (issue #331).
+    pub provider_ranges: ArcSwap<ProviderRanges>,
     /// The origin-guard rejection counters (issue #122).
     ///
     /// Guard rejections are answered inside the request filter and
@@ -738,7 +741,7 @@ impl App {
             Err(e) => return Err(e.into()),
         };
         let global_provider = GlobalProviderConfig::from_system_config(&system_config);
-        let system_config = Arc::new(parking_lot::RwLock::new(Arc::new(system_config)));
+        let system_config = ArcSwap::from_pointee(system_config);
         let indexes = Indexes::build_with_providers(
             sites,
             domains.clone(),
@@ -864,7 +867,7 @@ impl App {
         let traffic_enabled = config.log.traffic.enabled;
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
-            indexes: Arc::new(parking_lot::RwLock::new(Arc::new(indexes))),
+            indexes: ArcSwap::from_pointee(indexes),
             ws_path: config.tunnel.ws_path.clone(),
             dns_index: Arc::new(RwLock::new(dns_index)),
             system_config,
@@ -884,7 +887,7 @@ impl App {
             bot_stats,
             bot_writer,
             bot_verifier,
-            badbots: Arc::new(parking_lot::RwLock::new(badbots)),
+            badbots: ArcSwapOption::new(badbots),
             bot_writer_task: parking_lot::Mutex::new(None),
             bot_writer_state,
             referer_log_tx,
@@ -898,7 +901,7 @@ impl App {
             cert_links,
             traffic: TrafficHub::new(traffic_enabled),
             rate_limiter,
-            provider_ranges: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            provider_ranges: ArcSwap::from_pointee(ProviderRanges::new()),
             guard_rejections: Arc::new(GuardRejectionCounter::new()),
             warn_once: Arc::new(WarnOnce::new()),
         })
@@ -1054,14 +1057,14 @@ impl App {
     /// needs a new instance — there is no way to change one in place.
     ///
     /// The old instance is replaced atomically: the request path reads
-    /// the handle under a read lock, so a request that is in flight
-    /// keeps the instance it started with.
+    /// the published handle, so a request that is in flight keeps the
+    /// instance it started with.
     pub async fn rebuild_badbots(&self) {
         // The query runs on the blocking pool: a worker thread that
         // runs it is a worker thread that is not proxying requests
         // (issue #254).
         let library = self.with_db_or(build_badbots).await;
-        *self.badbots.write() = library;
+        self.badbots.store(library);
     }
 
     /// The operator's IP reputation settings (issue #141).
@@ -1086,9 +1089,9 @@ impl App {
     /// recovery path.
     pub async fn reload_indexes(&self) {
         // The current in-memory value, kept as the fallback when the
-        // database read fails. Cloned before the DB lock is taken so
-        // the two locks are never held at the same time.
-        let previous_system_config = self.system_config.read().clone();
+        // database read fails. Taken before the DB lock is taken so
+        // the two are never held at the same time.
+        let previous_system_config = self.system_config.load_full();
         let fallback_system_config = (*previous_system_config).clone();
         // The cache clone shares its backing table with
         // `self.cert_links`, so the rebuild below publishes into the
@@ -1181,20 +1184,19 @@ impl App {
         // visible: the runtime state (rings, penalty box) must exist
         // by the time a request sees the new policy.
         self.rate_limiter.reconfigure(&indexes.limits);
-        // Publish the new routing revision. One write, one revision:
+        // Publish the new routing revision. One swap, one revision:
         // the routing table and the tunnel classification the ALPN
         // callback reads are never visible in different states
         // (issue #212).
         //
-        // The outgoing revision is moved out of the lock before it is
-        // dropped: freeing it tears down five hash maps and their
-        // `Arc` reference counts, and doing that under the write lock
-        // would park every reader (each request and each handshake)
-        // for the whole teardown.
-        let previous = {
-            let mut slot = self.indexes.write();
-            std::mem::replace(&mut *slot, Arc::new(indexes))
-        };
+        // `swap` hands the outgoing revision back, so this thread drops
+        // its handle to it at once — a request that took the revision
+        // with `load_full()` keeps it alive until it answers, so the
+        // teardown happens wherever the last handle goes. `swap` waits
+        // for the short-lived `load()` guards on the old revision
+        // first, so none of them borrows a map that is being freed
+        // (issue #331).
+        let previous = self.indexes.swap(Arc::new(indexes));
         drop(previous);
         // The warnings re-arm with the revision (issue #327): they
         // describe a **configuration**, and a new configuration may
@@ -1206,8 +1208,8 @@ impl App {
         // fix-client-ip: publish the singleton. It was read above
         // (before the index build) so the effective provider of every
         // site could be resolved against it.
-        *self.system_config.write() = Arc::new(system_config);
-        *self.badbots.write() = badbots;
+        self.system_config.store(Arc::new(system_config));
+        self.badbots.store(badbots);
         // Wake the AcmeState loop (if any) so it re-reads dns_providers.
         self.dns_change_notify.notify_one();
     }
@@ -1218,7 +1220,7 @@ impl App {
     ///
     /// Both views are returned by handle — the caller gets the very
     /// allocations the revision holds, so the TLS ALPN callback can
-    /// release the index lock before it looks at them. They come from
+    /// let go of the revision before it looks at them. They come from
     /// the same publication as the routing table, so a reload can
     /// never expose a routing table from one revision next to a
     /// classification from another (issue #212). They also come from
@@ -1231,9 +1233,11 @@ impl App {
     /// connection's lifetime, not to the publication.
     ///
     /// Sync on purpose: the ALPN callback runs inside the OpenSSL
-    /// handshake and cannot await.
+    /// handshake and cannot await. The read is a short-lived `load()`
+    /// guard (issue #331) — both handles are cloned out of it before
+    /// it is released, so nothing is borrowed past this function.
     pub fn tunnel_classification(&self) -> TunnelClassification {
-        let indexes = self.indexes.read();
+        let indexes = self.indexes.load();
         TunnelClassification {
             domains: indexes.tunnel_domains.clone(),
             hosts: indexes.tunnel_hosts.clone(),

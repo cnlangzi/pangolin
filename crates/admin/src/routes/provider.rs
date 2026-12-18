@@ -19,7 +19,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use pangolin_core::cidr::CidrSet;
-use pangolin_core::provider::{GlobalProviderConfig, ProviderKey, SiteProviderOverride, spec};
+use pangolin_core::provider::{
+    GlobalProviderConfig, ProviderKey, SiteProviderOverride, ranges_for, spec,
+};
 
 use crate::App;
 use crate::i18n::Lang;
@@ -71,7 +73,7 @@ pub async fn provider_range_statuses(app: &Arc<App>, lang: Lang) -> Vec<Provider
         .map(|row| ((row.provider, row.url.clone()), row))
         .collect();
 
-    let in_memory = app.provider_ranges.read();
+    let in_memory = app.provider_ranges.load_full();
     let now = chrono::Utc::now();
     let interval = app.config.provider.ip_refresh_interval_secs.max(1);
     let rejections = app.guard_rejections.snapshot();
@@ -354,7 +356,7 @@ pub fn expected_providers() -> String {
 /// The number of ranges currently in force for a provider.
 pub fn provider_range_count(app: &Arc<App>, key: ProviderKey) -> usize {
     app.provider_ranges
-        .read()
+        .load_full()
         .get(&key)
         .map(|s: &Arc<CidrSet>| s.len())
         .unwrap_or(0)
@@ -413,7 +415,7 @@ pub async fn site_provider_view(
     app: &Arc<App>,
     site_name: Option<&str>,
 ) -> crate::templates::sites::SiteProviderView {
-    let global_cfg = app.system_config.read().clone();
+    let global_cfg = app.system_config.load_full();
     let global = GlobalProviderConfig::from_system_config(&global_cfg);
 
     let (over, ranges) = match site_name {
@@ -455,12 +457,10 @@ async fn provider_view_for(
 ) -> crate::templates::sites::SiteProviderView {
     let effective = global.resolve(&over);
     let (range_count, last_fetch) = provider_range_state(app, effective.provider).await;
-    let provider_ranges = app
-        .provider_ranges
-        .read()
-        .get(&effective.provider)
-        .cloned()
-        .unwrap_or_else(|| Arc::new(CidrSet::new()));
+    // The published table, read once — a provider without ranges
+    // answers with the shared empty set (issue #331).
+    let published = app.provider_ranges.load_full();
+    let provider_ranges = ranges_for(&published, effective.provider);
 
     crate::templates::sites::SiteProviderView {
         provider: over
@@ -484,7 +484,7 @@ async fn provider_view_for(
         // allowlist has anything in it — the guard fails open on an
         // empty allowlist, so the operator has to see that.
         effective_guard_enabled: effective.origin_guard_enabled,
-        allowlist_empty: effective.has_empty_allowlist(&provider_ranges),
+        allowlist_empty: effective.has_empty_allowlist(provider_ranges),
         manual_range_count: ranges.len(),
     }
 }
@@ -517,21 +517,17 @@ pub async fn provider_view_from_submitted(
     // but only when the parse succeeded. Otherwise the stored view's
     // effective state is the honest answer.
     if let Some(over) = &parsed.over {
-        let global_cfg = app.system_config.read().clone();
+        let global_cfg = app.system_config.load_full();
         let global = GlobalProviderConfig::from_system_config(&global_cfg);
         let effective = global.resolve(over);
         let (range_count, last_fetch) = provider_range_state(app, effective.provider).await;
-        let provider_ranges = app
-            .provider_ranges
-            .read()
-            .get(&effective.provider)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(CidrSet::new()));
+        let published = app.provider_ranges.load_full();
+        let provider_ranges = ranges_for(&published, effective.provider);
         view.effective_provider = effective.provider.as_str().to_string();
         view.effective_range_count = range_count;
         view.effective_last_fetch = last_fetch.unwrap_or_default();
         view.effective_guard_enabled = effective.origin_guard_enabled;
-        view.allowlist_empty = effective.has_empty_allowlist(&provider_ranges);
+        view.allowlist_empty = effective.has_empty_allowlist(provider_ranges);
         view.manual_range_count = parsed.manual_ranges.len();
     }
     view

@@ -67,7 +67,7 @@ async fn seed_limited_site(app: &Arc<App>) {
 
 /// Drive a client over the request limit of the seeded site.
 async fn throttle(app: &Arc<App>, client: std::net::IpAddr, geo: ClientGeo<'_>) {
-    let cfg = app.indexes.read().limits.get("a").cloned().unwrap();
+    let cfg = app.indexes.load_full().limits.get("a").cloned().unwrap();
     assert_eq!(
         app.rate_limiter
             .check("a", &cfg, Some(client), None, Some("/"), geo),
@@ -102,7 +102,7 @@ async fn seed_bot_limited_site(app: &Arc<App>) {
 /// Drive a client that claims a bot identity over the request
 /// limit of the seeded site.
 async fn throttle_as_bot(app: &Arc<App>, client: std::net::IpAddr, bot: &str) {
-    let cfg = app.indexes.read().limits.get("a").cloned().unwrap();
+    let cfg = app.indexes.load_full().limits.get("a").cloned().unwrap();
     assert_eq!(
         app.rate_limiter.check(
             "a",
@@ -723,7 +723,7 @@ async fn the_status_and_the_rejections_count_both_kinds_of_rejection() {
             .expect("the write ran");
     }
     app.reload_indexes().await;
-    let cfg = app.indexes.read().limits.get("a").cloned().unwrap();
+    let cfg = app.indexes.load_full().limits.get("a").cloned().unwrap();
     assert_eq!(
         app.rate_limiter.check(
             "a",
@@ -745,7 +745,7 @@ async fn the_status_and_the_rejections_count_both_kinds_of_rejection() {
             .expect("the write ran");
     }
     app.reload_indexes().await;
-    let cfg = app.indexes.read().limits.get("a").cloned().unwrap();
+    let cfg = app.indexes.load_full().limits.get("a").cloned().unwrap();
     assert_eq!(
         app.rate_limiter.check(
             "a",

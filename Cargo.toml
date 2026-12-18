@@ -72,6 +72,17 @@ futures-util = "0.3"
 #     #328), in `crates/ngx/src/cert_cache.rs`.
 parking_lot = "0.12"
 
+# arc-swap publishes the request path's read-only snapshots (issue
+# #331): `App::indexes`, `App::system_config`, `App::badbots` and
+# `App::provider_ranges`. Each was a `RwLock<Arc<T>>` that a reader
+# took a read lock on and then cloned — two atomic read-modify-writes
+# on one shared cache line per request. An `ArcSwap` publishes the
+# whole snapshot with one swap and lets a reader take it without a
+# lock. The crate is already in the tree (pingora-load-balancing
+# depends on it), so this adds a dependency edge and not a second
+# copy. See docs/design/routing-and-index.md.
+arc-swap = "1.9"
+
 # Database
 rusqlite = { version = "0.32", features = ["bundled"] }
 

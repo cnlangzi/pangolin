@@ -51,7 +51,7 @@ async fn reload_indexes_triggered() {
 
     // Initial state: no sites
     {
-        let idx = app.indexes.read().clone();
+        let idx = app.indexes.load_full();
         assert!(pangolin_core::index::lookup_site(&idx, "new-site.com").is_none());
     }
 
@@ -84,7 +84,7 @@ async fn reload_indexes_triggered() {
 
     // Verify site is now routable by domain
     {
-        let idx = app.indexes.read().clone();
+        let idx = app.indexes.load_full();
         let found = pangolin_core::index::lookup_site(&idx, "new-site.example.com");
         assert!(
             found.is_some(),
@@ -117,7 +117,7 @@ async fn reload_indexes_domain_triggers_routing() {
 
     // Initially, no domain
     {
-        let idx = app.indexes.read().clone();
+        let idx = app.indexes.load_full();
         assert!(pangolin_core::index::lookup_site(&idx, "mydomain.example.com").is_none());
     }
 
@@ -136,7 +136,7 @@ async fn reload_indexes_domain_triggers_routing() {
 
     // Now routable
     {
-        let idx = app.indexes.read().clone();
+        let idx = app.indexes.load_full();
         let found = pangolin_core::index::lookup_site(&idx, "mydomain.example.com");
         assert!(found.is_some(), "domain should be routable after reload");
         assert_eq!(found.unwrap().name, "routing-site");
@@ -169,14 +169,14 @@ async fn reload_indexes_no_change_is_idempotent() {
     app.reload_indexes().await;
 
     // Get first index state
-    let idx1 = app.indexes.read().clone();
+    let idx1 = app.indexes.load_full();
     let site1_name =
         pangolin_core::index::lookup_site(&idx1, "stable-site.com").map(|s| s.name.clone());
 
     // Reload again — nothing changed
     app.reload_indexes().await;
 
-    let idx2 = app.indexes.read().clone();
+    let idx2 = app.indexes.load_full();
     let site2_name =
         pangolin_core::index::lookup_site(&idx2, "stable-site.com").map(|s| s.name.clone());
     assert_eq!(site1_name, site2_name, "index should be unchanged");
@@ -246,7 +246,7 @@ async fn published_revision_carries_its_own_tunnel_classification() {
     }
     app.reload_indexes().await;
 
-    let published = app.indexes.read().clone();
+    let published = app.indexes.load_full();
     let classification = app.tunnel_classification();
 
     assert!(
@@ -395,7 +395,7 @@ async fn reload_publishes_the_routing_table_and_the_tunnel_classification_togeth
                 let before = app.tunnel_classification();
                 // The routing view, read the way the request path
                 // reads it.
-                let revision = app.indexes.read().clone();
+                let revision = app.indexes.load_full();
                 // The ALPN view again — it brackets the routing read.
                 let after = app.tunnel_classification();
 

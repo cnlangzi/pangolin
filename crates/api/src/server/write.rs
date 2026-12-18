@@ -49,7 +49,7 @@ pub async fn create_site(ctx: &Ctx<'_>) -> ApiResponse {
         Err(e) => return ApiResponse::error(&e),
     };
     let name = dto.name.clone().unwrap_or_default();
-    let global_provider = ctx.state.app.system_config.read().provider;
+    let global_provider = ctx.state.app.system_config.load().provider;
     let params = dto.to_params();
     let parsed = match admin::routes::sites::helpers::parse_site_form(
         &params,
@@ -146,7 +146,7 @@ pub async fn update_site(ctx: &Ctx<'_>, name: &str) -> ApiResponse {
                 .flatten()
         })
         .await;
-    let global_provider = ctx.state.app.system_config.read().provider;
+    let global_provider = ctx.state.app.system_config.load().provider;
     let params = dto.to_params();
     let parsed = match admin::routes::sites::helpers::parse_site_form(
         &params,

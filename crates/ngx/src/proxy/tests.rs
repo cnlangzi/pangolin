@@ -520,7 +520,7 @@ async fn the_upstream_peer_uses_the_targets_routing_revision() {
 
     // The routing entry, resolved the way `request_filter`
     // resolves it.
-    let revision = app.indexes.read().clone();
+    let revision = app.indexes.load_full();
     let site = pangolin_core::index::lookup_site(&revision, "site.example.com")
         .expect("the site is in the revision");
     let (tun_name, target) = parse_backend_to_target(&site.backend).expect("the backend parses");
@@ -563,7 +563,7 @@ async fn the_upstream_peer_uses_the_targets_routing_revision() {
 async fn an_ipv6_backend_gets_an_ipv6_peer() {
     let (app, _dir) = gateway_with_site("http://[::1]:8080").await;
 
-    let revision = app.indexes.read().clone();
+    let revision = app.indexes.load_full();
     let site = pangolin_core::index::lookup_site(&revision, "site.example.com")
         .expect("the site is in the revision");
     let (tun_name, target) = parse_backend_to_target(&site.backend).expect("the backend parses");
@@ -590,7 +590,7 @@ async fn an_ipv6_backend_gets_an_ipv6_peer() {
 async fn a_backend_that_does_not_resolve_is_an_error() {
     let (app, _dir) = gateway_with_site("http://nowhere.invalid:8080").await;
 
-    let revision = app.indexes.read().clone();
+    let revision = app.indexes.load_full();
     let site = pangolin_core::index::lookup_site(&revision, "site.example.com")
         .expect("the site is in the revision");
     let (tun_name, target) = parse_backend_to_target(&site.backend).expect("the backend parses");

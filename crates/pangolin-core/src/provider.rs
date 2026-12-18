@@ -32,7 +32,9 @@
 //! a bypassing client can forge, so comparing it would not stop a
 //! bypass.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -446,6 +448,40 @@ impl SiteProviderConfig {
             return true;
         }
         provider_ranges.contains(peer) || self.manual_ranges.contains(peer)
+    }
+}
+
+/// The published source-IP ranges of every provider, as the request
+/// path reads them: provider → the union of the ranges fetched from
+/// that provider's range URLs.
+///
+/// The whole table is published as one snapshot (issue #331), so a
+/// reader sees either every provider's previous set or every
+/// provider's new one — never a half-refreshed table.
+pub type ProviderRanges = HashMap<ProviderKey, Arc<CidrSet>>;
+
+/// The range set a provider without published ranges is answered
+/// with.
+///
+/// The origin guard reads the provider's ranges on every request it
+/// guards, and a provider that publishes none — `direct`,
+/// `custom_lb`, or a `cloudflare` deployment whose list has never
+/// been fetched — used to get a freshly allocated empty `CidrSet` per
+/// request. One process-wide instance answers all of them: the guard
+/// only ever *reads* it (issue #331, see
+/// `missing_provider_ranges_returns_shared_empty_set`).
+pub static EMPTY_RANGES: LazyLock<CidrSet> = LazyLock::new(CidrSet::new);
+
+/// The published ranges of `provider`, or the shared empty set when
+/// the provider has none.
+///
+/// A miss is the common case on a `direct` deployment, so it must not
+/// allocate: the returned reference is either the table's own set or
+/// [`EMPTY_RANGES`].
+pub fn ranges_for(map: &ProviderRanges, provider: ProviderKey) -> &CidrSet {
+    match map.get(&provider) {
+        Some(set) => set,
+        None => &EMPTY_RANGES,
     }
 }
 

@@ -354,3 +354,40 @@ fn a_normalized_peer_is_used_for_the_comparison() {
     let peer = normalize_addr("::ffff:203.0.113.7".parse().unwrap());
     assert!(cfg.allows_peer(Some(peer), &CidrSet::new()));
 }
+
+/// A provider without published ranges is answered with one shared
+/// empty set, not with a set allocated per request (issue #331, R2).
+///
+/// The guard reads the provider's ranges on every request it guards,
+/// and `direct` / `custom_lb` — and a `cloudflare` deployment whose
+/// list was never fetched — have none at all.
+#[test]
+fn missing_provider_ranges_returns_shared_empty_set() {
+    let map: ProviderRanges = HashMap::new();
+
+    let first = ranges_for(&map, ProviderKey::Direct);
+    let second = ranges_for(&map, ProviderKey::CustomLb);
+    assert!(
+        std::ptr::eq(first, second),
+        "two misses must be answered with the same instance"
+    );
+    assert!(
+        std::ptr::eq(first, &*EMPTY_RANGES),
+        "a miss must be answered with the shared static empty set"
+    );
+    assert!(first.is_empty(), "the shared set is empty");
+
+    // A provider that does have ranges still answers with its own set.
+    let mut map: ProviderRanges = HashMap::new();
+    map.insert(ProviderKey::Cloudflare, Arc::new(cf_ranges()));
+    let hit = ranges_for(&map, ProviderKey::Cloudflare);
+    assert!(
+        !std::ptr::eq(hit, &*EMPTY_RANGES),
+        "a hit must answer with the published set"
+    );
+    assert!(hit.contains("203.0.113.7".parse().unwrap()));
+    assert!(
+        std::ptr::eq(ranges_for(&map, ProviderKey::Direct), &*EMPTY_RANGES),
+        "the other providers still miss"
+    );
+}

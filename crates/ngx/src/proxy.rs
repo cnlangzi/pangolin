@@ -490,7 +490,7 @@ impl ProxyHttp for AppProxy {
         // of asking the session again (issue #253).
         let host = ctx.host.clone();
 
-        let indexes = self.app.indexes.read().clone();
+        let indexes = self.app.indexes.load_full();
         let site = match pangolin_core::index::lookup_site(&indexes, &host) {
             Some(s) => s.clone(),
             None => {
@@ -552,7 +552,7 @@ impl ProxyHttp for AppProxy {
         // snapshot is a fixed-length structure and the names come
         // from the routing revision, so the request path allocates
         // neither a name list nor a map (issue #253).
-        let cfg = self.app.system_config.read().clone();
+        let cfg = self.app.system_config.load_full();
         let first_level_names = indexes
             .provider_headers
             .get(&site.name)
@@ -641,14 +641,21 @@ impl ProxyHttp for AppProxy {
         // and stays guarded.
         if provider_cfg.origin_guard_enabled {
             let peer_ip = peer.map(|a| pangolin_core::client_ip::normalize_addr(a.ip()));
-            let provider_ranges = self
-                .app
-                .provider_ranges
-                .read()
-                .get(&provider_cfg.provider)
-                .cloned()
-                .unwrap_or_else(|| Arc::new(pangolin_core::cidr::CidrSet::new()));
-            if provider_cfg.has_empty_allowlist(&provider_ranges) {
+            // The whole provider table is read once, through a guard
+            // that lives only as long as the two synchronous
+            // questions below (issue #331): a provider without
+            // published ranges answers with the shared empty set, so
+            // the common `direct` case allocates nothing.
+            let (allowlist_empty, allowed) = {
+                let ranges = self.app.provider_ranges.load();
+                let provider_ranges =
+                    pangolin_core::provider::ranges_for(&ranges, provider_cfg.provider);
+                (
+                    provider_cfg.has_empty_allowlist(provider_ranges),
+                    provider_cfg.allows_peer(peer_ip, provider_ranges),
+                )
+            };
+            if allowlist_empty {
                 // The guard fails open on an empty allowlist (the
                 // provider publishes no list, or the list has never
                 // been fetched). That must not be silent — the
@@ -674,7 +681,7 @@ impl ProxyHttp for AppProxy {
                     );
                 }
             }
-            if !provider_cfg.allows_peer(peer_ip, &provider_ranges) {
+            if !allowed {
                 // The rejection is counted per provider and logged at
                 // a bounded rate — a rejected request never reaches
                 // the access log, so the counter is the only place
@@ -813,7 +820,7 @@ impl ProxyHttp for AppProxy {
                     // verification it schedules runs in the library's
                     // own worker thread, so the answer never waits.
                     let verdict = {
-                        let library = self.app.badbots.read().clone();
+                        let library = self.app.badbots.load();
                         pangolin_core::reputation::assess(
                             library.as_deref(),
                             ctx.client_ip,
