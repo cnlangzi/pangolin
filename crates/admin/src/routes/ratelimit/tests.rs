@@ -401,8 +401,13 @@ async fn the_over_limit_table_shows_the_reputation_verdict() {
     seed_limited_site(&app).await;
     let client: std::net::IpAddr = "198.51.100.50".parse().unwrap();
     throttle(&app, client, ClientGeo::default()).await;
-    app.rate_limiter
-        .record_badbot_verdict("a", client, pangolin_core::BadbotVerdict::BadAddress);
+    app.rate_limiter.record_rejection_details(
+        "a",
+        None,
+        client,
+        None,
+        Some(pangolin_core::BadbotVerdict::BadAddress),
+    );
     wait_for_published(&app, &client.to_string(), 1).await;
 
     let html = html_of(api_sites(&app, Lang::En).await.expect("api_sites")).await;
@@ -476,7 +481,7 @@ async fn the_over_limit_table_shows_the_user_agent() {
     throttle(&app, client, ClientGeo::default()).await;
     // The gateway records the header of the request it rejected.
     app.rate_limiter
-        .record_user_agent("a", client, Some("scraper/1.0"));
+        .record_rejection_details("a", None, client, Some("scraper/1.0"), None);
     wait_for_published(&app, &client.to_string(), 1).await;
 
     let html = html_of(api_sites(&app, Lang::En).await.expect("api_sites")).await;
@@ -517,7 +522,7 @@ async fn the_dashboard_blocked_table_shows_the_user_agent() {
     let client: std::net::IpAddr = "198.51.100.72".parse().unwrap();
     throttle(&app, client, ClientGeo::default()).await;
     app.rate_limiter
-        .record_user_agent("a", client, Some("scraper/1.0"));
+        .record_rejection_details("a", None, client, Some("scraper/1.0"), None);
     wait_for_published(&app, &client.to_string(), 1).await;
 
     let html = html_of(api_blocked(&app, Lang::En).await.expect("api_blocked")).await;
@@ -549,8 +554,13 @@ async fn a_user_agent_with_html_characters_is_escaped() {
     seed_limited_site(&app).await;
     let client: std::net::IpAddr = "198.51.100.75".parse().unwrap();
     throttle(&app, client, ClientGeo::default()).await;
-    app.rate_limiter
-        .record_user_agent("a", client, Some(r#"Mozilla/5.0 "<script>" & "x""#));
+    app.rate_limiter.record_rejection_details(
+        "a",
+        None,
+        client,
+        Some(r#"Mozilla/5.0 "<script>" & "x""#),
+        None,
+    );
     wait_for_published(&app, &client.to_string(), 1).await;
 
     let html = html_of(api_sites(&app, Lang::En).await.expect("api_sites")).await;
@@ -615,9 +625,14 @@ async fn the_dashboard_blocked_row_renders_the_macro_cells() {
     let client: std::net::IpAddr = "198.51.100.76".parse().unwrap();
     throttle_as_bot(&app, client, "googlebot").await;
     app.rate_limiter
-        .record_user_agent("a", client, Some(r#"scraper/"1.0""#));
-    app.rate_limiter
-        .record_badbot_verdict("a", client, pangolin_core::BadbotVerdict::BadAddress);
+        .record_rejection_details("a", None, client, Some(r#"scraper/"1.0""#), None);
+    app.rate_limiter.record_rejection_details(
+        "a",
+        None,
+        client,
+        None,
+        Some(pangolin_core::BadbotVerdict::BadAddress),
+    );
     wait_for_published(&app, &client.to_string(), 1).await;
 
     let html = html_of(api_blocked(&app, Lang::En).await.expect("api_blocked")).await;
