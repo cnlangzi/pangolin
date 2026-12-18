@@ -327,7 +327,11 @@ pub async fn handle_bot_log_stream(
         "bot logs",
         |app| app.bot_log_tx.subscribe(),
         |app| app.recent_bot_log(),
-        frame_bot_data,
+        // The entry travels as an `Arc` — one allocation, shared by the
+        // ring buffer, the channel and every subscriber (issue #335).
+        // The frame is built from the entry it points at; the JSON is
+        // the same either way.
+        |entry: &Arc<BotLogEntry>| frame_bot_data(entry),
     )
     .await
 }
@@ -356,7 +360,11 @@ pub async fn handle_referer_log_stream(
         "referer logs",
         |app| app.referer_log_tx.subscribe(),
         |app| app.recent_referer_log(),
-        frame_referer_data,
+        // The entry travels as an `Arc` — one allocation, shared by the
+        // ring buffer, the channel and every subscriber (issue #335).
+        // The frame is built from the entry it points at; the JSON is
+        // the same either way.
+        |entry: &Arc<RefererLogEntry>| frame_referer_data(entry),
     )
     .await
 }
@@ -421,11 +429,11 @@ fn frame_data(entry: &AccessLogEntry) -> Bytes {
 /// accidentally leak into the access-log stream's frames).
 ///
 /// The entry travels as an `Arc` — one allocation, shared by the
-/// ring buffer, the channel and every subscriber (issue #335). The
-/// frame is built from the value inside it, so the JSON bytes are
-/// the ones they have always been.
-fn frame_bot_data(entry: &Arc<BotLogEntry>) -> Bytes {
-    let json = serde_json::to_string(&**entry).unwrap_or_else(|_| "{}".to_string());
+/// ring buffer, the channel and every subscriber (issue #335) — and
+/// the call site hands the value inside it over, so the JSON bytes
+/// are the ones they have always been.
+fn frame_bot_data(entry: &BotLogEntry) -> Bytes {
+    let json = serde_json::to_string(entry).unwrap_or_else(|_| "{}".to_string());
     let mut buf = Vec::with_capacity(json.len() + 8);
     buf.extend_from_slice(b"data: ");
     buf.extend_from_slice(json.as_bytes());
@@ -441,11 +449,11 @@ fn frame_bot_data(entry: &Arc<BotLogEntry>) -> Bytes {
 /// accidentally leak into the other streams' frames).
 ///
 /// The entry travels as an `Arc` — one allocation, shared by the
-/// ring buffer, the channel and every subscriber (issue #335). The
-/// frame is built from the value inside it, so the JSON bytes are
-/// the ones they have always been.
-fn frame_referer_data(entry: &Arc<RefererLogEntry>) -> Bytes {
-    let json = serde_json::to_string(&**entry).unwrap_or_else(|_| "{}".to_string());
+/// ring buffer, the channel and every subscriber (issue #335) — and
+/// the call site hands the value inside it over, so the JSON bytes
+/// are the ones they have always been.
+fn frame_referer_data(entry: &RefererLogEntry) -> Bytes {
+    let json = serde_json::to_string(entry).unwrap_or_else(|_| "{}".to_string());
     let mut buf = Vec::with_capacity(json.len() + 8);
     buf.extend_from_slice(b"data: ");
     buf.extend_from_slice(json.as_bytes());

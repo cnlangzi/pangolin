@@ -788,20 +788,18 @@ impl App {
         // here and maintained by the CRUD hooks (`relink_for_*`).
         let cert_links = CertLinkCache::load_from_db(&conn)?;
 
-        // Access log live channel (issue #73). tokio::sync::broadcast
-        // already deduplicates per-subscriber but we still need to
-        // set a real capacity here so the channel has somewhere to
-        // queue messages — the `Sender::new(0)` form returns the
-        // unit value and panics if `recv()` is ever called. We use
-        // `max(1, …)` so a misconfigured `access_log_capacity: 0`
-        // doesn't crash the binary at startup.
+        // Access log live channel (issue #73). The channel needs a
+        // real capacity so it has somewhere to queue messages — the
+        // `Sender::new(0)` form panics if `recv()` is ever called.
+        // `LogBroadcast::new` raises a capacity of 0 to 1, so a
+        // misconfigured `access_log_capacity: 0` doesn't crash the
+        // binary at startup.
         //
         // The channel is a [`LogBroadcast`] (issue #335): it keeps a
         // count of its own, so the request path does not take the
         // channel's lock while nobody is listening.
-        let access_log_capacity = config.log.access_log_capacity.max(1);
         let access_log_recent_capacity = config.log.access_log_recent;
-        let access_log_tx = LogBroadcast::new(access_log_capacity);
+        let access_log_tx = LogBroadcast::new(config.log.access_log_capacity);
 
         // Bot log side-channel (searchenginebots stage-1).
         //
@@ -824,7 +822,7 @@ impl App {
         // tokio runtime (production: inside `block_on_host` in
         // `main.rs`).
         let bot_cfg = &config.log.bot;
-        let bot_log_tx = LogBroadcast::new(bot_cfg.capacity.max(1));
+        let bot_log_tx = LogBroadcast::new(bot_cfg.capacity);
         let bot_log_recent = Arc::new(BotLogBuffer::new(bot_cfg.recent));
         let bot_stats = BotStats::new();
         let refresh = if bot_cfg.refresh_interval_secs == 0 {
@@ -872,7 +870,7 @@ impl App {
         // the ring buffer, the counters and the writer all exist
         // whatever the configuration says.
         let referer_cfg = &config.log.referer;
-        let referer_log_tx = LogBroadcast::new(referer_cfg.capacity.max(1));
+        let referer_log_tx = LogBroadcast::new(referer_cfg.capacity);
         let referer_log_recent = Arc::new(RefererLogBuffer::new(referer_cfg.recent));
         let referer_stats = RefererStats::new();
         let referer_writer = Some(RefererLogWriter::new(referer_cfg.dir.clone()));
@@ -882,12 +880,11 @@ impl App {
         // writer and no directory: the rows live in the ring buffer
         // and on the channel, and they are gone on restart.
         //
-        // `max(1)` for the same reason the access log uses it: a
-        // `capacity: 0` would make `broadcast::channel` panic at
+        // A `capacity: 0` would make `broadcast::channel` panic at
         // startup, and a typo in the configuration must not take the
-        // gateway down.
+        // gateway down — `LogBroadcast::new` raises it to 1.
         let tun_cfg = &config.log.tun;
-        let tun_log_tx = LogBroadcast::new(tun_cfg.capacity.max(1));
+        let tun_log_tx = LogBroadcast::new(tun_cfg.capacity);
         let tun_log_recent = Arc::new(TunLogBuffer::new(tun_cfg.recent));
 
         let traffic_enabled = config.log.traffic.enabled;
