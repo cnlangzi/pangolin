@@ -26,6 +26,7 @@ ones a change usually needs.
 | `make test` | Unit tests (`cargo test --workspace --lib --bins`) |
 | `make test-js` | The client-side tests for `assets/app.js` (node) |
 | `make test-e2e` | The whole end-to-end suite (builds the binaries first) |
+| `make bench` | Reproducible data-plane load-test baseline (needs `oha` or `wrk`; see [Load testing](#load-testing)) |
 | `make cargo-mirror` | Install the crates.io mirror block into the host cargo config |
 | `make cargo-mirror-off` | Remove it again |
 | `make start-ngx` / `make start-tun` | Build and run the binary in the foreground |
@@ -528,6 +529,113 @@ cargo clippy -p ngx --all-targets -- -D warnings
 
 This is ~10× faster than `clippy --workspace --all-targets` and catches
 the same issues for your code.
+
+---
+
+## Load testing
+
+`make bench` runs a reproducible local load-test baseline for the data
+plane: four fixed scenarios against a temporary backend, gateway and
+tun. The output is a copy-pasteable table for performance pull requests.
+
+### Dependencies
+
+`oha` (preferred) or `wrk` must be on `PATH`; the script uses `oha`
+when both are installed and reports which one it used. The host also
+needs `python3` (standard library only), `openssl`, `git`, `make` and
+`ps`. A missing tool fails the run before any local process starts.
+Install `oha` with `cargo install oha` (or your package manager, for
+example `pacman -S oha` / `brew install oha`); the script uses
+`--output-format json` when the installed version offers it and falls
+back to the older `--json` flag otherwise. `wrk` is available from most
+distribution repositories (`apt-get install wrk`).
+
+### Running it
+
+From the repository root:
+
+```bash
+make bench
+```
+
+`make bench` depends on `make build`. Running the script directly
+(`sh scripts/bench.sh`) builds the release binaries with `make build`
+when `bin/pangolin-ngx` or `bin/pangolin-tun` is missing, so a clean
+clone works through either entry point.
+
+The defaults are 50 concurrent connections and a 10-second duration per
+scenario. Override them, and the tun transport (default `quic`), with
+environment variables:
+
+```bash
+CONCURRENCY=100 DURATION=30s make bench
+BENCH_TUN_TRANSPORT=tcp sh scripts/bench.sh
+```
+
+`CONCURRENCY` must be a positive integer; `DURATION` must be a positive
+integer number of seconds with the `s` suffix (for example `10s`).
+`BENCH_TUN_TRANSPORT` is `quic`, `tcp` or `auto`. Invalid values fail
+before any process is started. The default `quic` avoids a silent
+fallback to TCP when UDP is blocked, which would let the baseline drift.
+
+The script prints `commit`, the benchmark tool, concurrency, duration,
+tun transport, and one row per scenario:
+
+| Column | Meaning |
+| --- | --- |
+| `Scenario` | `direct-http`, `tun-backend`, `cache-hit` or `tls-new-connection` |
+| `RPS` | Completed requests per second |
+| `p50(ms)` / `p99(ms)` | Median / 99th-percentile latency in milliseconds |
+| `Gateway CPU (%)` | Cumulative CPU time of the gateway supervisor and its generation process during the scenario, divided by wall-clock duration, times 100 |
+
+`100 %` means one logical core is fully busy; a multi-threaded gateway
+can exceed `100 %`. Process logs and failure diagnostics go to stderr;
+stdout carries only the summary. On a readiness timeout or a scenario
+failure the script prints the tail of the relevant logs and exits
+non-zero.
+
+The four scenarios are:
+
+- `direct-http` — `http://127.0.0.1:<http_port>/plain` with `Host: direct.bench.test`;
+- `tun-backend` — the same request with `Host: tun.bench.test`, routed through the tun to the backend;
+- `cache-hit` — `/asset.css` with `Host: cache.bench.test`, warmed before timing;
+- `tls-new-connection` — `https://localhost:<https_port>/plain` with `Host: localhost`, opening a new TLS connection per request to measure the SNI callback path.
+
+### Isolation and cleanup
+
+Every run creates a temporary directory with `mktemp -d`. The backend
+configuration/port, gateway and tun configuration, SQLite database,
+certificates, edge cache, state files and logs live there; the gateway
+runs with that directory as its working directory, so the repository's
+`ngx.yml` and `pangolin.db` are never touched. All listeners bind
+`127.0.0.1` on dynamically allocated ports, and the TLS test uses a
+self-signed certificate with `DNS:localhost` and the URL `https://localhost`
+for the correct SNI — no root, `sudo` or `/etc/hosts` edit is needed.
+Inherited `NGX_*` / `TUN_*` environment overrides (including values
+`make bench` exports from `.env`) are cleared first, so the temporary
+configurations stay authoritative. On normal exit, failure, Ctrl-C or
+`SIGTERM`, a trap stops the backend, `pangolin-tun`, the gateway
+supervisor and its generation child, then deletes the temporary
+directory.
+
+### Reading the numbers
+
+These are local loopback measurements, not a replacement for a
+production-like lab. Results move with CPU frequency scaling, noisy
+neighbours, container CPU quotas, kernel version, and which core the
+load generator and gateway land on. Compare numbers from the same
+machine and the same configuration, and keep the load generator and
+gateway on separate cores where possible — on Linux, pin them with
+`taskset`, for example run the whole benchmark on a reserved set:
+
+```bash
+taskset -c 2-7 make bench
+```
+
+For a stricter split, pin a manually started gateway to one set and the
+load generator to another (`taskset -c 0-3 ./bin/pangolin-ngx ...` and
+`taskset -c 4-7 oha ...`). Run the baseline several times and compare
+the median rather than a single noisy run.
 
 ---
 
