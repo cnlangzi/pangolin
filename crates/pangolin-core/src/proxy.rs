@@ -40,13 +40,17 @@ pub struct HttpRequest {
 }
 
 /// A response, as the proxy path builds it: the status line, the
-/// headers and the (possibly buffered) body.
+/// headers and the body.
+///
+/// The body is a [`ResponseBody`]: a `file://` backend may answer
+/// with a range of a file on disk, and the transport reads it in
+/// bounded chunks instead of holding it all in memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     pub version: String,
     pub status_line: String,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: ResponseBody,
 }
 
 /// Strip RFC 7230 §6.1 hop-by-hop headers.
@@ -518,213 +522,266 @@ pub fn is_streaming_request(request: &HttpRequest) -> bool {
 
 // ── serve_file_target ─────────────────────────────────────────
 
+/// The size above which a file body is streamed instead of buffered.
+///
+/// The threshold judges the number of bytes the response **sends**,
+/// not the size of the file: a range over a huge file sends few
+/// bytes and is buffered, and a small file is read in one go.
+/// Below the threshold the body is one read and one write; above it
+/// the body is read in [`FILE_STREAM_CHUNK_SIZE`] chunks, so the
+/// memory one request holds does not grow with the size of the file
+/// and is capped at the threshold.
+///
+/// It is a constant and not a configuration key on purpose: a new
+/// configuration key is part of the published contract (AGENTS.md,
+/// invariant 7), and this is an implementation detail of the memory
+/// ceiling.
+pub const FILE_STREAM_THRESHOLD: usize = 256 * 1024;
+
+/// The size of one chunk of a streamed file body.
+///
+/// 64 KiB is the same order as a socket buffer and a TLS record
+/// batch: one chunk read is one write syscall and about one TCP
+/// segment.
+pub const FILE_STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+/// What a response body carries.
+///
+/// A `file://` backend answers with a file on disk, and a file may
+/// be bigger than the memory one request may hold. The body is then
+/// a **range of a file**: the transport reads it in bounded chunks
+/// and writes it to the socket as it arrives, so a large file never
+/// sits in memory in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResponseBody {
+    /// The whole body, in memory.
+    Bytes(Vec<u8>),
+    /// A byte range of a file on disk: the path, the offset of the
+    /// first byte, and the number of bytes to send.
+    File {
+        path: PathBuf,
+        offset: u64,
+        len: u64,
+    },
+}
+
+impl ResponseBody {
+    /// How many bytes the body carries.
+    pub fn len(&self) -> u64 {
+        match self {
+            ResponseBody::Bytes(bytes) => bytes.len() as u64,
+            ResponseBody::File { len, .. } => *len,
+        }
+    }
+
+    /// Whether the body carries no bytes at all.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The bytes of a buffered body; `None` for a body that lives on
+    /// disk.
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            ResponseBody::Bytes(bytes) => Some(bytes),
+            ResponseBody::File { .. } => None,
+        }
+    }
+}
+
 /// Serve a static file from `doc_root` in response to `request`.
 ///
 /// **Aligned with nginx's `root` + `index` directives:**
-///   - Join `request.path` with `doc_root`.
+///   - Percent-decode the request path, then join it with
+///     `doc_root`.
 ///   - Reject any `..` segment (path traversal guard).
 ///   - Reject hidden files (basename starting with `.`).
 ///   - Directory request → try `index.html` then `index.htm`.
 ///   - 404 on missing (no `try_files` fallback).
 ///   - 304 on `If-None-Match` (ETag) / `If-Modified-Since` (mtime).
-///   - Honours `Range` requests (single-range, in-memory body).
+///   - Honours `Range` requests (single-range).
 ///   - Sets `Content-Type` from extension via `mime_guess`.
 ///   - Sets `ETag` (mtime+size) and `Last-Modified` headers.
 ///
-/// `request.path` is the URI path component (e.g. `/foo/bar.html`),
+/// The response contract is spelled out in
+/// `docs/design/reverse-proxy.md` §8 — every rule there has a
+/// regression test in `crates/pangolin-core/src/proxy/tests.rs`.
+///
+/// **No file system call happens on the caller's thread**: the
+/// resolution and the read run on the blocking pool, so a slow disk
+/// cannot block the worker thread and every request multiplexed on
+/// it (issue #332).
+///
+/// `request.target` is the URI path component (e.g. `/foo/bar.html`),
 /// already the request's path (the caller is responsible for
 /// stripping any `host_mode`-derived path-prefix logic — that
 /// happens in the caller, not here).
-pub fn serve_file_target(request: &HttpRequest, doc_root: &std::path::Path) -> HttpResponse {
-    serve_file_target_impl(request, doc_root)
+pub async fn serve_file_target(request: &HttpRequest, doc_root: &std::path::Path) -> HttpResponse {
+    serve_file_target_impl(request, doc_root).await
 }
 
 // Internal entry point; kept separate so unit tests can hit it
 // without pulling the public re-export.
-fn serve_file_target_impl(request: &HttpRequest, doc_root: &std::path::Path) -> HttpResponse {
-    // Extract the path component from the request target. Targets
-    // come in two shapes:
-    //   - origin form: "/foo/bar.html"
-    //   - absolute form: "http://host/foo/bar.html"
-    // For file:// backends the target is always origin form (the
-    // HTTP server / yamux client rewrites it before we get here).
-    let path = request
-        .target
-        .split_once("://")
-        .map(|(_, rest)| {
-            // absolute form: skip authority, then take path
-            match rest.find('/') {
-                Some(idx) => &rest[idx..],
-                None => "/",
-            }
-        })
-        .unwrap_or(request.target.as_str());
-
-    // Path traversal guard
-    if path.split('?').next().unwrap_or(path).contains("..") {
-        return synth_error(400, "Bad Request: path contains '..'");
+async fn serve_file_target_impl(request: &HttpRequest, doc_root: &std::path::Path) -> HttpResponse {
+    // ── The method ────────────────────────────────────────────
+    // Only GET and HEAD are served (nginx's `ngx_http_static_module`
+    // does the same). RFC 9110 §15.5.6 requires a 405 to carry the
+    // `Allow` header — nginx does not send one, we do.
+    if !matches!(request.method.as_str(), "GET" | "HEAD") {
+        return method_not_allowed();
     }
 
-    // Join with doc_root. Path is URL-encoded; we don't decode it
-    // here because we treat the path as a literal filesystem path
-    // (matches the existing ngx-side `serve_static_file`).
-    let rel = path.trim_start_matches('/');
+    // ── The path ──────────────────────────────────────────────
+    // The path is decoded **before** the guards run on it: a guard
+    // that ran on the raw path would be bypassed by `%2e%2e%2f`
+    // (an encoded `../`) and by `/.%68idden` (an encoded hidden
+    // file).
+    let decoded = match decode_request_path(&request.target) {
+        Ok(path) => path,
+        Err(e) => return e.into_response(),
+    };
+
+    // Path traversal guard. `..` is refused outright: nginx
+    // normalises the path instead, but that would widen the set of
+    // reachable files, and the reachable set is a security decision
+    // this change does not make.
+    if decoded.contains("..") {
+        return error_response(400, "Bad Request: path contains '..'");
+    }
+
+    // Join with doc_root.
+    let rel = decoded.trim_start_matches('/');
     let fs_path = if rel.is_empty() {
         doc_root.to_path_buf()
     } else {
         doc_root.join(rel)
     };
 
-    let meta = match std::fs::metadata(&fs_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Directory: try index.html / index.htm.
-            if fs_path.is_dir() || rel.is_empty() {
-                for idx in &["index.html", "index.htm"] {
-                    let candidate = fs_path.join(idx);
-                    if let Ok(m) = std::fs::metadata(&candidate) {
-                        return serve_file(&candidate, m, request, true);
-                    }
-                }
-            }
-            return synth_error(404, "Not Found");
-        }
-        Err(e) => {
-            return synth_error(500, &format!("metadata error: {e}"));
-        }
+    // ── The resolution ────────────────────────────────────────
+    // Every `stat` the request needs happens in one go, on the
+    // blocking pool: the worker thread must not wait on the disk
+    // (issue #332).
+    let resolved = match tokio::task::spawn_blocking({
+        let fs_path = fs_path.clone();
+        let rel_is_empty = rel.is_empty();
+        move || resolve_file(&fs_path, rel_is_empty)
+    })
+    .await
+    {
+        Ok(Ok(resolved)) => resolved,
+        Ok(Err(e)) => return e.into_response(),
+        Err(e) => return error_response(500, &format!("metadata error: {e}")),
     };
 
-    if meta.is_dir() {
-        for idx in &["index.html", "index.htm"] {
-            let candidate = fs_path.join(idx);
-            if let Ok(m) = std::fs::metadata(&candidate) {
-                return serve_file(&candidate, m, request, true);
+    let (path, meta) = match resolved {
+        Resolved::File { path, meta } => {
+            // The hidden-file guard applies to the requested path,
+            // and only when that path **is** a file: the directory
+            // branch answered before it (the behaviour the gateway
+            // has always had).
+            if is_hidden_file(&path) {
+                return error_response(403, "Forbidden: hidden file");
             }
+            (path, meta)
         }
-        return synth_error(404, "Not Found");
-    }
+        Resolved::Index { path, meta } => (path, meta),
+    };
 
-    // Hidden file guard
-    if let Some(name) = fs_path.file_name().and_then(|n| n.to_str())
-        && name.starts_with('.')
-    {
-        return synth_error(403, "Forbidden: hidden file");
-    }
-
-    serve_file(&fs_path, meta, request, false)
-}
-
-fn serve_file(
-    fs_path: &std::path::Path,
-    meta: std::fs::Metadata,
-    request: &HttpRequest,
-    is_index: bool,
-) -> HttpResponse {
-    use std::time::SystemTime;
-
-    let mime = mime_guess::from_path(fs_path)
+    let mime = mime_guess::from_path(&path)
         .first_or_octet_stream()
         .to_string();
     let mtime = meta.modified().ok();
-    let etag = mtime.map(|t| {
-        let dur = t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-        format!("\"{}x{}\"", meta.len(), dur.as_secs())
-    });
+    let total = meta.len();
+    let etag = mtime.map(|t| format!("\"{}x{}\"", total, http_date_secs(t)));
 
-    // 304 short-circuit
-    if !is_index {
-        if let Some(etag_val) = &etag
-            && let Some((_, inm)) = request
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("If-None-Match"))
-            && (inm == etag_val.as_str() || inm == "*")
-        {
-            let mut headers = vec![
-                ("ETag".to_string(), etag_val.clone()),
-                ("Content-Type".to_string(), mime),
-            ];
-            if let Some(mt) = mtime {
-                headers.push(("Last-Modified".to_string(), httpdate::fmt_http_date(mt)));
-            }
-            return HttpResponse {
-                version: "HTTP/1.1".into(),
-                status_line: "304 Not Modified".into(),
-                headers,
-                body: Vec::new(),
-            };
-        }
-        if let Some(mt) = mtime
-            && let Some((_, ims)) = request
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("If-Modified-Since"))
-            && let Ok(ims_dt) = httpdate::parse_http_date(ims)
-            && mt <= ims_dt
-        {
-            let headers = vec![
-                ("Last-Modified".to_string(), httpdate::fmt_http_date(mt)),
-                ("Content-Type".to_string(), mime),
-            ];
-            return HttpResponse {
-                version: "HTTP/1.1".into(),
-                status_line: "304 Not Modified".into(),
-                headers,
-                body: Vec::new(),
-            };
-        }
+    // ── Conditional requests ──────────────────────────────────
+    // RFC 9110 §13.1.2 and §13.1.3. `If-None-Match` wins: a
+    // request that carries it must not be answered from
+    // `If-Modified-Since` (the two validators can disagree, and the
+    // entity-tag is the stronger one).
+    if is_not_modified(request, etag.as_deref(), mtime) {
+        return not_modified(&mime, etag.as_deref(), mtime);
     }
 
-    // Read content
-    let body = match std::fs::read(fs_path) {
-        Ok(b) => b,
-        Err(e) => return synth_error(500, &format!("read error: {e}")),
+    // ── The range ─────────────────────────────────────────────
+    // Only GET has a defined range handling (RFC 9110 §14.2), and
+    // the conditional request above already won: RFC 9110 §14.2
+    // says the `Range` header is ignored when a conditional GET
+    // would have answered 304.
+    let is_head = request.method == "HEAD";
+    let outcome = if is_head {
+        RangeOutcome::Whole
+    } else {
+        range_outcome(request, total, etag.as_deref(), mtime)
     };
 
-    // Range support (single-range, bytes=START-END)
-    let (status_line, body, content_length) =
-        if let Some((start, end)) = parse_range(&body.len(), &request.headers) {
-            let slice = body[start..=end].to_vec();
-            let total = body.len();
+    let (status_line, headers, offset, len) = match outcome {
+        RangeOutcome::Unsatisfiable => {
+            // RFC 9110 §15.5.17: the 416 tells the client how long
+            // the representation is, so it can ask for a range that
+            // fits.
+            return error_response_with(
+                416,
+                "Range Not Satisfiable",
+                &[("Content-Range", format!("bytes */{total}"))],
+            );
+        }
+        RangeOutcome::Whole => {
+            let mut headers = vec![
+                ("Content-Type".to_string(), mime.clone()),
+                ("Content-Length".to_string(), total.to_string()),
+                // Match nginx's default for `location` blocks without an
+                // explicit `expires` directive — force revalidation per
+                // request, don't let downstream caches serve stale copies.
+                ("Cache-Control".to_string(), "no-cache".to_string()),
+                // RFC 9110 §14.3: the client is told that the
+                // representation can be served in pieces.
+                ("Accept-Ranges".to_string(), "bytes".to_string()),
+            ];
+            push_validators(&mut headers, etag.as_deref(), mtime);
+            ("200 OK".to_string(), headers, 0, total)
+        }
+        RangeOutcome::Partial { start, end } => {
+            let len = end - start + 1;
             let mut headers = vec![
                 ("Content-Type".to_string(), mime.clone()),
                 (
                     "Content-Range".to_string(),
-                    format!("bytes {}-{}/{}", start, end, total),
+                    format!("bytes {start}-{end}/{total}"),
                 ),
+                ("Content-Length".to_string(), len.to_string()),
+                ("Cache-Control".to_string(), "no-cache".to_string()),
                 ("Accept-Ranges".to_string(), "bytes".to_string()),
-                ("Content-Length".to_string(), slice.len().to_string()),
             ];
-            if let Some(et) = &etag {
-                headers.push(("ETag".to_string(), et.clone()));
-            }
-            if let Some(mt) = mtime {
-                headers.push(("Last-Modified".to_string(), httpdate::fmt_http_date(mt)));
-            }
-            return HttpResponse {
-                version: "HTTP/1.1".into(),
-                status_line: "206 Partial Content".into(),
-                headers,
-                body: slice,
-            };
-        } else {
-            ("200 OK".to_string(), body.clone(), body.len().to_string())
-        };
+            push_validators(&mut headers, etag.as_deref(), mtime);
+            ("206 Partial Content".to_string(), headers, start, len)
+        }
+    };
 
-    let mut headers = vec![
-        ("Content-Type".to_string(), mime),
-        ("Content-Length".to_string(), content_length),
-        // Match nginx's default for `location` blocks without an
-        // explicit `expires` directive — force revalidation per
-        // request, don't let downstream caches serve stale copies.
-        ("Cache-Control".to_string(), "no-cache".to_string()),
-    ];
-    if let Some(et) = &etag {
-        headers.push(("ETag".to_string(), et.clone()));
+    // ── The body ──────────────────────────────────────────────
+    // A HEAD carries no body but the headers a GET would carry
+    // (RFC 9110 §9.3.2) — and it does not read the file at all.
+    if is_head {
+        return HttpResponse {
+            version: "HTTP/1.1".into(),
+            status_line,
+            headers,
+            body: ResponseBody::Bytes(Vec::new()),
+        };
     }
-    if let Some(mt) = mtime {
-        headers.push(("Last-Modified".to_string(), httpdate::fmt_http_date(mt)));
-    }
+
+    let body = if len <= FILE_STREAM_THRESHOLD as u64 {
+        // Small enough to sit in memory: read exactly the bytes the
+        // response sends, from the offset the range names.
+        match read_range(&path, offset, len).await {
+            Ok(bytes) => ResponseBody::Bytes(bytes),
+            Err(e) => return error_response(500, &format!("read error: {e}")),
+        }
+    } else {
+        // Too big to hold: the bytes are read in chunks and written
+        // to the socket as they arrive.
+        ResponseBody::File { path, offset, len }
+    };
 
     HttpResponse {
         version: "HTTP/1.1".into(),
@@ -734,38 +791,567 @@ fn serve_file(
     }
 }
 
-fn parse_range(total: &usize, headers: &[(String, String)]) -> Option<(usize, usize)> {
-    let (_, range_hdr) = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("Range"))?;
-    let value = range_hdr.trim().strip_prefix("bytes=")?;
-    let (start_s, end_s) = value.split_once('-')?;
-    let start: usize = start_s.parse().ok()?;
-    let end: usize = if end_s.is_empty() {
-        total.saturating_sub(1)
-    } else {
-        end_s.parse().ok()?
-    };
-    if start > end || end >= *total {
-        return None;
-    }
-    Some((start, end))
+/// The file a request resolves to.
+enum Resolved {
+    /// The requested path is a file.
+    File {
+        path: PathBuf,
+        meta: std::fs::Metadata,
+    },
+    /// The requested path is a directory and its index file was
+    /// found.
+    Index {
+        path: PathBuf,
+        meta: std::fs::Metadata,
+    },
 }
 
-fn synth_error(status: u16, reason: &str) -> HttpResponse {
+/// Why a path did not resolve.
+enum ResolveError {
+    /// Nothing is there.
+    NotFound,
+    /// The file system said no.
+    Io(std::io::Error),
+}
+
+impl ResolveError {
+    /// The response that answers the failure.
+    fn into_response(self) -> HttpResponse {
+        match self {
+            ResolveError::NotFound => error_response(404, "Not Found"),
+            ResolveError::Io(e) => error_response(500, &format!("metadata error: {e}")),
+        }
+    }
+}
+
+/// Resolve `fs_path` to the file that answers the request.
+///
+/// Every `stat` the request needs happens here, so the caller can
+/// run the whole resolution on the blocking pool in one go.
+fn resolve_file(fs_path: &std::path::Path, rel_is_empty: bool) -> Result<Resolved, ResolveError> {
+    match std::fs::metadata(fs_path) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Ok(Resolved::File {
+                    path: fs_path.to_path_buf(),
+                    meta,
+                });
+            }
+            match index_file(fs_path) {
+                Some(resolved) => Ok(resolved),
+                None => Err(ResolveError::NotFound),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The document root itself may be missing. The index
+            // probe is the one a directory would get — and it fails
+            // too, so the answer is a 404 either way.
+            if rel_is_empty && let Some(resolved) = index_file(fs_path) {
+                return Ok(resolved);
+            }
+            Err(ResolveError::NotFound)
+        }
+        Err(e) => Err(ResolveError::Io(e)),
+    }
+}
+
+/// The index file of `dir`: `index.html`, then `index.htm`.
+fn index_file(dir: &std::path::Path) -> Option<Resolved> {
+    for name in ["index.html", "index.htm"] {
+        let candidate = dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            return Some(Resolved::Index {
+                path: candidate,
+                meta,
+            });
+        }
+    }
+    None
+}
+
+/// Whether `path` names a hidden file (a basename starting with a
+/// dot).
+fn is_hidden_file(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with('.'))
+}
+
+/// Why a request path does not decode.
+enum PathError {
+    /// The path carries a percent-escape that is not a valid escape.
+    InvalidEncoding,
+    /// The path carries an encoded NUL byte.
+    NulByte,
+    /// The path carries an encoded slash (`%2F`).
+    EncodedSlash,
+}
+
+impl PathError {
+    /// The response that answers the failure.
+    fn into_response(self) -> HttpResponse {
+        match self {
+            PathError::InvalidEncoding => {
+                error_response(400, "Bad Request: invalid percent-encoding in path")
+            }
+            PathError::NulByte => error_response(400, "Bad Request: NUL byte in path"),
+            PathError::EncodedSlash => error_response(400, "Bad Request: encoded slash in path"),
+        }
+    }
+}
+
+/// Percent-decode the path of `target`.
+///
+/// The query string is cut off **before** the decoding, so an
+/// encoded `?` stays part of the file name.
+///
+/// `+` is **not** a space: it only means a space in a query string
+/// (nginx's `plus_in_uri` flag), and this is a path.
+///
+/// An encoded slash is refused: RFC 3986 §6.2.2.2 says an encoded
+/// slash is not equivalent to a slash, and Apache's
+/// `AllowEncodedSlashes` defaults to `Off` — a path that decodes
+/// into two segments is a different resource than the one that was
+/// asked for.
+fn decode_request_path(target: &str) -> Result<String, PathError> {
+    let raw = target_path(target);
+    let raw = raw.split_once('?').map(|(path, _)| path).unwrap_or(raw);
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        if i + 2 >= bytes.len() {
+            return Err(PathError::InvalidEncoding);
+        }
+        let hi = hex_value(bytes[i + 1]).ok_or(PathError::InvalidEncoding)?;
+        let lo = hex_value(bytes[i + 2]).ok_or(PathError::InvalidEncoding)?;
+        match hi * 16 + lo {
+            0 => return Err(PathError::NulByte),
+            b'/' => return Err(PathError::EncodedSlash),
+            byte => out.push(byte),
+        }
+        i += 3;
+    }
+    String::from_utf8(out).map_err(|_| PathError::InvalidEncoding)
+}
+
+/// The value of one hexadecimal digit.
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// The path component of `target`.
+///
+/// Targets come in two shapes:
+///   - origin form: "/foo/bar.html"
+///   - absolute form: "http://host/foo/bar.html"
+///
+/// For file:// backends the target is always origin form (the
+/// HTTP server / yamux client rewrites it before we get here).
+fn target_path(target: &str) -> &str {
+    target
+        .split_once("://")
+        .map(|(_, rest)| match rest.find('/') {
+            Some(idx) => &rest[idx..],
+            None => "/",
+        })
+        .unwrap_or(target)
+}
+
+/// Whether the request's conditional headers ask for the cached
+/// representation (RFC 9110 §13.1.2 and §13.1.3).
+///
+/// `If-None-Match` is compared with the **weak** comparison
+/// function: `W/"x"` and `"x"` are the same tag. `If-Modified-Since`
+/// is only looked at when the request carries no `If-None-Match`
+/// (RFC 9110 §13.1.3 makes the entity-tag win) and only for GET and
+/// HEAD (the method `If-Modified-Since` is defined for).
+fn is_not_modified(
+    request: &HttpRequest,
+    etag: Option<&str>,
+    mtime: Option<std::time::SystemTime>,
+) -> bool {
+    if let Some(inm) = header_value(request, "If-None-Match") {
+        let inm = inm.trim();
+        if inm == "*" {
+            // The representation exists — that is all `*` asks.
+            return true;
+        }
+        let current = etag.and_then(parse_entity_tag);
+        return inm.split(',').any(|candidate| {
+            let candidate = candidate.trim();
+            match (parse_entity_tag(candidate), current) {
+                // Weak comparison (RFC 9110 §13.1.2): the weak
+                // marker is ignored, the opaque tag decides.
+                (Some(a), Some(b)) => a.opaque == b.opaque,
+                _ => false,
+            }
+        });
+    }
+
+    if !matches!(request.method.as_str(), "GET" | "HEAD") {
+        return false;
+    }
+    let Some(ims) = header_value(request, "If-Modified-Since") else {
+        return false;
+    };
+    let (Ok(ims), Some(mtime)) = (httpdate::parse_http_date(ims.trim()), mtime) else {
+        return false;
+    };
+    // The comparison is against the `Last-Modified` value the
+    // response carries — the modification time truncated to the
+    // second — so a client that revalidates with the header it was
+    // given gets the same answer the header describes.
+    http_date_secs(mtime) <= http_date_secs(ims)
+}
+
+/// An entity-tag: the weak marker and the opaque tag.
+#[derive(Debug, Clone, Copy)]
+struct EntityTag<'a> {
+    /// Whether the tag carries the `W/` marker.
+    weak: bool,
+    /// The tag itself, without the quotes.
+    opaque: &'a str,
+}
+
+/// Parse an entity-tag (`"x"` or `W/"x"`).
+fn parse_entity_tag(value: &str) -> Option<EntityTag<'_>> {
+    let (weak, rest) = match value.strip_prefix("W/") {
+        Some(rest) => (true, rest),
+        None => (false, value),
+    };
+    let opaque = rest.strip_prefix('"')?.strip_suffix('"')?;
+    Some(EntityTag { weak, opaque })
+}
+
+/// What the `Range` header asks for.
+enum RangeOutcome {
+    /// Send the whole representation.
+    Whole,
+    /// Send the byte range, inclusive on both ends.
+    Partial { start: u64, end: u64 },
+    /// The range cannot be satisfied.
+    Unsatisfiable,
+}
+
+/// What the request's `Range` and `If-Range` headers ask for.
+fn range_outcome(
+    request: &HttpRequest,
+    total: u64,
+    etag: Option<&str>,
+    mtime: Option<std::time::SystemTime>,
+) -> RangeOutcome {
+    let Some(value) = header_value(request, "Range") else {
+        return RangeOutcome::Whole;
+    };
+    // `If-Range` decides whether the range applies at all
+    // (RFC 9110 §13.1.5): a validator that does not match means the
+    // client holds another representation, so the range is ignored
+    // and the whole representation is sent.
+    if let Some(if_range) = header_value(request, "If-Range")
+        && !if_range_matches(if_range, etag, mtime)
+    {
+        return RangeOutcome::Whole;
+    }
+    parse_range(value, total)
+}
+
+/// Whether the `If-Range` validator matches the current
+/// representation (RFC 9110 §13.1.5).
+///
+/// An entity-tag validator is compared with the **strong**
+/// comparison function (RFC 9110 §8.8.3.2): a weak tag never
+/// matches. A date validator matches when the representation was not
+/// modified after it.
+fn if_range_matches(value: &str, etag: Option<&str>, mtime: Option<std::time::SystemTime>) -> bool {
+    let value = value.trim();
+    if value.starts_with('"') || value.starts_with("W/") {
+        let (Some(tag), Some(current)) = (parse_entity_tag(value), etag.and_then(parse_entity_tag))
+        else {
+            return false;
+        };
+        return !tag.weak && !current.weak && tag.opaque == current.opaque;
+    }
+    let (Ok(date), Some(mtime)) = (httpdate::parse_http_date(value), mtime) else {
+        return false;
+    };
+    http_date_secs(mtime) <= http_date_secs(date)
+}
+
+/// Parse a `Range` header value against a representation of `total`
+/// bytes.
+///
+/// The rules are RFC 9110 §14.1 and §14.2, and they are the ones
+/// nginx applies:
+///   - another unit than `bytes` → the header is ignored;
+///   - an invalid ranges-specifier → 416;
+///   - an empty representation → the header is ignored;
+///   - a suffix range (`bytes=-N`) → the last N bytes;
+///   - an end beyond the representation → the range is truncated;
+///   - a start beyond the representation → 416.
+fn parse_range(value: &str, total: u64) -> RangeOutcome {
+    let value = value.trim();
+    // Only the `bytes` unit is defined for this backend. Another
+    // unit is ignored (RFC 9110 §14.2 — nginx does the same).
+    let Some(spec) = strip_range_unit(value, "bytes") else {
+        return RangeOutcome::Whole;
+    };
+    // An empty representation has no range to satisfy: the header is
+    // ignored (RFC 9110 §14.2 — nginx answers 200 here).
+    if total == 0 {
+        return RangeOutcome::Whole;
+    }
+    // Only one range is served. A multi-range request is a valid
+    // request (RFC 9110 §14.1) that this backend does not answer
+    // with a multipart body, so the header is ignored and the whole
+    // representation is sent.
+    if spec.contains(',') {
+        return RangeOutcome::Whole;
+    }
+    let Some((first, last)) = spec.split_once('-') else {
+        // `bytes=` without a range: an invalid ranges-specifier.
+        return RangeOutcome::Unsatisfiable;
+    };
+    let (first, last) = (first.trim(), last.trim());
+    if first.is_empty() {
+        // The suffix form: the last N bytes.
+        let Ok(count) = last.parse::<u64>() else {
+            return RangeOutcome::Unsatisfiable;
+        };
+        if count == 0 {
+            return RangeOutcome::Unsatisfiable;
+        }
+        return RangeOutcome::Partial {
+            start: total.saturating_sub(count),
+            end: total - 1,
+        };
+    }
+    let Ok(start) = first.parse::<u64>() else {
+        return RangeOutcome::Unsatisfiable;
+    };
+    if start >= total {
+        return RangeOutcome::Unsatisfiable;
+    }
+    let end = if last.is_empty() {
+        total - 1
+    } else {
+        let Ok(end) = last.parse::<u64>() else {
+            return RangeOutcome::Unsatisfiable;
+        };
+        if end < start {
+            // `bytes=5-3`: an invalid ranges-specifier.
+            return RangeOutcome::Unsatisfiable;
+        }
+        // An end beyond the representation is truncated to it
+        // (RFC 9110 §14.1.2 — nginx truncates too).
+        end.min(total - 1)
+    };
+    RangeOutcome::Partial { start, end }
+}
+
+/// The range-set of `value`, if its unit is `unit`.
+fn strip_range_unit<'a>(value: &'a str, unit: &str) -> Option<&'a str> {
+    let (name, spec) = value.split_once('=')?;
+    if name.trim().eq_ignore_ascii_case(unit) {
+        Some(spec.trim())
+    } else {
+        None
+    }
+}
+
+/// The value of the first header called `name` (case-insensitive).
+fn header_value<'a>(request: &'a HttpRequest, name: &str) -> Option<&'a str> {
+    request
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// The modification time as the `Last-Modified` header carries it:
+/// whole seconds since the epoch.
+fn http_date_secs(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// The `ETag` and `Last-Modified` validators of a representation.
+fn push_validators(
+    headers: &mut Vec<(String, String)>,
+    etag: Option<&str>,
+    mtime: Option<std::time::SystemTime>,
+) {
+    if let Some(etag) = etag {
+        headers.push(("ETag".to_string(), etag.to_string()));
+    }
+    if let Some(mtime) = mtime {
+        headers.push(("Last-Modified".to_string(), httpdate::fmt_http_date(mtime)));
+    }
+}
+
+/// The 304 that answers a conditional request.
+fn not_modified(
+    mime: &str,
+    etag: Option<&str>,
+    mtime: Option<std::time::SystemTime>,
+) -> HttpResponse {
+    let mut headers = vec![
+        ("Content-Type".to_string(), mime.to_string()),
+        // The same freshness rule the 200 carries: the client has
+        // to come back (nginx sets it on every response of the
+        // location).
+        ("Cache-Control".to_string(), "no-cache".to_string()),
+    ];
+    push_validators(&mut headers, etag, mtime);
+    HttpResponse {
+        version: "HTTP/1.1".into(),
+        status_line: "304 Not Modified".into(),
+        headers,
+        body: ResponseBody::Bytes(Vec::new()),
+    }
+}
+
+/// The 405 that answers a method this backend does not serve.
+fn method_not_allowed() -> HttpResponse {
+    error_response_with(
+        405,
+        "Method Not Allowed",
+        &[("Allow", "GET, HEAD".to_string())],
+    )
+}
+
+/// A plain-text error response.
+///
+/// The body is the `reason`, and the status line is
+/// `<status> <reason>`.
+///
+/// It carries **no** `Connection` header: the header is hop-by-hop
+/// (RFC 9113 §8.2.2 forbids it in an h2 response) and the lifetime
+/// of the connection belongs to the transport, not to the response.
+pub fn error_response(status: u16, reason: &str) -> HttpResponse {
+    error_response_with(status, reason, &[])
+}
+
+/// A plain-text error response with extra headers.
+fn error_response_with(status: u16, reason: &str, extra: &[(&str, String)]) -> HttpResponse {
     let body = reason.as_bytes().to_vec();
+    let mut headers = vec![
+        (
+            "Content-Type".to_string(),
+            "text/plain; charset=utf-8".into(),
+        ),
+        ("Content-Length".to_string(), body.len().to_string()),
+    ];
+    for (name, value) in extra {
+        headers.push((name.to_string(), value.clone()));
+    }
     HttpResponse {
         version: "HTTP/1.1".into(),
         status_line: format!("{status} {reason}"),
-        headers: vec![
-            (
-                "Content-Type".to_string(),
-                "text/plain; charset=utf-8".into(),
-            ),
-            ("Content-Length".to_string(), body.len().to_string()),
-            ("Connection".to_string(), "close".into()),
-        ],
-        body,
+        headers,
+        body: ResponseBody::Bytes(body),
+    }
+}
+
+/// Read `len` bytes of `path`, starting at `offset`.
+///
+/// The read runs on the blocking pool: the worker thread that runs
+/// the request must not wait on the disk (issue #332).
+async fn read_range(path: &std::path::Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&path)?;
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        let mut buf = vec![0u8; len as usize];
+        file.read_exact(&mut buf)?;
+        Ok(buf)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(format!("read task failed: {e}")))?
+}
+
+// ── FileChunkReader ───────────────────────────────────────────
+
+/// Reads a byte range of a file in bounded chunks.
+///
+/// The reader is the seam between "where the bytes come from" and
+/// "how many bytes are read at a time": the gateway drives it with a
+/// file, the unit test drives it with a counting source (see
+/// `file_backend_streams_large_file_without_full_read`).
+pub struct FileChunkReader<R> {
+    reader: R,
+    remaining: u64,
+    chunk_size: usize,
+}
+
+impl FileChunkReader<tokio::fs::File> {
+    /// Open `path` and seek to `offset`.
+    ///
+    /// The open and the seek both run on the blocking pool, so the
+    /// caller can report a failure **before** it has written the
+    /// response header.
+    pub async fn open(path: &std::path::Path, offset: u64, len: u64) -> std::io::Result<Self> {
+        use std::io::SeekFrom;
+        use tokio::io::AsyncSeekExt;
+        let file = tokio::fs::File::open(path).await?;
+        let mut reader = Self::from_reader(file, len);
+        if offset > 0 {
+            reader.reader.seek(SeekFrom::Start(offset)).await?;
+        }
+        Ok(reader)
+    }
+}
+
+impl<R> FileChunkReader<R> {
+    /// Build a reader over an arbitrary source.
+    pub fn from_reader(reader: R, len: u64) -> Self {
+        Self {
+            reader,
+            remaining: len,
+            chunk_size: FILE_STREAM_CHUNK_SIZE,
+        }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> FileChunkReader<R> {
+    /// The next chunk of the body; `None` when the body is complete.
+    pub async fn next_chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        use tokio::io::AsyncReadExt;
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let want = self.chunk_size.min(self.remaining as usize);
+        let mut buf = vec![0u8; want];
+        let mut filled = 0;
+        while filled < want {
+            let read = self.reader.read(&mut buf[filled..]).await?;
+            if read == 0 {
+                // The source ended before the promised bytes: the
+                // body is shorter than the response announced.
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 {
+            return Ok(None);
+        }
+        buf.truncate(filled);
+        self.remaining -= filled as u64;
+        Ok(Some(buf))
     }
 }
 
