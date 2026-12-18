@@ -114,6 +114,10 @@ uuid = { version = "1", features = ["v4"] }
 bytes = "1"
 httpdate = "1"
 
+# The gateway's global allocator (issue #341).  The version lives in
+# the workspace so the whole tree carries one copy of it.
+mimalloc.workspace = true
+
 # The process model of the graceful reload (issue #234): the
 # supervisor forks the generations, the readiness pipe is an
 # inherited descriptor, and the signals are sent with `kill`.
