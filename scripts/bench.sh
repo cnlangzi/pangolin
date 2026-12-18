@@ -2,7 +2,7 @@
 # Reproducible local load-test baseline for the data plane (issue #324).
 #
 # One command starts an isolated backend, gateway, and tun in a temporary
-# directory, runs four fixed scenarios, and prints a copy-pasteable summary.
+# directory, runs six fixed scenarios, and prints a copy-pasteable summary.
 # Every process and file it creates is cleaned up on exit, including on
 # failure or Ctrl-C. It never touches the repository's ngx.yml or pangolin.db,
 # and it needs neither root nor changes to /etc/hosts.
@@ -448,6 +448,8 @@ try:
         ("tun", f"bench:{backend}"),
         ("cache", backend),
         ("tls", backend),
+        ("rl-off", backend),
+        ("rl-on", backend),
     ]
     for name, target in sites:
         conn.execute(
@@ -460,12 +462,31 @@ try:
         ("tun.bench.test", "tun"),
         ("cache.bench.test", "cache"),
         ("localhost", "tls"),
+        ("rl-off.bench.test", "rl-off"),
+        ("rl-on.bench.test", "rl-on"),
     ]
     for domain, site_name in domains:
         conn.execute(
             "INSERT INTO domains (domain, site_name, enabled, auto_issue) VALUES (?, ?, 1, 0)",
             (domain, site_name),
         )
+
+    # The rate-limit pair (issue #330): "rl-off" has no policy row at
+    # all — the default policy, limits off — and "rl-on" has one with
+    # the limits enabled.
+    #
+    # The request limit is the largest a u32 can hold, so the run
+    # cannot reach it: the scenario must measure the counting path,
+    # never the rejection path. A limit a fast machine could reach
+    # would turn the row into a measurement of the 429 path — and a
+    # rejection is cheaper than a proxied 200, so the corrupted row
+    # would look *better*. The page dimension is off, so the counting
+    # path is the request dimension alone.
+    conn.execute(
+        "INSERT INTO site_rate_limits (site_name, enabled, req_limit, req_window_secs, "
+        "page_limit, page_window_secs, ip_capacity, throttle_capacity, throttle_secs) "
+        "VALUES ('rl-on', 1, 4294967295, 60, 0, 3600, 16384, 65536, 600)"
+    )
 
     token = "bench-token"
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -750,6 +771,8 @@ run_scenario "direct-http" "http://127.0.0.1:${HTTP_PORT}/plain" "direct.bench.t
 run_scenario "tun-backend" "http://127.0.0.1:${HTTP_PORT}/plain" "tun.bench.test" "0"
 run_scenario "cache-hit" "http://127.0.0.1:${HTTP_PORT}/asset.css" "cache.bench.test" "0"
 run_scenario "tls-new-connection" "https://localhost:${HTTPS_PORT}/plain" "localhost" "1"
+run_scenario "rl-off" "http://127.0.0.1:${HTTP_PORT}/plain" "rl-off.bench.test" "0"
+run_scenario "rl-on" "http://127.0.0.1:${HTTP_PORT}/plain" "rl-on.bench.test" "0"
 
 printf 'commit: %s\n' "$COMMIT"
 printf 'tool: %s\n' "$BENCH_TOOL"

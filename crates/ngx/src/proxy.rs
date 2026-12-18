@@ -770,28 +770,28 @@ impl ProxyHttp for AppProxy {
                     geo,
                 )
             };
-            // The user agent of a rejected client is recorded for
-            // the operator (issue #149): it is what tells a scraper
-            // from a misconfigured crawler from a residential
-            // client. The address is the one the rejection was
-            // filed under — the peer fallback when there is no
-            // authoritative client IP.
+            // The evidence of a rejection — the user agent (issue
+            // #149) and the reputation verdict (issue #141) — is
+            // recorded in **one** call, under one lock (issue #330).
+            // The address is the one the rejection was filed under —
+            // the peer fallback when there is no authoritative client
+            // IP.
             //
-            // The recording happens **before** the reputation check
-            // below decides between 429 and 403, so an escalated
-            // client is recorded exactly once.
-            if !matches!(decision, pangolin_core::LimitDecision::Allow)
-                && let Some(ip) = limit_ip
-            {
-                self.app.rate_limiter.record_user_agent(
-                    &site.name,
-                    ip,
-                    request_user_agent(session.req_header()),
-                );
-            }
+            // The throttle path records it **after** the reputation
+            // check below has answered, so an escalated client is
+            // recorded exactly once.
             match decision {
                 pangolin_core::LimitDecision::Allow => {}
                 pangolin_core::LimitDecision::Blocked => {
+                    if let Some(ip) = limit_ip {
+                        self.app.rate_limiter.record_rejection_details(
+                            &site.name,
+                            Some(limit_cfg.as_ref()),
+                            ip,
+                            request_user_agent(session.req_header()),
+                            None,
+                        );
+                    }
                     // Issue #122: every 403 the gateway itself
                     // produces carries the site's own page.
                     respond_rejection(
@@ -828,42 +828,51 @@ impl ProxyHttp for AppProxy {
                             bot_name.as_deref(),
                         )
                     };
+                    // The user agent of a throttled client is recorded
+                    // for the operator, and so is the verdict — the
+                    // verdict is recorded even when it does not
+                    // escalate, because the rate-limit page shows
+                    // what the library said about every throttled
+                    // client.
+                    //
+                    // The return value is the limiter's own cadence:
+                    // the first rejection of a client and then every
+                    // LOG_EVERY-th one, so an attack cannot flood the
+                    // log.
+                    let escalation_is_due = match limit_ip {
+                        Some(ip) => self.app.rate_limiter.record_rejection_details(
+                            &site.name,
+                            Some(limit_cfg.as_ref()),
+                            ip,
+                            request_user_agent(session.req_header()),
+                            verdict,
+                        ),
+                        None => false,
+                    };
                     if let Some(verdict) = verdict
-                        && let Some(ip) = ctx.client_ip
+                        && verdict.escalates()
+                        && let Some(ip) = limit_ip
                     {
-                        // The verdict is recorded for the operator even
-                        // when it does not escalate — the rate-limit
-                        // page shows what the library said about every
-                        // throttled client.
-                        self.app
-                            .rate_limiter
-                            .record_badbot_verdict(&site.name, ip, verdict);
-                        if verdict.escalates() {
-                            // The line follows the limiter's own
-                            // cadence: the first rejection of a client
-                            // and then every LOG_EVERY-th one, so an
-                            // attack cannot flood the log.
-                            if self.app.rate_limiter.should_log_rejection(&site.name, ip) {
-                                warn!(
-                                    "ratelimit: site={} ip={} reason=badbot action=403 verdict={}",
-                                    site.name, ip, verdict,
-                                );
-                            }
-                            // The same 403 the gateway produces for a
-                            // blocked client: the site's own page, and
-                            // no `Retry-After` — a rejected address is
-                            // not expected to become acceptable by
-                            // waiting.
-                            respond_rejection(
-                                session,
-                                403,
-                                None,
-                                "text/html; charset=utf-8",
-                                &site_custom_403_body(Some(limit_cfg.as_ref())),
-                            )
-                            .await;
-                            return Ok(true);
+                        if escalation_is_due {
+                            warn!(
+                                "ratelimit: site={} ip={} reason=badbot action=403 verdict={}",
+                                site.name, ip, verdict,
+                            );
                         }
+                        // The same 403 the gateway produces for a
+                        // blocked client: the site's own page, and
+                        // no `Retry-After` — a rejected address is
+                        // not expected to become acceptable by
+                        // waiting.
+                        respond_rejection(
+                            session,
+                            403,
+                            None,
+                            "text/html; charset=utf-8",
+                            &site_custom_403_body(Some(limit_cfg.as_ref())),
+                        )
+                        .await;
+                        return Ok(true);
                     }
                     // The site's own page wins; otherwise the
                     // built-in default page is served.
