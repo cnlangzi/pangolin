@@ -276,6 +276,10 @@ mod referer_log_e2e;
 #[cfg(feature = "integration")]
 mod tun_log_e2e;
 
+// The request path does not write a log line per request (issue #327).
+#[cfg(feature = "integration")]
+mod request_log_e2e;
+
 #[cfg(feature = "integration")]
 mod bot_log_e2e;
 
