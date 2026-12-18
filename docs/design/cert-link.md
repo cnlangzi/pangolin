@@ -400,9 +400,16 @@ The fallback period is a constant, not a configuration key: the
 configuration keys are a published contract (invariant 7) and this
 knob is not worth one.
 
-**Known blind spot:** a rewrite that keeps both the modification time
+**Known blind spots.** A rewrite that keeps both the modification time
 and the length of the file is invisible to the fallback. The ACME path
 is not affected — it invalidates explicitly.
+
+The fallback also re-checks only the file an entry was parsed from,
+so it cannot see a **sibling** blob appearing: an entry parsed from
+`example.com+rsa` (because the ECDSA blob was absent at the time)
+keeps being served after an ECDSA `example.com` appears out of band,
+even though a callback that re-resolved the candidates would prefer
+it. The ACME path is not affected — it invalidates explicitly.
 
 ### The epoch guard
 
@@ -490,6 +497,8 @@ domains and a hundred certs that's well under a second.
 | Cert on disk deleted out-of-band (no `certs` row change) | The parsed certificate stays in the cache for up to a minute (§8), so the handshake keeps succeeding with it; the fallback round then drops the entry and the handshake fails cleanly with `unrecognized_name`. This is the behavior change the cache buys. |
 | Cert on disk replaced out-of-band (no `certs` row change) | The fallback round notices the changed `(mtime, len)` fingerprint and drops the entry; the next handshake parses the new blob. Up to a minute of delay. |
 | The blob is rewritten with the same mtime **and** the same length | The fallback does not notice it. A known blind spot of the fingerprint; the ACME path is not affected because it invalidates explicitly. |
+| The blob of the *other* key type appears next to an existing one (`example.com` next to `example.com+rsa`) | The cached entry keeps being served: the fallback re-checks the file the entry was parsed from, not the candidate that would be preferred now. The ACME path is not affected because it invalidates explicitly. |
+| A cert is deleted in the admin (the `certs` row goes; the blob stays on disk) | The link cache drops the link, so the SNI no longer resolves to that cert. The parsed entry stays in memory until the process restarts — the blob is still on disk, so the fallback has no reason to drop it. The retention mirrors the blob's own retention on disk and is bounded by the number of certificates the gateway ever served. |
 | The blob cannot be read or parsed | The handshake fails with the same log lines as before ("failed to read cert blob" / "failed to parse cert blob"). Nothing is cached — a transient error must not become a minute of failed handshakes. |
 | `App::new` cannot build the cache at startup (DB unreachable, cert table corrupt) | `App::new` fails and the process refuses to start. This is intentional: a process that booted with a broken cache would silently serve the wrong certs (or no certs) on the TLS hot path, which is harder to debug than a loud startup failure. Operator must fix the DB and restart. |
 | Out-of-band DB edit (e.g., manual SQL adds a cert row, bypassing the admin API) | The cache is not rebuilt until the next CRUD event for that cert, or until the next process restart. If the operator wants the change live immediately, they can call `POST /api/reload` (when that endpoint is extended to refresh `cert_links`) or restart. |

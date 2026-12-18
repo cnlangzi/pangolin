@@ -142,8 +142,9 @@ impl SniCertCallback {
         let epoch = self.parsed_certs.epoch();
 
         // Load the combined key+cert PEM blob. The read is async, so
-        // a cold handshake does not park the pingora worker thread
-        // on the disk.
+        // the blocking part of a cold handshake does not park the
+        // pingora worker thread on the disk; the candidate `stat`s
+        // above are metadata-only.
         let blob = match tokio::fs::read_to_string(&blob_path).await {
             Ok(s) => s,
             Err(e) => {

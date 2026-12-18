@@ -760,10 +760,8 @@ impl AcmeClient {
                 .await
                 .with_context(|| format!("write blob for {}", domain))?;
             log::info!("ACME blob written: {}", path.display());
-            // The blob on disk changed — the cached parse of it is
-            // worthless (issue #328). The invalidation happens right
-            // after the write and before the database write: the blob
-            // on disk is the thing the SNI callback serves.
+            // The SNI callback serves the blob on disk — drop the
+            // stale parse (issue #328, docs/design/cert-link.md §8).
             self.parsed_certs.invalidate_blob(&filename);
             written.push((path.clone(), path)); // cert_path == key_path (blob is combined)
         }
@@ -1588,10 +1586,8 @@ impl AcmeClient {
                 .await
                 .with_context(|| format!("write blob for {}", domain))?;
             emit("blob-write", format!("{}", path.display()));
-            // The blob on disk changed — the cached parse of it is
-            // worthless (issue #328). The invalidation happens right
-            // after the write and before the database write: the blob
-            // on disk is the thing the SNI callback serves.
+            // The SNI callback serves the blob on disk — drop the
+            // stale parse (issue #328, docs/design/cert-link.md §8).
             self.parsed_certs.invalidate_blob(&filename);
             written.push((path.clone(), path));
         }
