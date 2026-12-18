@@ -322,10 +322,16 @@ async fn connect_exchange(
             // tunnels in a fleet, "the backend refused the connection"
             // alone does not say which one refused which target
             // (issue #327).
-            if warn_once.should_warn(tun_name, &format!("backend-refused|{host}:{port}")) {
+            //
+            // The target is assembled here because the identity of
+            // the warning is (tun, target) — but it is assembled
+            // **once**, and the same string serves the log line, so
+            // the failure path pays for one allocation rather than
+            // two.
+            let target = format!("{host}:{port}");
+            if warn_once.should_warn_for(tun_name, "backend-refused", &target) {
                 warn!(
-                    "tunnel {tun_name}: the backend refused the connection to \
-                     {host}:{port}: {reason}"
+                    "tunnel {tun_name}: the backend refused the connection to {target}: {reason}"
                 );
             }
             // The reason the **tun** gave is the reason the operator
@@ -464,10 +470,13 @@ async fn bridge_tunnel_to_socket(tunnel: TunnelStream, socket: TcpStream, ctx: B
             // is the side channel that keeps the per-request trace —
             // and it names the tun and the target, which this line
             // does not.
+            //
+            // The target is the one the bridge context already owns,
+            // so the lookup allocates nothing.
             if ctx
                 .app
                 .warn_once
-                .should_warn(&ctx.tun_name, &format!("stream-failed|{}", ctx.target))
+                .should_warn_for(&ctx.tun_name, "stream-failed", &ctx.target)
             {
                 warn!("tunnel: the tunnel stream failed: {e}");
             }

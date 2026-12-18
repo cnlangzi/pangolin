@@ -70,10 +70,9 @@ fn allocations_of(f: impl FnOnce()) -> usize {
 
 /// The second and the following asks allocate nothing.
 ///
-/// The registry answers a repeat from the map: the key is borrowed
-/// (`String: Borrow<str>`) and the reason is looked up in the set
-/// without being copied, so only the **first** sighting of a pair
-/// allocates.
+/// The registry answers a repeat from the map: every level is
+/// borrowed (`String: Borrow<str>`), so only the **first** sighting
+/// of a triple allocates.
 #[test]
 fn the_repeat_path_does_not_allocate() {
     let w = WarnOnce::new();
@@ -92,9 +91,32 @@ fn the_repeat_path_does_not_allocate() {
     );
 }
 
-/// A **new** pair allocates — the entry has to be created.
+/// The same holds for a warning that names a **target** — the tunnel's
+/// two warnings are of that shape, and the target is a separate
+/// argument so that the caller does not have to assemble it into the
+/// reason on every call.
 #[test]
-fn a_new_pair_allocates() {
+fn the_repeat_path_does_not_allocate_with_a_target() {
+    let w = WarnOnce::new();
+    let target = String::from("10.0.0.7:8080");
+
+    // The first sighting pays for the entry.
+    assert!(w.should_warn_for("office", "backend-refused", &target));
+
+    let allocations = allocations_of(|| {
+        for _ in 0..64 {
+            assert!(!w.should_warn_for("office", "backend-refused", &target));
+        }
+    });
+    assert_eq!(
+        allocations, 0,
+        "a suppressed warning must not touch the allocator"
+    );
+}
+
+/// A **new** triple allocates — the entry has to be created.
+#[test]
+fn a_new_triple_allocates() {
     let w = WarnOnce::new();
     let allocations = allocations_of(|| {
         assert!(w.should_warn("site-a", "origin-guard/empty-allowlist"));

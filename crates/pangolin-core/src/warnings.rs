@@ -36,14 +36,19 @@ use std::collections::{HashMap, HashSet};
 
 /// The warnings this process has already written.
 ///
-/// One entry per (key, reason): the key names **what** the warning
-/// is about (a site, a tunnel), the reason says **which** condition
-/// produced it. A pair is warned once; the registry is cleared when a
-/// new routing revision is published, so the warnings re-arm exactly
-/// when the configuration they describe changed.
+/// One entry per (key, reason, target): the key names **what** the
+/// warning is about (a site, a tunnel), the reason says **which**
+/// condition produced it, and the target names the thing the
+/// condition applies to (a `host:port`) — empty when the condition is
+/// about the key itself.
+///
+/// A triple is warned once; the registry is cleared when a new
+/// routing revision is published, so the warnings re-arm exactly when
+/// the configuration they describe changed.
 #[derive(Debug, Default)]
 pub struct WarnOnce {
-    entries: parking_lot::Mutex<HashMap<String, HashSet<String>>>,
+    /// key → reason → the targets already warned about.
+    entries: parking_lot::Mutex<HashMap<String, HashMap<String, HashSet<String>>>>,
 }
 
 impl WarnOnce {
@@ -56,32 +61,53 @@ impl WarnOnce {
     /// written: `true` the first time the pair is seen, `false`
     /// after.
     ///
+    /// A warning that names a **target** belongs in
+    /// [`Self::should_warn_for`].
+    pub fn should_warn(&self, key: &str, reason: &str) -> bool {
+        self.should_warn_for(key, reason, "")
+    }
+
+    /// Whether the warning for (`key`, `reason`, `target`) still has
+    /// to be written: `true` the first time the triple is seen,
+    /// `false` after.
+    ///
+    /// The target is a **separate** argument on purpose. A warning
+    /// that names a `host:port` would otherwise have to be assembled
+    /// into one string by the caller — and the caller would pay for
+    /// that assembly on **every** call, including the suppressed ones,
+    /// which is exactly the path this registry exists to cheapen.
+    ///
     /// The caller confirms the condition **before** asking, so the
     /// lock is not on the path of a request that is fine — only on
     /// the path of a request that is already producing a warning.
     ///
-    /// The repeat path allocates nothing: the outer lookup borrows
-    /// the key (`String: Borrow<str>`) and the inner one borrows the
-    /// reason (`String: Borrow<str>`), so only the **first** sighting
-    /// of a pair allocates. See `the_repeat_path_does_not_allocate`
-    /// in `crates/pangolin-core/tests/warn_once.rs`.
-    pub fn should_warn(&self, key: &str, reason: &str) -> bool {
+    /// The **lookup** allocates nothing: every level is borrowed
+    /// (`String: Borrow<str>`), so only the **first** sighting of a
+    /// triple allocates. A caller that has to build the target itself
+    /// pays for that build — pass a target it already owns where it
+    /// can. See `the_repeat_path_does_not_allocate` in
+    /// `crates/pangolin-core/tests/warn_once.rs`.
+    pub fn should_warn_for(&self, key: &str, reason: &str, target: &str) -> bool {
         let mut entries = self.entries.lock();
-        match entries.get_mut(key) {
-            Some(reasons) => {
-                if reasons.contains(reason) {
-                    false
-                } else {
-                    reasons.insert(reason.to_string());
-                    true
-                }
-            }
-            None => {
-                let mut reasons = HashSet::with_capacity(1);
-                reasons.insert(reason.to_string());
-                entries.insert(key.to_string(), reasons);
-                true
-            }
+        let Some(reasons) = entries.get_mut(key) else {
+            let mut targets = HashSet::with_capacity(1);
+            targets.insert(target.to_string());
+            let mut reasons = HashMap::with_capacity(1);
+            reasons.insert(reason.to_string(), targets);
+            entries.insert(key.to_string(), reasons);
+            return true;
+        };
+        let Some(targets) = reasons.get_mut(reason) else {
+            let mut targets = HashSet::with_capacity(1);
+            targets.insert(target.to_string());
+            reasons.insert(reason.to_string(), targets);
+            return true;
+        };
+        if targets.contains(target) {
+            false
+        } else {
+            targets.insert(target.to_string());
+            true
         }
     }
 
