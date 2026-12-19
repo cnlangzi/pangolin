@@ -17,6 +17,35 @@ pub fn is_valid_token(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|b| (0x21..=0x7E).contains(&b))
 }
 
+/// Whether the address puts the channel on the wire in clear text.
+///
+/// A loopback address is not a risk: nothing else can be on the link.
+/// Every **other** plain-HTTP address is — the node key, the access
+/// token and the command stream all travel in clear text there, so a
+/// third party on the path can read them and act as the dashboard.
+///
+/// The address itself is the operator's to fill in (issue #366); this
+/// is what the settings page warns them about.
+pub fn is_plaintext_remote(dash_api: &str) -> bool {
+    let Ok(url) = url::Url::parse(dash_api) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    !is_loopback(host)
+}
+
+/// Whether a host names the loopback interface.
+fn is_loopback(host: &str) -> bool {
+    // `Url::host_str` keeps the brackets of an IPv6 literal.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
 /// Why a dash API address was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashApiError {

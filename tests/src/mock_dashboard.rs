@@ -83,6 +83,8 @@ struct MockState {
     handshake: Mutex<Handshake>,
     /// How many `connect` requests the node made.
     connects: AtomicUsize,
+    /// Whether a refusal is answered with a body that never ends.
+    hold_refusal: AtomicBool,
     /// Whether the subscriptions were closed by the test.
     closed: AtomicBool,
 }
@@ -144,6 +146,7 @@ impl MockDashboard {
             result_headers: Mutex::new(hyper::HeaderMap::new()),
             handshake: Mutex::new(Handshake::Good),
             connects: AtomicUsize::new(0),
+            hold_refusal: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
 
@@ -281,6 +284,15 @@ impl MockDashboard {
     pub async fn set_handshake(&self, handshake: Handshake) {
         *self.state.handshake.lock().await = handshake;
     }
+
+    /// Answer a refusal with a body that **never ends**.
+    ///
+    /// The status line goes out and the body does not: a dashboard
+    /// that does this must not be able to park the node's channel for
+    /// ever.
+    pub async fn hold_the_refusal(&self, hold: bool) {
+        self.state.hold_refusal.store(hold, Ordering::SeqCst);
+    }
 }
 
 /// One HTTP request of the mock dashboard.
@@ -315,6 +327,14 @@ async fn connect(
     let now = api::protocol::now_secs();
     if let Err(e) = authenticate(&state, req.headers(), now).await {
         log::warn!("mock dashboard: the connect was refused: {e}");
+        if state.hold_refusal.load(Ordering::SeqCst) {
+            // The status line goes out, the body never does.
+            return hyper::Response::builder()
+                .status(e.status)
+                .header("content-type", "application/json")
+                .body(BoxBody::new(HeldBody))
+                .expect("the refusal response builds");
+        }
         return error_response(&e);
     }
 
@@ -568,6 +588,25 @@ fn handshake_headers(
         signature.parse().expect("the header value is valid"),
     );
     headers
+}
+
+/// A body that never ends.
+///
+/// The dashboard answers `401` and then holds the connection open — a
+/// dashboard that does that must not be able to park the node's
+/// channel for ever.
+struct HeldBody;
+
+impl hyper::body::Body for HeldBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Poll::Pending
+    }
 }
 
 /// The body of the subscription: the frames the mock pushes.

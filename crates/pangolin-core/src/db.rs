@@ -39,7 +39,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use sha2::{Digest, Sha256};
 
 use crate::embedded_migrations::run_migrations;
@@ -1742,20 +1742,76 @@ pub fn ensure_api_config(conn: &Connection) -> rusqlite::Result<ApiConfigRow> {
 
 /// Write the operator's dashboard settings.
 ///
-/// **Only the three columns the settings form owns are touched.**
+/// **Only the columns the settings form owns are touched**, and only
+/// the ones the form actually carried: `None` leaves a column alone,
+/// `Some(value)` writes it. That is what keeps the form's "an absent
+/// field keeps the stored value" rule true even when the channel
+/// writes the same row in between — a node key the channel generated
+/// a moment ago is not blanked by a form that never mentioned it.
+///
+/// The three columns do not read the same way, and the difference is
+/// the caller's:
+///
+/// * the **node key** — `None` keeps it. The key is the node's
+///   identity on the channel, and clearing it would enrol a second
+///   node under the same hostname;
+/// * the **access token** — `None` keeps it, `Some("")` clears it;
+/// * the **dash API** — `None` keeps it, `Some("")` puts the built-in
+///   default back in force.
 pub fn update_api_settings(
     conn: &Connection,
-    node_key: &str,
-    access_token: &str,
-    dash_api: &str,
+    node_key: Option<&str>,
+    access_token: Option<&str>,
+    dash_api: Option<&str>,
 ) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE api_config
-            SET node_key = ?1, access_token = ?2, dash_api = ?3, updated_at = ?4
-          WHERE id = 1",
-        params![node_key, access_token, dash_api, Utc::now().to_rfc3339()],
-    )?;
+    // The values are owned here so the parameter list can borrow them:
+    // the statement is built at run time, because every column is
+    // optional.
+    let node_key = node_key.map(str::to_string);
+    let access_token = access_token.map(str::to_string);
+    let dash_api = dash_api.map(str::to_string);
+    let updated_at = Utc::now().to_rfc3339();
+
+    let mut sets: Vec<&str> = Vec::new();
+    let mut values: Vec<&dyn rusqlite::ToSql> = Vec::new();
+    if let Some(value) = node_key.as_ref() {
+        sets.push("node_key = ?");
+        values.push(value);
+    }
+    if let Some(value) = access_token.as_ref() {
+        sets.push("access_token = ?");
+        values.push(value);
+    }
+    if let Some(value) = dash_api.as_ref() {
+        sets.push("dash_api = ?");
+        values.push(value);
+    }
+    if sets.is_empty() {
+        // Nothing was submitted: the row must not be touched at all,
+        // not even its timestamp.
+        return Ok(());
+    }
+    sets.push("updated_at = ?");
+    values.push(&updated_at);
+    let sql = format!("UPDATE api_config SET {} WHERE id = 1", sets.join(", "));
+    conn.execute(&sql, params_from_iter(values))?;
     Ok(())
+}
+
+/// Store the node key — but only if the row has none yet.
+///
+/// `true` when the key was written, `false` when the row already had
+/// one. The caller has to use the **stored** key then, not the one it
+/// generated: an operator who pasted a key of their own must not lose
+/// it to a key the gateway made up in the meantime.
+pub fn store_node_key_if_absent(conn: &Connection, node_key: &str) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE api_config
+            SET node_key = ?1, updated_at = ?2
+          WHERE id = 1 AND TRIM(node_key) = ''",
+        params![node_key, Utc::now().to_rfc3339()],
+    )?;
+    Ok(changed > 0)
 }
 
 // ---- Row mappers ----

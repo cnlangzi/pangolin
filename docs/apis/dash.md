@@ -79,9 +79,16 @@ refused at the door.
 
 **The cost of a plain-HTTP address**: the node key and the access
 token travel in clear text on such a link, so a third party on the
-path can read them and impersonate the node. Production deployments
-should use HTTPS, or terminate TLS in a reverse proxy in front of the
-dashboard.
+path can read them and impersonate the node. **The command stream is
+in clear text too**: the frames the dashboard pushes down the
+subscription carry no signature of their own — the handshake
+authenticates the *answer's headers*, not the frames that follow — so
+an on-path attacker can also inject commands and read every result
+the node posts back. Production deployments should use HTTPS, or
+terminate TLS in a reverse proxy in front of the dashboard.
+
+The node's settings page says so where the operator fills the address
+in: a plain-HTTP address that leaves the machine carries a warning.
 
 There is **nothing else**: the gateway binds no port for the dashboard,
 and the command channel shares nothing with the admin UI — no cookie,
@@ -104,7 +111,7 @@ Accept: text/event-stream
 | `Authorization` | `Bearer` followed by the node's **node key**. The scheme is case-insensitive; the key must not be empty and must be visible ASCII — it travels in this header. |
 | `X-Pangolin-Node-Ts` | The request's Unix timestamp in seconds, decimal. |
 | `X-Pangolin-Node-Nonce` | 32 hex characters (16 random bytes). A nonce is used **once**. |
-| `X-Pangolin-Access-Token` | The organisation's **access token** — the enrolment token. **Optional**: the header is present only when the node has an access token configured. |
+| `X-Pangolin-Access-Token` | The organisation's **access token** — the enrolment token. **Optional**: the header is present only when the node has an access token configured, and it rides on **every** connect request for as long as it is configured. The dashboard consults it only for a node key it does not know yet. |
 | `X-Pangolin-Node-Hostname` | The node's hostname — readable information only. It takes part in no check. |
 | `Accept` | `text/event-stream`. |
 

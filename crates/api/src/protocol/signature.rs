@@ -52,8 +52,10 @@ pub const HEADER_NODE_TS: &str = "x-pangolin-node-ts";
 pub const HEADER_NODE_NONCE: &str = "x-pangolin-node-nonce";
 /// The header carrying the organisation's **access token**.
 ///
-/// Only the connect request carries it: it is the enrolment token,
-/// and an already-enrolled node does not need it any more.
+/// Only the connect request carries it: it is the enrolment token.
+/// The node presents it on **every** connect request for as long as it
+/// is configured — the dashboard consults it only for a node key it
+/// does not know yet, and ignores it for one it already knows.
 pub const HEADER_ACCESS_TOKEN: &str = "x-pangolin-access-token";
 /// The header carrying the node's hostname.
 ///

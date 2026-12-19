@@ -114,6 +114,15 @@ pub const MAX_REPORT_BYTES: usize = 1024 * 1024;
 /// allowed to make the node hold it in memory.
 const MAX_REFUSAL_BYTES: usize = 8 * 1024;
 
+/// How long the node waits for a refused request's body.
+///
+/// A refusal is answered with a small envelope, so the body is either
+/// already there or never coming. The timeout is what keeps a
+/// dashboard that answers `401` and then holds the connection open
+/// from parking the channel: the node gives up on the envelope, logs
+/// the refusal without a code and backs off.
+const REFUSAL_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How many bytes the node key is made of.
 const NODE_KEY_BYTES: usize = 32;
 
@@ -226,22 +235,27 @@ fn endpoint(base: &str, name: &str) -> anyhow::Result<Endpoint> {
 /// **code** is read: the message is third-party text, and a
 /// credential must never reach the node's log (issue #366).
 ///
-/// The read is bounded — a dashboard that streams a gigabyte of prose
-/// is not allowed to make the node hold it in memory.
-async fn read_refusal(response: reqwest::Response) -> Option<String> {
+/// The read is bounded twice over: at most [`MAX_REFUSAL_BYTES`] are
+/// kept, and the read gives up after [`REFUSAL_READ_TIMEOUT`]. A
+/// dashboard that answers `401` and then holds the body open must not
+/// be able to park the channel for ever — the node would neither back
+/// off nor reconnect, and a cancelled shutdown would not be seen.
+async fn read_refusal(response: reqwest::Response, shutdown: &CancellationToken) -> Option<String> {
     let mut stream = response.bytes_stream();
     let mut body: Vec<u8> = Vec::new();
-    while let Some(chunk) = stream.next().await {
+    let deadline = tokio::time::Instant::now() + REFUSAL_READ_TIMEOUT;
+    while body.len() < MAX_REFUSAL_BYTES {
+        let next = tokio::select! {
+            _ = shutdown.cancelled() => return None,
+            next = tokio::time::timeout_at(deadline, stream.next()) => next.ok()?,
+        };
+        // The stream ended: the body is complete.
+        let Some(chunk) = next else {
+            break;
+        };
         let chunk = chunk.ok()?;
-        let room = MAX_REFUSAL_BYTES.saturating_sub(body.len());
-        if room == 0 {
-            break;
-        }
-        let take = chunk.len().min(room);
-        body.extend_from_slice(&chunk[..take]);
-        if body.len() >= MAX_REFUSAL_BYTES {
-            break;
-        }
+        let room = MAX_REFUSAL_BYTES - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
     }
     let json: serde_json::Value = serde_json::from_slice(&body).ok()?;
     json.get("error")?
@@ -270,9 +284,11 @@ fn check_dash_api(dash_api: &str) -> anyhow::Result<()> {
 ///
 /// The wording is the **node's own** — the dashboard's message is
 /// never echoed back. The two refusals an operator has to act on
-/// differently get two different sentences: a refused access token
-/// means the operator has to update it, an unknown node key means the
-/// node was never enrolled (or its record was deleted).
+/// differently get two different sentences, and each of them names
+/// the way out: a refused access token means the operator has to
+/// update it, an unknown node key means the node was never enrolled
+/// (or its record was deleted) — which the access token fixes on the
+/// next connect.
 fn refusal_message(code: Option<&str>, status: reqwest::StatusCode) -> String {
     match code {
         Some(codes::INVALID_ACCESS_TOKEN) => {
@@ -282,7 +298,7 @@ fn refusal_message(code: Option<&str>, status: reqwest::StatusCode) -> String {
         }
         Some(codes::INVALID_TOKEN) => {
             "the dashboard does not know this node key — the node was never enrolled, or its \
-             record was deleted"
+             record was deleted; check the access token on the settings page"
                 .to_string()
         }
         Some(codes::TIMESTAMP_OUT_OF_WINDOW) => {
@@ -451,22 +467,27 @@ impl DashboardClient {
             // The channel needs a key and there is none: make one and
             // persist it. The write runs on the blocking pool too —
             // it is synchronous SQLite work.
+            //
+            // The write is **conditional**: it only fills an empty
+            // column. An operator who pasted a node key of their own
+            // in the meantime keeps it — the gateway does not get to
+            // decide the node's identity over the operator's.
             let generated = generate_node_key();
             let written = generated.clone();
             let persisted = self
                 .app
                 .with_db_res(move |db| {
-                    let Some(mut row) = pangolin_core::db::get_api_config(db)? else {
-                        return Ok(false);
-                    };
-                    row.node_key = written;
-                    pangolin_core::db::upsert_api_config(db, &row)?;
-                    Ok(true)
+                    if pangolin_core::db::store_node_key_if_absent(db, &written)? {
+                        return Ok(Some(written));
+                    }
+                    // The row has a key already: the operator's. Read
+                    // it back rather than using the one just made.
+                    Ok(pangolin_core::db::get_api_config(db)?.map(|row| row.node_key))
                 })
                 .await;
             match persisted {
-                Ok(true) => generated,
-                Ok(false) => {
+                Ok(Some(key)) => key,
+                Ok(None) => {
                     log::warn!("dashboard: the node key could not be stored — the row is gone");
                     return None;
                 }
@@ -515,7 +536,20 @@ impl DashboardClient {
         // and only when it is configured (issue #366). The dashboard
         // registers the node key it finds in the `Authorization`
         // header; an already-enrolled node does not need it.
+        //
+        // The token travels in a header, so it has to be a value a
+        // header can carry. The settings page refuses one that is not,
+        // but the database can be edited by hand — and a token that
+        // cannot go into a header would otherwise fail at the send
+        // with an opaque "builder error" that names neither
+        // credential.
         if !config.access_token.is_empty() {
+            if !pangolin_core::credential::is_valid_token(&config.access_token) {
+                anyhow::bail!(
+                    "the access token cannot travel in a request header — it must be visible \
+                     ASCII without spaces"
+                );
+            }
             builder = builder.header(HEADER_ACCESS_TOKEN, &config.access_token);
         }
         // The hostname is readable information: the dashboard shows
@@ -529,7 +563,7 @@ impl DashboardClient {
 
         let status = response.status();
         if !status.is_success() {
-            let code = read_refusal(response).await;
+            let code = read_refusal(response, shutdown).await;
             anyhow::bail!("{}", refusal_message(code.as_deref(), status));
         }
         let content_type = response

@@ -594,6 +594,62 @@ async fn a_known_node_key_is_let_through() {
     assert!(connected, "a known node key must be let through");
 }
 
+/// A dashboard that answers `401` and holds the body open must not
+/// park the channel.
+///
+/// The node reads the refusal's error code out of the body — and
+/// gives up on it after a few seconds rather than waiting for ever.
+/// Without the bound the node would neither back off nor reconnect,
+/// and a cancelled shutdown would not be seen (issue #366).
+#[tokio::test]
+async fn a_dashboard_that_holds_a_refusal_open_does_not_park_the_channel() {
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    dashboard.hold_the_refusal(true).await;
+    let _node = start_node(dashboard.base_url(), "an-unknown-node-key", "").await;
+
+    // The node tries again — it did not get stuck on the first
+    // refusal.
+    let reconnected = wait_for(|| dashboard.connects() >= 2, Duration::from_secs(40)).await;
+    assert!(
+        reconnected,
+        "the node has to back off and try again (connects: {})",
+        dashboard.connects()
+    );
+}
+
+/// An access token that cannot travel in a request header is refused
+/// **by name**.
+///
+/// The settings page refuses one, but the database can be edited by
+/// hand — and the operator has to learn which credential is wrong
+/// (issue #366).
+#[tokio::test]
+async fn an_access_token_that_cannot_travel_in_a_header_is_refused_by_name() {
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let node = start_node(dashboard.base_url(), "", "a token with a space").await;
+
+    let refused = wait_for(
+        || {
+            node.app
+                .dashboard_status()
+                .last_error
+                .is_some_and(|e| e.contains("the access token cannot travel in a request header"))
+        },
+        Duration::from_secs(20),
+    )
+    .await;
+    assert!(
+        refused,
+        "the node must name the access token: {:?}",
+        node.app.dashboard_status().last_error
+    );
+    assert_eq!(
+        dashboard.connects(),
+        0,
+        "the dashboard must not be called with a broken credential"
+    );
+}
+
 /// The node reconnects after the subscription ends.
 #[tokio::test]
 async fn the_node_reconnects_after_the_subscription_ends() {

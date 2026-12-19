@@ -176,6 +176,65 @@ fn the_api_config_migration_renames_the_token_and_adds_the_access_token() {
     assert_eq!(row.updated_at, "2026-01-01T00:00:00Z");
 }
 
+/// The settings form writes **only** the columns it carries
+/// (issue #366).
+///
+/// A form that does not mention the node key must not blank a key
+/// the channel generated in the meantime: "keep the stored value"
+/// means "do not write the column at all", not "write back what was
+/// read".
+#[test]
+fn update_api_settings_writes_only_the_columns_it_carries() {
+    let conn = make_conn();
+    ensure_api_config(&conn).unwrap();
+    update_api_settings(
+        &conn,
+        Some("the-node-key"),
+        Some("the-access-token"),
+        Some("https://dash.example.com/api/v1/"),
+    )
+    .unwrap();
+
+    // A form that mentions the access token only.
+    update_api_settings(&conn, None, Some("another-token"), None).unwrap();
+
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert_eq!(
+        row.node_key, "the-node-key",
+        "a form that does not mention the node key must not touch it"
+    );
+    assert_eq!(row.access_token, "another-token");
+    assert_eq!(
+        row.dash_api, "https://dash.example.com/api/v1/",
+        "a form that does not mention the address must not touch it"
+    );
+}
+
+/// The channel's key generation never overwrites a key the operator
+/// pasted in the meantime (issue #366).
+#[test]
+fn store_node_key_if_absent_does_not_overwrite_an_existing_key() {
+    let conn = make_conn();
+    ensure_api_config(&conn).unwrap();
+    update_api_settings(&conn, Some("the-operator-key"), None, None).unwrap();
+
+    assert!(
+        !store_node_key_if_absent(&conn, "the-generated-key").unwrap(),
+        "an existing key must not be overwritten"
+    );
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert_eq!(row.node_key, "the-operator-key");
+
+    // And it does fill an empty column.
+    update_api_settings(&conn, Some(""), None, None).unwrap();
+    assert!(
+        store_node_key_if_absent(&conn, "the-generated-key").unwrap(),
+        "an empty column must be filled"
+    );
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert_eq!(row.node_key, "the-generated-key");
+}
+
 /// The per-site bot list round trips: what was written is what
 /// comes back (issue #131).
 #[test]

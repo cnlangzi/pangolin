@@ -40,6 +40,24 @@ fn a_dash_api_must_be_an_absolute_url_with_a_host() {
 }
 
 #[test]
+fn a_plain_http_address_that_leaves_the_machine_is_flagged() {
+    // The operator has to be warned: the credentials and the command
+    // stream travel in clear text on such a link.
+    assert!(is_plaintext_remote("http://dash.example.com/api/v1/"));
+    assert!(is_plaintext_remote("http://10.0.0.5:8080/api/v1/"));
+    assert!(is_plaintext_remote("http://[2001:db8::1]/api/v1/"));
+}
+
+#[test]
+fn a_secure_or_loopback_address_is_not_flagged() {
+    assert!(!is_plaintext_remote("https://dash.example.com/api/v1/"));
+    assert!(!is_plaintext_remote("http://127.0.0.1:8080/api/v1/"));
+    assert!(!is_plaintext_remote("http://localhost:8080/api/v1/"));
+    assert!(!is_plaintext_remote("http://[::1]:8080/api/v1/"));
+    assert!(!is_plaintext_remote("not a url"));
+}
+
+#[test]
 fn a_dash_api_must_speak_http_or_https() {
     // A typo in the scheme is a mistake at the door, not a surprise
     // at the dial.

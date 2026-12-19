@@ -232,9 +232,9 @@ async fn the_dashboard_panel_shows_the_credentials_in_cleartext() {
     app.with_db_res(|db| {
         pangolin_core::db::update_api_settings(
             db,
-            "the-operator-node-key",
-            "the-operator-access-token",
-            "https://dash.example.com/",
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
         )
     })
     .await
@@ -272,9 +272,9 @@ async fn the_credentials_are_not_rendered_on_the_other_tabs() {
     app.with_db_res(|db| {
         pangolin_core::db::update_api_settings(
             db,
-            "the-operator-node-key",
-            "the-operator-access-token",
-            "https://dash.example.com/",
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
         )
     })
     .await
@@ -301,9 +301,9 @@ async fn an_empty_access_token_field_clears_the_stored_access_token() {
     app.with_db_res(|db| {
         pangolin_core::db::update_api_settings(
             db,
-            "the-operator-node-key",
-            "the-operator-access-token",
-            "https://dash.example.com/",
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
         )
     })
     .await
@@ -345,9 +345,9 @@ async fn an_empty_node_key_field_keeps_the_stored_node_key() {
     app.with_db_res(|db| {
         pangolin_core::db::update_api_settings(
             db,
-            "the-operator-node-key",
-            "the-operator-access-token",
-            "https://dash.example.com/",
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
         )
     })
     .await
@@ -372,9 +372,9 @@ async fn a_form_without_a_credential_field_keeps_the_stored_credentials() {
     app.with_db_res(|db| {
         pangolin_core::db::update_api_settings(
             db,
-            "the-operator-node-key",
-            "the-operator-access-token",
-            "https://dash.example.com/",
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
         )
     })
     .await
@@ -472,9 +472,9 @@ async fn an_access_token_that_does_not_decode_is_refused() {
     app.with_db_res(|db| {
         pangolin_core::db::update_api_settings(
             db,
-            "the-operator-node-key",
-            "the-operator-access-token",
-            "https://dash.example.com/",
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
         )
     })
     .await
@@ -505,9 +505,9 @@ async fn a_node_key_that_does_not_decode_is_refused() {
     app.with_db_res(|db| {
         pangolin_core::db::update_api_settings(
             db,
-            "the-operator-node-key",
-            "the-operator-access-token",
-            "https://dash.example.com/",
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
         )
     })
     .await
@@ -574,6 +574,85 @@ async fn a_dashboard_address_with_an_unsupported_scheme_is_refused() {
     assert!(
         body.contains(r#"data-testid="dashboard-error""#),
         "the error must be shown in the dashboard panel: {body}"
+    );
+}
+
+/// A plain-HTTP address that leaves the machine is warned about on
+/// the card.
+///
+/// The address is allowed (issue #366), but the operator has to be
+/// told what it costs: the credentials and the command stream travel
+/// in clear text on such a link.
+#[tokio::test]
+async fn the_dashboard_card_warns_about_a_plaintext_remote_address() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            None,
+            None,
+            Some("http://dash.example.com/api/v1/"),
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    assert!(
+        body.contains(r#"data-testid="dashboard-plaintext-warning""#),
+        "the card must warn about a clear-text link: {body}"
+    );
+}
+
+/// A loopback plain-HTTP address is not warned about: nothing else
+/// can be on that link.
+#[tokio::test]
+async fn the_dashboard_card_does_not_warn_about_a_loopback_address() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            None,
+            None,
+            Some("http://127.0.0.1:8080/api/v1/"),
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    assert!(
+        !body.contains(r#"data-testid="dashboard-plaintext-warning""#),
+        "a loopback address must not be warned about: {body}"
+    );
+}
+
+/// A save that does not mention the node key must not blank a key
+/// the channel generated in the meantime.
+///
+/// The "keep" rule is "do not write the column at all" — not "write
+/// back what was read" (issue #366).
+#[tokio::test]
+async fn a_save_without_a_node_key_field_keeps_a_generated_node_key() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    // The channel generated a key and stored it.
+    app.with_db_res(|db| pangolin_core::db::store_node_key_if_absent(db, "the-generated-node-key"))
+        .await
+        .expect("the key is stored");
+
+    // A form that mentions only the access token.
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_access_token=the-token", Lang::En)
+        .await
+        .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302);
+
+    assert_eq!(
+        stored_node_key(&app).await,
+        "the-generated-node-key",
+        "a form that does not mention the node key must not blank it"
     );
 }
 

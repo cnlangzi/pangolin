@@ -164,6 +164,13 @@ pub struct DashboardApiView {
     pub access_token: String,
     /// Whether an access token is configured.
     pub has_access_token: bool,
+    /// Whether the address in force puts the channel on the wire in
+    /// clear text — a plain-HTTP address that leaves the machine.
+    ///
+    /// The protocol does not forbid such an address (issue #366), but
+    /// the operator has to be told: the credentials **and** the command
+    /// stream travel in clear text there.
+    pub plaintext_remote: bool,
     /// Whether the channel is up.
     pub online: bool,
     /// When the last successful handshake happened. Empty when there
@@ -190,6 +197,7 @@ impl std::fmt::Debug for DashboardApiView {
             .field("has_node_key", &self.has_node_key)
             .field("access_token", &"<redacted>")
             .field("has_access_token", &self.has_access_token)
+            .field("plaintext_remote", &self.plaintext_remote)
             .field("online", &self.online)
             .field("last_handshake_at", &self.last_handshake_at)
             .field("last_error", &self.last_error)

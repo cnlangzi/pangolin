@@ -448,6 +448,15 @@
               <span class="font-mono" data-testid="dashboard-effective-dash-api">{{ dashboard.effective_dash_api }}</span>
               {{ lang.t("settings.dashboard.dash_api_in_force") }}
             </p>
+            {# A plain-HTTP address that leaves the machine is allowed
+               (issue #366) — but the operator has to know what it
+               costs: the credentials and the command stream travel in
+               clear text there. #}
+            {% if dashboard.plaintext_remote %}
+            <p class="text-xs text-amber-600 dark:text-amber-400 mt-1" data-testid="dashboard-plaintext-warning">
+              {{ lang.t("settings.dashboard.plaintext_warning") }}
+            </p>
+            {% endif %}
           </div>
 
           {# The node key is shown in cleartext: the operator has to be
