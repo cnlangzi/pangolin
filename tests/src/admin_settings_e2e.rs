@@ -15,9 +15,24 @@
 
 use crate::admin_harness::AdminClient;
 use crate::harness::{NgxProcess, init_pangolin_db};
+use scraper::{Html, Selector};
 
 async fn start_ngx() -> NgxProcess {
     NgxProcess::start(init_pangolin_db).await
+}
+
+/// Whether the settings panel with the given id is hidden.
+///
+/// The panel that is not the active tab carries the `hidden`
+/// attribute, so the operator sees one panel at a time.
+fn panel_is_hidden(body: &str, panel: &str) -> bool {
+    let doc = Html::parse_document(body);
+    let selector = Selector::parse(&format!("#settings-panel-{panel}")).expect("the selector");
+    let element = doc
+        .select(&selector)
+        .next()
+        .unwrap_or_else(|| panic!("the {panel} panel is on the page"));
+    element.value().attr("hidden").is_some()
 }
 
 // ── §1 — Unauthenticated GET redirects to /login ────────────────────────────
@@ -422,6 +437,24 @@ async fn settings_post_reputation_rejects_a_bad_policy_inline() {
         body.contains(r#"action="/settings/badbots""#),
         "the reputation form must still be on the page: {body}"
     );
+    // The message belongs to the reputation panel and to no other
+    // panel (issue #364).
+    assert!(
+        body.contains(r#"data-testid="badbots-error""#),
+        "the error must be shown in the reputation panel: {body}"
+    );
+    assert!(
+        !body.contains(r#"data-testid="settings-error""#),
+        "the gateway panel must have no error: {body}"
+    );
+    assert!(
+        !body.contains(r#"data-testid="dashboard-error""#),
+        "the dashboard panel must have no error: {body}"
+    );
+    assert!(
+        !panel_is_hidden(&body, "reputation"),
+        "the operator stays on the reputation panel: {body}"
+    );
 
     // The row is unchanged — a rejected form never writes.
     let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
@@ -441,8 +474,9 @@ async fn settings_post_reputation_rejects_a_bad_policy_inline() {
 // `ngx.yml`: the operator sets the bearer token and the dash API from
 // this card, and the change takes effect without a restart.
 
-/// The settings page shows the dashboard card, with the instance id,
-/// the dash API and the key fingerprint — and never the token.
+/// The settings page shows the dashboard card: the node id (the
+/// hostname), the dash API and the token — and no longer the
+/// fingerprint of the dashboard key (issue #364).
 #[tokio::test]
 async fn settings_page_renders_the_dashboard_card() {
     let ngx = start_ngx().await;
@@ -454,39 +488,47 @@ async fn settings_page_renders_the_dashboard_card() {
         body.contains(r#"action="/settings/dashboard""#),
         "the dashboard form must be present"
     );
-    for field in [
-        "dashboard_dash_api",
-        "dashboard_token",
-        "dashboard_token_clear",
-    ] {
+    for field in ["dashboard_dash_api", "dashboard_token"] {
         assert!(
             body.contains(&format!(r#"name="{field}""#)),
             "{field} input missing"
         );
     }
-    // The instance id is shown — it is how the dashboard knows the
-    // node.
+    // The node id is shown — it is how the dashboard knows the node,
+    // and it is the machine's hostname.
     assert!(
-        body.contains(r#"id="dashboard-instance-id""#),
-        "the instance id must be shown"
+        body.contains(r#"id="dashboard-node-id""#),
+        "the node id must be shown"
     );
-    // The fingerprint of the key the node trusts is shown too.
     assert!(
-        body.contains(r#"id="dashboard-key-fingerprint""#),
-        "the key fingerprint must be shown"
+        body.contains(&pangolin_core::node_id()),
+        "the node id must be the hostname: {body}"
     );
-    // The token is write-only: the stored token never comes back.
+    // The fingerprint of the key the node trusts is gone from the page.
     assert!(
-        !body.contains("dashboard_token_clear\" value=\"true\" checked"),
-        "the token must not be echoed"
+        !body.contains(r#"id="dashboard-key-fingerprint""#),
+        "the key fingerprint must not be shown"
+    );
+    // The token no longer has a "remove" checkbox: an empty field
+    // clears it.
+    assert!(
+        !body.contains("dashboard_token_clear"),
+        "the token must not have a 'remove' checkbox"
     );
 }
 
 /// A token that cannot travel in a request header is refused.
 ///
 /// The channel puts the token in the `Authorization` header of every
-/// request: a token with a space or a non-ASCII character would kill
-/// the channel on its first request, so it is refused at the door.
+/// request: a token with a non-ASCII character would kill the channel
+/// on its first request, so it is refused at the door.
+///
+/// The token is read **without** the form encoding's "`+` is a space"
+/// rule (issue #364): a `+` is a character of the token, and a token
+/// that carries one has to survive the round trip byte for byte. A
+/// space therefore arrives as a `+` — the form encoding's own way of
+/// writing one — and a *real* space (a `%20`) is what the rule
+/// refuses.
 #[tokio::test]
 async fn settings_post_dashboard_refuses_a_token_that_cannot_travel_in_a_header() {
     let ngx = start_ngx().await;
@@ -500,10 +542,7 @@ async fn settings_post_dashboard_refuses_a_token_that_cannot_travel_in_a_header(
     let resp = client
         .post_form(
             "/settings/dashboard",
-            &[
-                ("_csrf", &csrf),
-                ("dashboard_token", "the token with a space"),
-            ],
+            &[("_csrf", &csrf), ("dashboard_token", "the-tökén")],
         )
         .await
         .unwrap();
@@ -566,9 +605,11 @@ async fn settings_post_dashboard_refuses_an_insecure_dashboard_address() {
 }
 
 /// The dashboard form writes the row — the token in the clear (the
-/// node signs with it) and the dash API as it was typed.
+/// node signs with it) and the dash API as it was typed — and the
+/// page shows the token back, so the operator can read the
+/// credential the dashboard handed them (issue #364).
 #[tokio::test]
-async fn settings_post_dashboard_saves_the_row_without_echoing_the_token() {
+async fn settings_post_dashboard_saves_the_row_and_shows_the_token_back() {
     let ngx = start_ngx().await;
     let client = AdminClient::new(&ngx);
     client.login("admin", "admin").await.unwrap();
@@ -593,6 +634,11 @@ async fn settings_post_dashboard_saves_the_row_without_echoing_the_token() {
         302,
         "a successful save redirects back to the settings page"
     );
+    assert_eq!(
+        resp.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some("/settings?tab=dashboard"),
+        "the operator stays on the dashboard tab"
+    );
 
     // The row carries the new settings.
     let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
@@ -609,17 +655,17 @@ async fn settings_post_dashboard_saves_the_row_without_echoing_the_token() {
         "the dash API must be stored"
     );
 
-    // And the page never renders it back.
+    // And the page renders it back in cleartext.
     let body = client.get("/settings").await.unwrap().text().await.unwrap();
     assert!(
-        !body.contains("the-operator-token"),
-        "the token must not be echoed back"
+        body.contains("the-operator-token"),
+        "the token must be rendered in cleartext: {body}"
     );
 }
 
-/// An empty token field keeps the stored token.
+/// An empty token field **clears** the stored token (issue #364).
 #[tokio::test]
-async fn settings_post_dashboard_keeps_the_token_when_the_field_is_empty() {
+async fn settings_post_dashboard_clears_the_token_when_the_field_is_empty() {
     let ngx = start_ngx().await;
     let client = AdminClient::new(&ngx);
     client.login("admin", "admin").await.unwrap();
@@ -640,7 +686,7 @@ async fn settings_post_dashboard_keeps_the_token_when_the_field_is_empty() {
         .await
         .unwrap();
 
-    // A second save with an empty token field keeps the stored one.
+    // A second save with an empty token field clears the stored one.
     let csrf = client
         .csrf_token(&client.get("/settings").await.unwrap().text().await.unwrap())
         .expect("csrf on /settings");
@@ -664,14 +710,14 @@ async fn settings_post_dashboard_keeps_the_token_when_the_field_is_empty() {
         })
         .expect("the row exists");
     assert_eq!(
-        token, "the-operator-token",
-        "an empty token field must keep the stored token"
+        token, "",
+        "an empty token field must clear the stored token"
     );
 }
 
-/// The "remove" checkbox clears the token.
+/// A form that does not mention the token at all keeps it.
 #[tokio::test]
-async fn settings_post_dashboard_clears_the_token_on_request() {
+async fn settings_post_dashboard_keeps_the_token_when_the_field_is_absent() {
     let ngx = start_ngx().await;
     let client = AdminClient::new(&ngx);
     client.login("admin", "admin").await.unwrap();
@@ -687,13 +733,43 @@ async fn settings_post_dashboard_clears_the_token_on_request() {
         .await
         .unwrap();
 
+    // A save that carries no token field at all keeps the stored one.
+    let csrf = client
+        .csrf_token(&client.get("/settings").await.unwrap().text().await.unwrap())
+        .expect("csrf on /settings");
+    let resp = client
+        .post_form("/settings/dashboard", &[("_csrf", &csrf)])
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302);
+
+    let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
+    let token: String = conn
+        .query_row("SELECT token FROM api_config WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .expect("the row exists");
+    assert_eq!(
+        token, "the-operator-token",
+        "a form that does not mention the token must keep it"
+    );
+}
+
+/// A `+` in the token is a character of the token, not the form
+/// encoding's "space" (issue #364).
+#[tokio::test]
+async fn settings_post_dashboard_keeps_a_plus_in_the_token() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
     let csrf = client
         .csrf_token(&client.get("/settings").await.unwrap().text().await.unwrap())
         .expect("csrf on /settings");
     let resp = client
         .post_form(
             "/settings/dashboard",
-            &[("_csrf", &csrf), ("dashboard_token_clear", "true")],
+            &[("_csrf", &csrf), ("dashboard_token", "ab+cd")],
         )
         .await
         .unwrap();
@@ -705,7 +781,7 @@ async fn settings_post_dashboard_clears_the_token_on_request() {
             r.get(0)
         })
         .expect("the row exists");
-    assert_eq!(token, "", "the token must be cleared");
+    assert_eq!(token, "ab+cd", "the `+` must survive the round trip");
 }
 
 /// An empty dash API field puts the built-in default back in force.
@@ -883,5 +959,162 @@ async fn a_local_change_moves_the_revision_and_keeps_the_drift_notice() {
     assert!(
         body.contains(r#"data-testid="system-config-drift""#),
         "a local change must warn the operator: {body}"
+    );
+}
+
+// ── The tabs (issue #364) ─────────────────────────────────────────────────
+//
+// The settings page carries three panels and shows one of them at a
+// time. The tab is a link — `/settings?tab=…` — so the switch is a
+// whole-page GET and needs no client-side JavaScript.
+
+/// Every panel is rendered into the same HTML; the tab decides which
+/// one is open.
+#[tokio::test]
+async fn settings_renders_every_panel_and_the_tab_decides_which_one_is_open() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let body = client.get("/settings").await.unwrap().text().await.unwrap();
+    for action in ["/settings", "/settings/badbots", "/settings/dashboard"] {
+        assert!(
+            body.contains(&format!(r#"action="{action}""#)),
+            "the {action} form must be on the page: {body}"
+        );
+    }
+    for href in [
+        "/settings?tab=gateway",
+        "/settings?tab=reputation",
+        "/settings?tab=dashboard",
+    ] {
+        assert!(
+            body.contains(&format!(r#"href="{href}""#)),
+            "the {href} tab must be on the page: {body}"
+        );
+    }
+    // Without a tab the gateway panel is the open one.
+    assert!(!panel_is_hidden(&body, "gateway"));
+    assert!(panel_is_hidden(&body, "reputation"));
+    assert!(panel_is_hidden(&body, "dashboard"));
+}
+
+/// A deep link opens the panel it names.
+#[tokio::test]
+async fn settings_deep_link_opens_the_panel_it_names() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let body = client
+        .get("/settings?tab=dashboard")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!panel_is_hidden(&body, "dashboard"));
+    assert!(panel_is_hidden(&body, "gateway"));
+    assert!(panel_is_hidden(&body, "reputation"));
+
+    let body = client
+        .get("/settings?tab=reputation")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!panel_is_hidden(&body, "reputation"));
+    assert!(panel_is_hidden(&body, "gateway"));
+    assert!(panel_is_hidden(&body, "dashboard"));
+}
+
+/// An unknown tab falls back to the gateway panel.
+#[tokio::test]
+async fn settings_falls_back_to_the_gateway_panel_for_an_unknown_tab() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let body = client
+        .get("/settings?tab=not-a-tab")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!panel_is_hidden(&body, "gateway"));
+    assert!(panel_is_hidden(&body, "reputation"));
+    assert!(panel_is_hidden(&body, "dashboard"));
+}
+
+/// A successful save sends the operator back to the tab the form is
+/// on.
+#[tokio::test]
+async fn a_successful_save_comes_back_to_the_same_tab() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let csrf = client
+        .csrf_token(&client.get("/settings").await.unwrap().text().await.unwrap())
+        .expect("csrf on /settings");
+
+    let resp = client
+        .post_form(
+            "/settings/dashboard",
+            &[("_csrf", &csrf), ("dashboard_token", "the-operator-token")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(
+        resp.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some("/settings?tab=dashboard")
+    );
+
+    let resp = client
+        .post_form(
+            "/settings/badbots",
+            &[
+                ("_csrf", &csrf),
+                ("badbots_enabled", "true"),
+                ("badbots_evidence_policy", "strict"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(
+        resp.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some("/settings?tab=reputation")
+    );
+
+    let resp = client
+        .post_form("/settings", &[("_csrf", &csrf), ("provider", "direct")])
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(
+        resp.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some("/settings?tab=gateway")
+    );
+}
+
+/// The page carries the bearer token in cleartext, so it must not be
+/// cached.
+#[tokio::test]
+async fn the_settings_page_is_not_cached() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let resp = client.get("/settings").await.unwrap();
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "the page carries the bearer token in cleartext"
     );
 }

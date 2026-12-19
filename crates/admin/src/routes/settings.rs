@@ -9,6 +9,14 @@
 //! error on failure (so the operator can fix the input without
 //! losing what they typed).
 //!
+//! The page carries three panels — the gateway settings, the IP
+//! reputation settings and the dashboard channel's — and shows one of
+//! them at a time (issue #364). The tab is a **link**:
+//! `/settings?tab=gateway`, `/settings?tab=reputation`,
+//! `/settings?tab=dashboard`. The three panels are all rendered into
+//! the same HTML; the ones that are not the active tab carry the
+//! `hidden` attribute.
+//!
 //! CSRF is enforced globally in `lib.rs` for every POST.
 
 use std::sync::Arc;
@@ -21,20 +29,55 @@ use http::{Response, StatusCode};
 use http_body_util::Full;
 use pangolin_core::{App, SystemConfig};
 
-use super::helpers::ok_html;
+use super::helpers::ok_html_no_store;
 use super::provider::{provider_options, provider_range_statuses, total_guard_rejections};
 use super::system::{parse_system_config_form_merged, save_system_config};
 use crate::render_with_assets_and_csrf;
 use crate::templates::SettingsTemplate;
 use crate::templates::settings::{BadbotsSettingsView, DashboardApiView};
 
-/// Render the settings page. `error` is `None` on the initial
-/// GET and on a successful POST (which 302s back here); it's
-/// `Some(msg)` when re-rendering after a failed POST.
+/// The tab of the gateway settings.
+pub const TAB_GATEWAY: &str = "gateway";
+/// The tab of the IP reputation settings.
+pub const TAB_REPUTATION: &str = "reputation";
+/// The tab of the dashboard channel's settings.
+pub const TAB_DASHBOARD: &str = "dashboard";
+
+/// The tab a request asks for.
+///
+/// An unknown or missing value falls back to the gateway tab: the
+/// page has to render something, and the gateway settings are the
+/// ones an operator opens the page for.
+fn tab_of(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some(TAB_REPUTATION) => TAB_REPUTATION,
+        Some(TAB_DASHBOARD) => TAB_DASHBOARD,
+        _ => TAB_GATEWAY,
+    }
+}
+
+/// The URL of a tab — where a POST redirects to and where the tab
+/// bar links to.
+fn tab_url(tab: &str) -> String {
+    format!("/settings?tab={tab}")
+}
+
+/// Render the settings page.
+///
+/// `tab` names the panel that is open; the other two are rendered
+/// with the `hidden` attribute. The three error slots are one per
+/// panel: a message about the bearer token belongs next to the token
+/// field, not in a panel the operator did not submit.
+///
+/// The response carries `Cache-Control: no-store`: the page shows
+/// the bearer token in cleartext, so a browser (or a proxy) must not
+/// keep a copy of it.
 async fn render_page(
     app: &Arc<App>,
     csrf: &str,
+    tab: &str,
     error: Option<&str>,
+    badbots_error: Option<&str>,
     dashboard_error: Option<&str>,
     lang: Lang,
 ) -> http::Result<Response<Full<Bytes>>> {
@@ -85,24 +128,30 @@ async fn render_page(
         synced_revision: cfg.synced_revision,
         badbots,
         dashboard: dashboard_view(app).await,
+        active_tab: tab,
         error,
+        badbots_error,
         dashboard_error,
         active_nav: "settings",
         lang,
     };
-    ok_html(render_with_assets_and_csrf(
+    ok_html_no_store(render_with_assets_and_csrf(
         template.render().unwrap(),
         csrf,
     ))
 }
 
 /// `GET /settings` — render the form with the current values.
+///
+/// `tab` is the `?tab=` query parameter. An unknown value falls back
+/// to the gateway tab.
 pub async fn handle_render_settings(
     app: &Arc<App>,
     csrf: &str,
+    tab: Option<&str>,
     lang: Lang,
 ) -> http::Result<Response<Full<Bytes>>> {
-    render_page(app, csrf, None, None, lang).await
+    render_page(app, csrf, tab_of(tab), None, None, None, lang).await
 }
 
 /// The dashboard channel's settings as the page shows them.
@@ -119,28 +168,31 @@ async fn dashboard_view(app: &Arc<App>) -> DashboardApiView {
     // **out**, so the subscription is not visible from the socket
     // table and the node publishes it here.
     let status = app.dashboard_status();
-    let key_fingerprint = status.key_fingerprint.clone();
+    // The node id is the machine's hostname, read at runtime
+    // (issue #364) — it is not stored anywhere.
+    let node_id = pangolin_core::node_id();
     match row {
         Some(row) => {
             // The effective address is read before the row is moved.
             let effective_dash_api = row.effective_dash_api().to_string();
+            let has_token = !row.token.is_empty();
             DashboardApiView {
-                instance_id: row.instance_id,
+                node_id,
                 dash_api: row.dash_api,
                 effective_dash_api,
-                has_token: !row.token.is_empty(),
-                key_fingerprint,
+                token: row.token,
+                has_token,
                 online: status.online,
                 last_handshake_at: status.last_handshake_at.unwrap_or_default(),
                 last_error: status.last_error.unwrap_or_default(),
             }
         }
         None => DashboardApiView {
-            instance_id: String::new(),
+            node_id,
             dash_api: String::new(),
             effective_dash_api: pangolin_core::db::DEFAULT_DASH_API.to_string(),
+            token: String::new(),
             has_token: false,
-            key_fingerprint,
             online: false,
             last_handshake_at: String::new(),
             last_error: String::new(),
@@ -150,11 +202,21 @@ async fn dashboard_view(app: &Arc<App>) -> DashboardApiView {
 
 /// `POST /settings/dashboard` — the dashboard channel's settings.
 ///
-/// The bearer token is **write-only**: the field is empty on every
-/// render, and a submission that leaves it empty keeps the stored
-/// token. The node needs the token itself — it signs its requests
-/// with it — so the token is stored as it is; the field is empty on
-/// every render, so it is never read back.
+/// The bearer token is rendered **in cleartext** (issue #364): the
+/// operator has to be able to read the credential the dashboard handed
+/// them. The field's meaning is:
+///
+/// * a value → the token is replaced by it;
+/// * an empty field → the token is **cleared**;
+/// * no field at all → the stored token is kept.
+///
+/// The token is read with `require_param`, which keeps a `+` literal:
+/// the `+` is a character of the token, not the form encoding's
+/// "space". A token that carries one has to survive the round trip
+/// byte for byte — the browser sends it percent-encoded (`%2B`), and a
+/// client that sends it raw gets the same value back. The price is
+/// that a space submitted through a form arrives as a `+`; a real
+/// space (`%20`) is what `is_valid_token` refuses.
 pub async fn handle_update_dashboard(
     app: &Arc<App>,
     csrf: &str,
@@ -176,28 +238,30 @@ pub async fn handle_update_dashboard(
         .await;
     };
 
-    // The token: an empty field keeps the stored one, the "remove"
-    // checkbox clears it.
-    let token = if super::helpers::param_bool(body, "dashboard_token_clear", false) {
-        String::new()
-    } else if let Some(token) = params
-        .get("dashboard_token")
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty())
-    {
-        // The token travels in an HTTP header on every request, so it
-        // has to be a value a header can carry. A token that is not
-        // would kill the channel on its first request.
-        if !pangolin_core::credential::is_valid_token(token) {
-            return render_with_dashboard_error(
-                app,
-                csrf,
-                &lang.t("settings.dashboard.bad_token"),
-                lang,
-            )
-            .await;
+    // The token: present-and-empty clears it, present-and-filled
+    // replaces it, absent keeps it.
+    let token = if super::helpers::form_has_param(body, "dashboard_token") {
+        let submitted = super::helpers::require_param(body, "dashboard_token")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if submitted.is_empty() {
+            String::new()
+        } else {
+            // The token travels in an HTTP header on every request, so it
+            // has to be a value a header can carry. A token that is not
+            // would kill the channel on its first request.
+            if !pangolin_core::credential::is_valid_token(&submitted) {
+                return render_with_dashboard_error(
+                    app,
+                    csrf,
+                    &lang.t("settings.dashboard.bad_token"),
+                    lang,
+                )
+                .await;
+            }
+            submitted
         }
-        token.to_string()
     } else {
         row.token.clone()
     };
@@ -229,8 +293,7 @@ pub async fn handle_update_dashboard(
     }
 
     {
-        // Only the two columns this form owns are written: the
-        // instance id belongs to another writer.
+        // Only the two columns this form owns are written.
         //
         // The write runs on the blocking pool (issue #254).
         let written = app
@@ -248,7 +311,7 @@ pub async fn handle_update_dashboard(
     }
     Ok(Response::builder()
         .status(StatusCode::FOUND)
-        .header(http::header::LOCATION, "/settings")
+        .header(http::header::LOCATION, tab_url(TAB_DASHBOARD))
         .body(Full::new(Bytes::new()))
         .expect("302 redirect response builder should not fail"))
 }
@@ -267,21 +330,22 @@ pub async fn handle_update_settings(
             // without re-cloning the SystemConfig.
             let cfg: SystemConfig = parsed;
             if let Err(msg) = save_system_config(app, cfg).await {
-                return render_page(app, csrf, Some(&msg), None, lang).await;
+                return render_page(app, csrf, TAB_GATEWAY, Some(&msg), None, None, lang).await;
             }
             // Success: PRG (Post-Redirect-Get) so a refresh
             // doesn't re-submit the form.
             Ok(Response::builder()
                 .status(StatusCode::FOUND)
-                .header(http::header::LOCATION, "/settings")
+                .header(http::header::LOCATION, tab_url(TAB_GATEWAY))
                 .body(Full::new(Bytes::new()))
                 .expect("302 redirect response builder should not fail"))
         }
-        Err(msg) => render_page(app, csrf, Some(&msg), None, lang).await,
+        Err(msg) => render_page(app, csrf, TAB_GATEWAY, Some(&msg), None, None, lang).await,
     }
 }
 
-/// Render the settings page with an error message inline.
+/// Render the settings page with an error message in the **IP
+/// reputation** panel.
 ///
 /// Used by the IP reputation form (`POST /settings/badbots`), which is
 /// a form of its own on the page: a failure re-renders the page with
@@ -290,20 +354,20 @@ pub async fn handle_update_settings(
 ///
 /// The page is rendered from the **stored** row, so the values that
 /// were typed but not saved are lost — the operator retypes them.
-pub async fn render_with_error(
+pub async fn render_with_badbots_error(
     app: &Arc<App>,
     csrf: &str,
     error: &str,
     lang: Lang,
 ) -> http::Result<Response<Full<Bytes>>> {
-    render_page(app, csrf, Some(error), None, lang).await
+    render_page(app, csrf, TAB_REPUTATION, None, Some(error), None, lang).await
 }
 
 /// Render the settings page with an error message in the **dashboard**
-/// card.
+/// panel.
 ///
 /// The dashboard form has a slot of its own: a message about the
-/// bearer token belongs next to the token field, not in a card the
+/// bearer token belongs next to the token field, not in a panel the
 /// operator did not submit.
 pub async fn render_with_dashboard_error(
     app: &Arc<App>,
@@ -311,7 +375,7 @@ pub async fn render_with_dashboard_error(
     error: &str,
     lang: Lang,
 ) -> http::Result<Response<Full<Bytes>>> {
-    render_page(app, csrf, None, Some(error), lang).await
+    render_page(app, csrf, TAB_DASHBOARD, None, None, Some(error), lang).await
 }
 
 #[cfg(test)]
