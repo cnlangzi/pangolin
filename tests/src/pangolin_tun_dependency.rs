@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::{lock_entry, lock_packages, parse_toml, repo_root};
+use crate::common::{lock_entry, lock_packages, parse_toml, repo_root, workspace_dependencies};
 
 /// The dependency the gateway and the tun consume.
 const CRATE: &str = "pangolin-tun";
@@ -34,12 +34,12 @@ const CRATE: &str = "pangolin-tun";
 /// The published artefact's checksum — the `sha256` of the `.crate`
 /// file on crates.io.
 ///
-/// A re-publish of 0.4.0 under different content would not resolve to
+/// A re-publish of 0.4.1 under different content would not resolve to
 /// the same checksum, and cargo would refuse the lockfile.
-const CHECKSUM: &str = "ab7348f4d0c0997c33c4c2e1d985c6613bfadeb80719c02eb66d722a0c17c8bd";
+const CHECKSUM: &str = "b76964c0ac24b3d19631737316c67288622a195cbbc6673fef02e422f7474ad7";
 
 /// The version the lockfile must resolve.
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.4.1";
 
 /// Every Rust file under `dir`, recursively.
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
@@ -139,6 +139,27 @@ fn no_crate_imports_the_in_tree_tunnel_module() {
     }
 }
 
+/// The workspace's version requirement for `CRATE`.
+///
+/// The manifest writes the dependency as a table (`{ version = … }`),
+/// but a plain string carries the same requirement — and a test that
+/// guards the requirement must not fail because the manifest spells
+/// it the other way.
+fn requirement() -> String {
+    let dependencies = workspace_dependencies();
+    let dependency = dependencies
+        .get(CRATE)
+        .unwrap_or_else(|| panic!("the workspace must manage the {CRATE} dependency"));
+    match dependency {
+        toml::Value::String(version) => version.clone(),
+        table => table
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("the {CRATE} dependency must carry a version requirement"))
+            .to_string(),
+    }
+}
+
 /// The workspace depends on the **published** crate: a version
 /// requirement, not a path.
 ///
@@ -154,20 +175,40 @@ fn the_workspace_depends_on_the_published_crate() {
         .get("workspace")
         .and_then(|w| w.get("dependencies"))
         .and_then(|d| d.get(CRATE))
-        .and_then(|d| d.as_table())
         .unwrap_or_else(|| panic!("the workspace must manage the {CRATE} dependency"));
 
     assert!(
-        !dependency.contains_key("path"),
+        dependency.get("path").is_none(),
         "{CRATE} must not be a path dependency — it is published"
     );
-    let version = dependency
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| panic!("the {CRATE} dependency must carry a version requirement"));
+    let version = requirement();
     assert!(
         version.starts_with("0.4"),
         "the {CRATE} dependency must ask for the 0.4 line, got {version:?}"
+    );
+}
+
+/// The requirement must not admit a release that carries the
+/// high-concurrency defects of issue #339.
+///
+/// 0.4.0 dropped streams on the yamux fallback channel, deadlocked
+/// `relay_bidirectional` under full duplex and carried quinn's
+/// default limit of 100 concurrent QUIC streams.  A requirement of
+/// `"0.4"` admits 0.4.0, so a re-resolution that fell back to it
+/// would put the defects back; the manifest names 0.4.1 as the
+/// floor instead.
+///
+/// The check is `semver`'s: a hand-rolled comparator would have to
+/// reimplement the caret rules, and the requirement is a caret.
+#[test]
+fn the_requirement_does_not_admit_the_buggy_release() {
+    let version = requirement();
+    let requirement = semver::VersionReq::parse(&version)
+        .unwrap_or_else(|e| panic!("{version} is not a semver requirement: {e}"));
+    assert!(
+        !requirement.matches(&semver::Version::new(0, 4, 0)),
+        "the {CRATE} requirement {version} admits 0.4.0 — that release carries the \
+         stream-limit and relay defects of issue #339"
     );
 }
 

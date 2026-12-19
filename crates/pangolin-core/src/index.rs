@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::normalize::normalize_host;
 use crate::provider::{GlobalProviderConfig, SiteProviderConfig, SiteProviderOverride};
+use crate::proxy::BackendTarget;
 use crate::ratelimit::{IpRule, RateLimitPolicy, SiteLimitConfig, build_limit_configs};
 use crate::types::{Domain, Site};
 
@@ -71,6 +72,19 @@ pub struct Indexes {
     /// two maps are built from the same configurations, so a site
     /// always has both.
     pub provider_headers: HashMap<String, Arc<[String]>>,
+    /// site name → the site's backend, parsed once.
+    ///
+    /// Precomputed when the revision is built: the request path used
+    /// to parse the site's backend on **every** request — the target,
+    /// the tunnel name, the access-log label and the backend's
+    /// authority were all rebuilt per request (issue #338). The parse
+    /// depends only on the site's configuration, so it belongs to the
+    /// revision, next to the provider headers above.
+    ///
+    /// One entry per site, exactly like [`Indexes::providers`]: the
+    /// two maps are built from the same sites, so a site always has
+    /// both.
+    pub backends: HashMap<String, Arc<SiteBackend>>,
     /// The domains that route through a tunnel — the subset of
     /// `domain` whose owning site has a `tun_name:` backend prefix.
     ///
@@ -96,6 +110,34 @@ pub struct Indexes {
     /// two views can never disagree about which domains are
     /// tunnel-backed.
     pub tunnel_hosts: Arc<HashMap<String, String>>,
+}
+
+/// A site's backend, parsed once when the routing revision is built.
+///
+/// The four values are the ones the request path used to rebuild on
+/// every request: the target it dials, the tunnel it is reached
+/// through, the label the access log carries and the authority the
+/// `Host` header names.
+#[derive(Debug, Clone)]
+pub struct SiteBackend {
+    /// The parsed target.
+    ///
+    /// `Err` carries the **formatted** parse error of a backend the
+    /// gateway cannot route to. The request path answers it with a
+    /// 502 and logs the very text the parse error used to produce, so
+    /// the operator sees the same line for the same misconfiguration.
+    pub target: Result<Arc<BackendTarget>, String>,
+    /// The tunnel the backend is reached through; empty for a direct
+    /// backend.
+    pub tun_name: Arc<str>,
+    /// The access log's `backend` field: `direct:<authority>` for a
+    /// direct backend, `tun:<name>` for a tunnelled one.
+    pub label: Arc<str>,
+    /// The backend's authority (`host:port`) — the `Host` header of a
+    /// `host_mode = Backend` request.
+    ///
+    /// `None` for a `file://` backend: it has no authority to dial.
+    pub host_authority: Option<Arc<str>>,
 }
 
 /// The tunnel classification of a routing revision: the domains that
@@ -224,7 +266,8 @@ impl Indexes {
         }
 
         // 4. tunIndex: sites whose backend has `tun_name:` prefix.
-        let tun_idx = rebuild_tun_index(&sites_with_domains);
+        let backends = build_site_backends(&sites_arc);
+        let tun_idx = rebuild_tun_index(&sites_with_domains, &backends);
 
         // 5. limits: one entry per site, merged with the global rules.
         let site_names: Vec<String> = sites_arc.iter().map(|s| s.name.clone()).collect();
@@ -270,7 +313,7 @@ impl Indexes {
         //    site routes through a tunnel. Derived from the map that
         //    was just built, so the classification can never disagree
         //    with the routing table it belongs to.
-        let (tunnel_domains, tunnel_hosts) = build_tunnel_classification(&domain_idx);
+        let (tunnel_domains, tunnel_hosts) = build_tunnel_classification(&domain_idx, &backends);
 
         Self {
             domain: domain_idx,
@@ -278,10 +321,62 @@ impl Indexes {
             limits,
             providers,
             provider_headers,
+            backends,
             tunnel_domains: Arc::new(tunnel_domains),
             tunnel_hosts: Arc::new(tunnel_hosts),
         }
     }
+}
+
+/// Parse the backend of every site, once.
+///
+/// The parse splits the backend into the tunnel it is reached through
+/// and the target it names. A backend that does not parse carries the
+/// formatted error: the request path answers it with a 502, and the
+/// routing table treats it as a site it cannot route to.
+///
+/// The tunnel name survives a target that does not parse: the tunnel
+/// is named by the **prefix** of the backend, and the routing table
+/// needs it to know which tun serves the site's domains.
+fn build_site_backends(sites: &[Arc<Site>]) -> HashMap<String, Arc<SiteBackend>> {
+    sites
+        .iter()
+        .map(|site| {
+            let (tun_name, target) = match crate::parse::parse_backend(&site.backend) {
+                Ok((tun_name, url)) => {
+                    let target = match crate::proxy::parse_backend_url(&url) {
+                        Ok(target) => Ok(Arc::new(target)),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    (tun_name, target)
+                }
+                Err(e) => (String::new(), Err(e.to_string())),
+            };
+            let mut label = String::new();
+            let mut host_authority = None;
+            if let Ok(parsed) = &target {
+                label = if tun_name.is_empty() {
+                    format!("direct:{}", parsed.authority())
+                } else {
+                    format!("tun:{tun_name}")
+                };
+                host_authority = match parsed.as_ref() {
+                    BackendTarget::Http { host, port, .. }
+                    | BackendTarget::Https { host, port, .. } => {
+                        Some(Arc::from(crate::proxy::authority_of(host, *port)))
+                    }
+                    BackendTarget::File { .. } => None,
+                };
+            }
+            let backend = SiteBackend {
+                target,
+                tun_name: Arc::from(tun_name),
+                label: Arc::from(label),
+                host_authority,
+            };
+            (site.name.clone(), Arc::new(backend))
+        })
+        .collect()
 }
 
 /// Build the tunnel classification: the set of all domain strings
@@ -303,6 +398,7 @@ impl Indexes {
 /// silent skip is safe.
 fn build_tunnel_classification(
     domain: &HashMap<String, Arc<Site>>,
+    backends: &HashMap<String, Arc<SiteBackend>>,
 ) -> (HashSet<String>, HashMap<String, String>) {
     let mut domains = HashSet::new();
     let mut hosts = HashMap::new();
@@ -312,10 +408,10 @@ fn build_tunnel_classification(
     let mut tunnel_sites: HashMap<&str, Option<String>> = HashMap::new();
     for (domain, site) in domain {
         let tun = tunnel_sites.entry(site.name.as_str()).or_insert_with(|| {
-            match crate::parse::parse_backend(&site.backend) {
-                Ok((tun, _)) if !tun.is_empty() => Some(tun),
-                _ => None,
-            }
+            backends
+                .get(&site.name)
+                .filter(|backend| !backend.tun_name.is_empty())
+                .map(|backend| backend.tun_name.to_string())
         });
         if let Some(tun) = tun {
             domains.insert(domain.clone());
@@ -359,26 +455,30 @@ fn build_provider_configs(
 /// Build the `tunIndex` map: tun_name → list of domains that route
 /// through that tun.
 ///
-/// Each site's `backend` field is parsed; if it has a `tun_name:`
-/// prefix, the site's domains are appended to that tun's bucket.
+/// Each site's backend names the tunnel it is reached through; if it
+/// has one, the site's domains are appended to that tun's bucket.
 /// Sites with a direct (no-prefix) backend contribute nothing.
 ///
-/// **Strict equality** — `parse_backend` returns a single tun_name,
-/// not a prefix. This is critical: `tun_name=home` must NOT match
-/// site `homestay:...` (the kind of false-positive `HasPrefix` would
+/// **Strict equality** — the backend carries a single tun_name, not a
+/// prefix. This is critical: `tun_name=home` must NOT match site
+/// `homestay:...` (the kind of false-positive `HasPrefix` would
 /// produce).
-fn rebuild_tun_index(sites: &[SiteWithDomains]) -> HashMap<String, Vec<Arc<Domain>>> {
+fn rebuild_tun_index(
+    sites: &[SiteWithDomains],
+    backends: &HashMap<String, Arc<SiteBackend>>,
+) -> HashMap<String, Vec<Arc<Domain>>> {
     let mut idx: HashMap<String, Vec<Arc<Domain>>> = HashMap::new();
     for swd in sites {
-        let (tun_name, _) = match crate::parse::parse_backend(&swd.site.backend) {
-            Ok(v) => v,
-            Err(_) => continue, // invalid backend → skip (fail-fast at startup)
+        let Some(backend) = backends.get(&swd.site.name) else {
+            continue; // invalid backend → skip (fail-fast at startup)
         };
-        if tun_name.is_empty() {
+        if backend.tun_name.is_empty() {
             continue; // direct path, not in tunIndex
         }
         for d in &swd.domains {
-            idx.entry(tun_name.clone()).or_default().push(d.clone());
+            idx.entry(backend.tun_name.to_string())
+                .or_default()
+                .push(d.clone());
         }
     }
     idx
@@ -430,7 +530,7 @@ pub fn site_of_host<'a>(
     let normalized = normalize_host(host);
 
     // 1. exact match
-    if let Some(site) = domain.get(&normalized) {
+    if let Some(site) = domain.get(&*normalized) {
         return Some(site);
     }
 
@@ -438,7 +538,13 @@ pub fn site_of_host<'a>(
     //    Iteration 1: strip first label, prepend `*`.
     //    Iteration 2: strip first label of *that*, prepend `*`.
     //    ... until no more dots.
-    wildcard_candidates(&normalized).find_map(|candidate| domain.get(&candidate))
+    let mut candidates = WildcardCandidates::new(&normalized);
+    while let Some(candidate) = candidates.next_candidate() {
+        if let Some(site) = domain.get(candidate) {
+            return Some(site);
+        }
+    }
+    None
 }
 
 /// The wildcard candidates for a normalized host, longest suffix first.
@@ -448,13 +554,83 @@ pub fn site_of_host<'a>(
 /// Shared by [`site_of_host`] and [`host_matches_domains`] so the two
 /// cannot drift: the map lookup and the plain-list lookup must agree
 /// on what "this host belongs to that domain" means.
-fn wildcard_candidates(normalized: &str) -> impl Iterator<Item = String> + '_ {
-    let mut rest: &str = normalized;
-    std::iter::from_fn(move || {
-        let dot = rest.find('.')?;
-        rest = &rest[dot + 1..];
-        Some(format!("*.{rest}"))
-    })
+///
+/// The candidates are written into **one buffer** the walk owns: the
+/// request path asks for the same host on every request, and a
+/// `String` per candidate was an allocation per label of the host
+/// (issue #338). The buffer is reused for the next candidate, so the
+/// whole walk allocates at most once.
+struct WildcardCandidates<'a> {
+    /// The suffix that is still to be walked.
+    rest: &'a str,
+    /// The buffer the candidates are written into.
+    buf: String,
+    /// Whether a candidate whose suffix carries no dot is refused.
+    ///
+    /// The routing table's walk has no such guard; the TLS
+    /// classification's walk does — see
+    /// [`WildcardCandidates::guarded`].
+    guard_tld: bool,
+}
+
+impl<'a> WildcardCandidates<'a> {
+    /// The candidates of `normalized`, longest suffix first.
+    fn new(normalized: &'a str) -> Self {
+        Self {
+            rest: normalized,
+            // The buffer is sized for the **longest** candidate — the
+            // first one — so the walk never grows it: one allocation
+            // for the whole walk (issue #338).
+            buf: String::with_capacity(normalized.len() + 2),
+            guard_tld: false,
+        }
+    }
+
+    /// The candidates of `normalized` that refuse a bare-TLD suffix.
+    ///
+    /// `foo.bar.example.com` → `*.bar.example.com`, `*.example.com` —
+    /// and then nothing: `*.com` is not a candidate, because a
+    /// wildcard over a bare TLD is meaningless (RFC 6125) and an entry
+    /// `*.com` would otherwise match every `foo.com` host.
+    ///
+    /// This is the walk the TLS ALPN callback uses, and it is shared by
+    /// [`host_matches_set`] and [`host_lookup_tun`] so the
+    /// classification and the tun resolution cannot drift apart. The
+    /// routing table's own walk ([`WildcardCandidates::new`])
+    /// deliberately differs: it has no TLD guard, and the difference is
+    /// documented in `docs/design/routing-and-index.md`.
+    fn guarded(normalized: &'a str) -> Self {
+        Self {
+            rest: normalized,
+            buf: String::with_capacity(normalized.len() + 2),
+            guard_tld: true,
+        }
+    }
+
+    /// The next candidate, or `None` when the walk is done.
+    ///
+    /// The candidate borrows the buffer, so it stays valid until the
+    /// next call — the caller looks it up before asking for the next
+    /// one.
+    fn next_candidate(&mut self) -> Option<&str> {
+        let current = self.rest;
+        let dot = current.find('.')?;
+        let rest = &current[dot + 1..];
+        self.rest = rest;
+        if self.guard_tld && !rest.contains('.') {
+            // rest must contain a dot to be a valid wildcard suffix
+            // (*.com is meaningless — wildcard certs don't cover TLDs).
+            // Without this break, a "*.com" entry would match
+            // "foo.com" and silently flip it to tunnel classification,
+            // tripping the h2+yamux bug (issue #66).
+            return None;
+        }
+        self.buf.clear();
+        self.buf.push('*');
+        self.buf.push('.');
+        self.buf.push_str(rest);
+        Some(self.buf.as_str())
+    }
 }
 
 /// Does `host` match one of the given domain literals?
@@ -473,11 +649,17 @@ fn wildcard_candidates(normalized: &str) -> impl Iterator<Item = String> + '_ {
 pub fn host_matches_domains(domains: &[String], host: &str) -> bool {
     let normalized = normalize_host(host);
 
-    if domains.contains(&normalized) {
+    if domains.iter().any(|domain| domain == &*normalized) {
         return true;
     }
 
-    wildcard_candidates(&normalized).any(|candidate| domains.contains(&candidate))
+    let mut candidates = WildcardCandidates::new(&normalized);
+    while let Some(candidate) = candidates.next_candidate() {
+        if domains.iter().any(|domain| domain == candidate) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Check whether a host matches any entry in `set`, with the same
@@ -501,11 +683,17 @@ pub fn host_matches_domains(domains: &[String], host: &str) -> bool {
 pub fn host_matches_set(set: &std::collections::HashSet<String>, host: &str) -> bool {
     let domain = normalize_host(host);
 
-    if set.contains(&domain) {
+    if set.contains(&*domain) {
         return true;
     }
 
-    guarded_wildcard_candidates(&domain).any(|candidate| set.contains(&candidate))
+    let mut candidates = WildcardCandidates::guarded(&domain);
+    while let Some(candidate) = candidates.next_candidate() {
+        if set.contains(candidate) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Resolve the tunnel node that serves `host`.
@@ -526,44 +714,17 @@ pub fn host_matches_set(set: &std::collections::HashSet<String>, host: &str) -> 
 pub fn host_lookup_tun<'a>(map: &'a HashMap<String, String>, host: &str) -> Option<&'a str> {
     let domain = normalize_host(host);
 
-    if let Some(tun) = map.get(&domain) {
+    if let Some(tun) = map.get(&*domain) {
         return Some(tun);
     }
 
-    guarded_wildcard_candidates(&domain)
-        .find_map(|candidate| map.get(&candidate))
-        .map(|tun| tun.as_str())
-}
-
-/// The wildcard candidates for a normalized host, longest suffix first,
-/// **stopping before a bare TLD**.
-///
-/// `foo.bar.example.com` → `*.bar.example.com`, `*.example.com` — and
-/// then nothing: `*.com` is not a candidate, because a wildcard over a
-/// bare TLD is meaningless (RFC 6125) and an entry `*.com` would
-/// otherwise match every `foo.com` host.
-///
-/// This is the walk the TLS ALPN callback uses, and it is shared by
-/// [`host_matches_set`] and [`host_lookup_tun`] so the classification
-/// and the tun resolution cannot drift apart. The routing table's own
-/// walk ([`wildcard_candidates`]) deliberately differs: it has no
-/// TLD guard, and the difference is documented in
-/// `docs/design/routing-and-index.md`.
-fn guarded_wildcard_candidates(normalized: &str) -> impl Iterator<Item = String> + '_ {
-    let mut rest: &str = normalized;
-    std::iter::from_fn(move || {
-        let dot = rest.find('.')?;
-        rest = &rest[dot + 1..];
-        // rest must contain a dot to be a valid wildcard suffix
-        // (*.com is meaningless — wildcard certs don't cover TLDs).
-        // Without this break, a "*.com" entry would match
-        // "foo.com" and silently flip it to tunnel classification,
-        // tripping the h2+yamux bug (issue #66).
-        if !rest.contains('.') {
-            return None;
+    let mut candidates = WildcardCandidates::guarded(&domain);
+    while let Some(candidate) = candidates.next_candidate() {
+        if let Some(tun) = map.get(candidate) {
+            return Some(tun.as_str());
         }
-        Some(format!("*.{rest}"))
-    })
+    }
+    None
 }
 
 #[cfg(test)]

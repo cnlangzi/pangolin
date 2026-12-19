@@ -888,16 +888,16 @@ fn domain_has_wildcard_san() {
 
 #[test]
 fn push_access_log_zero_capacity_does_not_panic_or_block() {
-    // access_log_capacity=0 must not panic (broadcast channel
-    // uses max(1, …) internally) and must not block. We just
+    // access_log_capacity=0 must not panic (the channel uses
+    // max(1, …) internally) and must not block. We just
     // exercise the API; the test passing is the proof.
     let cfg = make_log_config(10, 0);
     // We can construct an App-equivalent path by manually
-    // building the broadcast + buffer. The cap=0 broadcast
+    // building the channel + buffer. The cap=0 channel
     // variant in App::new uses max(1) to avoid the
     // `Sender::new(0)` trap, but the ring buffer is what
     // matters here for the "no panic" assertion.
-    let (tx, _rx) = broadcast::channel::<Arc<AccessLogEntry>>(1);
+    let tx = LogBroadcast::new(1);
     let buf = AccessLogBuffer::new(cfg.log.access_log_recent);
     // Mirror App::push_access_log.
     buf.push(Arc::new(make_entry("GET", "/a", 200)));
@@ -952,6 +952,65 @@ fn push_access_log_zero_subscribers_completes_ok() {
     assert_eq!(snap.len(), 10);
     assert_eq!(snap[0].path, "/p0");
     assert_eq!(snap[9].path, "/p9");
+}
+
+/// With nobody listening, the request path must not touch the
+/// broadcast channel's lock at all (issue #335, R1).
+///
+/// `tokio::sync::broadcast::Sender::send` takes the channel's tail
+/// lock *before* it looks at the receiver count, so a gateway with
+/// no admin page open used to pay for a cross-core lock acquisition
+/// on every request. The channel wrapper keeps its own subscriber
+/// count and skips the send — the count of "sends that reached the
+/// channel" is what this test pins.
+#[test]
+fn access_log_push_skips_broadcast_without_subscribers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pangolin.db");
+    let cfg = make_log_config(50, 16);
+    let cert_mgr = CertManager::default();
+    let app = App::new(&db_path, cfg, cert_mgr).unwrap();
+
+    assert_eq!(app.access_log_tx.subscribers(), 0);
+
+    for i in 0..10 {
+        app.push_access_log(make_entry("GET", &format!("/p{i}"), 200));
+    }
+
+    assert_eq!(
+        app.access_log_tx.send_attempts(),
+        0,
+        "no push may reach the broadcast channel while nobody \
+         listens — the channel's lock is the cost the request path \
+         no longer pays"
+    );
+    // The ring buffer still received every entry: the skip is about
+    // the live stream, not about the log itself.
+    assert_eq!(app.recent_access_log().len(), 10);
+}
+
+/// The other side of the same coin: with a subscriber, the channel
+/// **is** used. Without this the skip above could be implemented by
+/// never sending at all.
+#[test]
+fn access_log_push_reaches_the_channel_with_a_subscriber() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pangolin.db");
+    let cfg = make_log_config(50, 16);
+    let cert_mgr = CertManager::default();
+    let app = App::new(&db_path, cfg, cert_mgr).unwrap();
+
+    let _sub = app.access_log_tx.subscribe();
+    assert_eq!(app.access_log_tx.subscribers(), 1);
+
+    app.push_access_log(make_entry("GET", "/live", 200));
+
+    assert_eq!(
+        app.access_log_tx.send_attempts(),
+        1,
+        "a subscriber must receive the entry — the skip is only for \
+         the nobody-listening case"
+    );
 }
 
 #[test]
@@ -1100,6 +1159,58 @@ fn push_access_log_googlebot_routes_to_bot_sinks() {
 
     // 4) Generic access log ALSO received it (both paths run).
     assert_eq!(app.recent_access_log().len(), 1);
+}
+
+/// The bot fan-out **shares** one entry: the ring buffer, the writer
+/// queue and the live channel carry the very same allocation
+/// (issue #335, R3).
+///
+/// Copies would be equal in every field, so only the allocation's
+/// identity tells the two designs apart — hence `Arc::ptr_eq`
+/// rather than a field comparison.
+#[test]
+fn bot_log_entry_is_shared_across_the_fan_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pangolin.db");
+    let cfg = make_log_config(50, 16);
+    let cert_mgr = CertManager::default();
+    let app = App::new(&db_path, cfg, cert_mgr).unwrap();
+    seed_googlebot_cidr(&app);
+
+    let mut bot_rx = app.bot_log_tx.subscribe();
+
+    let ua = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+    app.push_access_log(make_bot_entry(ua, "/sitemap.xml"));
+
+    // 1) The ring buffer's entry.
+    let snap = app.recent_bot_log();
+    assert_eq!(snap.len(), 1);
+
+    // 2) The writer queue's entry — the same allocation.
+    let writer = app
+        .bot_writer
+        .as_ref()
+        .expect("the bot writer is always on");
+    let queued = writer.queued();
+    assert_eq!(queued.len(), 1);
+    assert!(
+        Arc::ptr_eq(&snap[0], &queued[0]),
+        "the ring buffer and the writer queue must carry the same \
+         entry, not two copies of it"
+    );
+
+    // 3) The live channel's entry — the same allocation again.
+    let delivered = tokio_test_block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(1), bot_rx.recv())
+            .await
+            .expect("bot recv timed out")
+            .expect("bot broadcast channel closed unexpectedly")
+    });
+    assert!(
+        Arc::ptr_eq(&snap[0], &delivered),
+        "the ring buffer and the broadcast must carry the same entry, \
+         not two copies of it"
+    );
 }
 
 /// The bot row carries the request's `Referer` header — the same
@@ -1593,7 +1704,7 @@ async fn bot_writer_keeps_writing_after_a_restart() {
         },
     )
     .expect("a bot entry");
-    writer.enqueue(entry);
+    writer.enqueue(Arc::new(entry));
 
     let today = chrono::Utc::now().date_naive();
     let path = crate::bot_log::file_path_for(dir.path(), today);
@@ -1668,6 +1779,56 @@ fn push_referer_log_routes_to_every_referer_sink() {
     // 4) The bot channel is untouched — the two side-channels are
     //    independent.
     assert!(app.recent_bot_log().is_empty());
+}
+
+/// The referer fan-out **shares** one entry: the ring buffer, the
+/// writer queue and the live channel carry the very same allocation
+/// (issue #335, R3).
+///
+/// Copies would be equal in every field, so only the allocation's
+/// identity tells the two designs apart — hence `Arc::ptr_eq`
+/// rather than a field comparison.
+#[test]
+fn referer_log_entry_is_shared_across_the_fan_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pangolin.db");
+    let mut cfg = make_log_config(50, 16);
+    cfg.log.referer.dir = dir.path().to_path_buf();
+    let app = App::new(&db_path, cfg, CertManager::default()).unwrap();
+
+    let mut rx = app.referer_log_tx.subscribe();
+    let entry = make_entry("GET", "/landing", 200);
+    app.push_referer_log(&entry, &referer_hit("news.example.org"));
+
+    // 1) The ring buffer's entry.
+    let snap = app.recent_referer_log();
+    assert_eq!(snap.len(), 1);
+
+    // 2) The writer queue's entry — the same allocation.
+    let writer = app
+        .referer_writer
+        .as_ref()
+        .expect("the referer writer is always on");
+    let queued = writer.queued();
+    assert_eq!(queued.len(), 1);
+    assert!(
+        Arc::ptr_eq(&snap[0], &queued[0]),
+        "the ring buffer and the writer queue must carry the same \
+         entry, not two copies of it"
+    );
+
+    // 3) The live channel's entry — the same allocation again.
+    let delivered = tokio_test_block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("referer recv timed out")
+            .expect("referer broadcast channel closed unexpectedly")
+    });
+    assert!(
+        Arc::ptr_eq(&snap[0], &delivered),
+        "the ring buffer and the broadcast must carry the same entry, \
+         not two copies of it"
+    );
 }
 
 /// The retired `log.referer.enabled: false` must not silence the

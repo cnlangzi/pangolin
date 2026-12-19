@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use pangolin_tun::{TransportKind, TunnelTransport};
 use rusqlite::Connection;
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::bot::{BotIdentity, verify_bot};
@@ -19,6 +19,7 @@ use crate::bot_stats::BotStats;
 use crate::cache::CacheAdmin;
 use crate::dashboard::DashboardStatus;
 use crate::index::TunnelClassification;
+use crate::log_broadcast::LogBroadcast;
 use crate::provider::{GlobalProviderConfig, GuardRejectionCounter, ProviderKey, ProviderRanges};
 use crate::ratelimit::RateLimiter;
 use crate::referer::RefererHit;
@@ -435,7 +436,11 @@ pub struct App {
     /// built once per request and shared with the ring buffer and
     /// with every subscriber, instead of being copied once per
     /// delivery (issue #224).
-    pub access_log_tx: broadcast::Sender<Arc<AccessLogEntry>>,
+    ///
+    /// It is a [`LogBroadcast`] rather than a bare
+    /// `broadcast::Sender` (issue #335): while nobody listens, the
+    /// request path does not take the channel's lock at all.
+    pub access_log_tx: LogBroadcast<Arc<AccessLogEntry>>,
     /// Bounded ring buffer of recent access log entries (issue #73).
     /// Late-joining SSE subscribers get a snapshot of this buffer
     /// replayed as the first N `data:` frames before any live
@@ -465,7 +470,13 @@ pub struct App {
     /// All four writes are synchronous on the request hot path
     /// (no `await`); the actual disk write happens in the
     /// background `BotLogWriter::run` task.
-    pub bot_log_tx: broadcast::Sender<BotLogEntry>,
+    ///
+    /// The channel carries an `Arc<BotLogEntry>` (issue #335): the
+    /// ring buffer, the statistics, the writer queue and every
+    /// subscriber share one allocation instead of one copy each.
+    /// It is a [`LogBroadcast`], so the request path does not take
+    /// the channel's lock while nobody listens.
+    pub bot_log_tx: LogBroadcast<Arc<BotLogEntry>>,
     /// In-memory ring buffer for bot entries (default 200).
     pub bot_log_recent: Arc<BotLogBuffer>,
     /// Per-(bot, host) hit counters.
@@ -548,7 +559,13 @@ pub struct App {
     /// All four writes are synchronous on the request hot path
     /// (no `await`); the actual disk write happens in the
     /// background `RefererLogWriter::run` task.
-    pub referer_log_tx: broadcast::Sender<RefererLogEntry>,
+    ///
+    /// The channel carries an `Arc<RefererLogEntry>` (issue #335):
+    /// the ring buffer, the statistics, the writer queue and every
+    /// subscriber share one allocation instead of one copy each.
+    /// It is a [`LogBroadcast`], so the request path does not take
+    /// the channel's lock while nobody listens.
+    pub referer_log_tx: LogBroadcast<Arc<RefererLogEntry>>,
     /// In-memory ring buffer for referral rows (default 200).
     pub referer_log_recent: Arc<RefererLogBuffer>,
     /// Per-(referer_host, host) hit counters.
@@ -598,7 +615,12 @@ pub struct App {
     /// restart. The write is synchronous (no `await`) and can never
     /// fail a request — a side channel does not take part in the
     /// forwarding decision (AGENTS.md invariant 5).
-    pub tun_log_tx: broadcast::Sender<Arc<TunLogEntry>>,
+    ///
+    /// The channel carries an `Arc<TunLogEntry>` — one allocation,
+    /// shared by the ring buffer and every subscriber — and it is a
+    /// [`LogBroadcast`], so the request path does not take the
+    /// channel's lock while nobody listens (issue #335).
+    pub tun_log_tx: LogBroadcast<Arc<TunLogEntry>>,
     /// In-memory ring buffer for tun entries (default 200).
     pub tun_log_recent: Arc<TunLogBuffer>,
     /// In-memory traffic stats (no persistence). Hot path is
@@ -766,16 +788,18 @@ impl App {
         // here and maintained by the CRUD hooks (`relink_for_*`).
         let cert_links = CertLinkCache::load_from_db(&conn)?;
 
-        // Access log live channel (issue #73). tokio::sync::broadcast
-        // already deduplicates per-subscriber but we still need to
-        // set a real capacity here so the channel has somewhere to
-        // queue messages — the `Sender::new(0)` form returns the
-        // unit value and panics if `recv()` is ever called. We use
-        // `max(1, …)` so a misconfigured `access_log_capacity: 0`
-        // doesn't crash the binary at startup.
-        let access_log_capacity = config.log.access_log_capacity.max(1);
+        // Access log live channel (issue #73). The channel needs a
+        // real capacity so it has somewhere to queue messages — the
+        // `Sender::new(0)` form panics if `recv()` is ever called.
+        // `LogBroadcast::new` raises a capacity of 0 to 1, so a
+        // misconfigured `access_log_capacity: 0` doesn't crash the
+        // binary at startup.
+        //
+        // The channel is a [`LogBroadcast`] (issue #335): it keeps a
+        // count of its own, so the request path does not take the
+        // channel's lock while nobody is listening.
         let access_log_recent_capacity = config.log.access_log_recent;
-        let (access_log_tx, _initial_rx) = broadcast::channel(access_log_capacity);
+        let access_log_tx = LogBroadcast::new(config.log.access_log_capacity);
 
         // Bot log side-channel (searchenginebots stage-1).
         //
@@ -798,7 +822,7 @@ impl App {
         // tokio runtime (production: inside `block_on_host` in
         // `main.rs`).
         let bot_cfg = &config.log.bot;
-        let (bot_log_tx, _initial_bot_rx) = broadcast::channel(bot_cfg.capacity.max(1));
+        let bot_log_tx = LogBroadcast::new(bot_cfg.capacity);
         let bot_log_recent = Arc::new(BotLogBuffer::new(bot_cfg.recent));
         let bot_stats = BotStats::new();
         let refresh = if bot_cfg.refresh_interval_secs == 0 {
@@ -846,7 +870,7 @@ impl App {
         // the ring buffer, the counters and the writer all exist
         // whatever the configuration says.
         let referer_cfg = &config.log.referer;
-        let (referer_log_tx, _initial_referer_rx) = broadcast::channel(referer_cfg.capacity.max(1));
+        let referer_log_tx = LogBroadcast::new(referer_cfg.capacity);
         let referer_log_recent = Arc::new(RefererLogBuffer::new(referer_cfg.recent));
         let referer_stats = RefererStats::new();
         let referer_writer = Some(RefererLogWriter::new(referer_cfg.dir.clone()));
@@ -856,12 +880,11 @@ impl App {
         // writer and no directory: the rows live in the ring buffer
         // and on the channel, and they are gone on restart.
         //
-        // `max(1)` for the same reason the access log uses it: a
-        // `capacity: 0` would make `broadcast::channel` panic at
+        // A `capacity: 0` would make `broadcast::channel` panic at
         // startup, and a typo in the configuration must not take the
-        // gateway down.
+        // gateway down — `LogBroadcast::new` raises it to 1.
         let tun_cfg = &config.log.tun;
-        let (tun_log_tx, _initial_tun_rx) = broadcast::channel(tun_cfg.capacity.max(1));
+        let tun_log_tx = LogBroadcast::new(tun_cfg.capacity);
         let tun_log_recent = Arc::new(TunLogBuffer::new(tun_cfg.recent));
 
         let traffic_enabled = config.log.traffic.enabled;
@@ -1396,6 +1419,10 @@ impl App {
         // 2) live broadcast. Errors are *expected* (zero subscribers)
         //    so we discard the Result. A Lagged subscriber is the
         //    SSE endpoint's responsibility to surface.
+        //
+        //    With nobody listening the channel is not touched at all
+        //    (issue #335) — the wrapper knows the subscriber count
+        //    without taking the channel's lock.
         let _ = self.access_log_tx.send(entry.clone());
 
         // 3) Bot side-channel. The writer is always present (the bot
@@ -1412,6 +1439,10 @@ impl App {
             return;
         };
 
+        // One allocation for the whole fan-out (issue #335): the ring
+        // buffer, the statistics, the writer queue and the channel
+        // share the same entry instead of one copy each.
+        let bot_entry = Arc::new(bot_entry);
         self.bot_log_recent.push(bot_entry.clone());
         self.bot_stats.record(&bot_entry);
         writer.enqueue(bot_entry.clone());
@@ -1479,6 +1510,10 @@ impl App {
         };
         let referer_entry = RefererLogEntry::from_access_log(entry, hit);
 
+        // One allocation for the whole fan-out (issue #335): the ring
+        // buffer, the statistics, the writer queue and the channel
+        // share the same entry instead of one copy each.
+        let referer_entry = Arc::new(referer_entry);
         self.referer_log_recent.push(referer_entry.clone());
         self.referer_stats.record(&referer_entry);
         writer.enqueue(referer_entry.clone());
@@ -1488,7 +1523,10 @@ impl App {
     /// Snapshot the referer log ring buffer in chronological order
     /// (oldest first). Used by `/api/logs/referers/stream` to replay
     /// entries on connect. Empty Vec when `referer.recent: 0`.
-    pub fn recent_referer_log(&self) -> Vec<RefererLogEntry> {
+    ///
+    /// The entries are shared (`Arc`), so the snapshot is a set of
+    /// reference-count bumps, not copies (issue #335).
+    pub fn recent_referer_log(&self) -> Vec<Arc<RefererLogEntry>> {
         self.referer_log_recent.snapshot()
     }
 
@@ -1501,7 +1539,8 @@ impl App {
     /// The whole fan-out is synchronous — no `await` on the request
     /// hot path — and it cannot fail: the broadcast's `Err` only
     /// means "nobody is listening", which is the normal case for a
-    /// gateway whose operator has no page open.
+    /// gateway whose operator has no page open. With nobody
+    /// listening the channel is not touched at all (issue #335).
     pub fn push_tun_log(&self, entry: TunLogEntry) {
         let entry = Arc::new(entry);
         self.tun_log_recent.push(entry.clone());
@@ -1632,7 +1671,10 @@ impl App {
     /// (oldest first). Used by `/api/logs/bots/stream` (stage-2)
     /// to replay entries on connect. Empty Vec when the bot log
     /// is disabled or `bot.recent: 0`.
-    pub fn recent_bot_log(&self) -> Vec<BotLogEntry> {
+    ///
+    /// The entries are shared (`Arc`), so the snapshot is a set of
+    /// reference-count bumps, not copies (issue #335).
+    pub fn recent_bot_log(&self) -> Vec<Arc<BotLogEntry>> {
         self.bot_log_recent.snapshot()
     }
 

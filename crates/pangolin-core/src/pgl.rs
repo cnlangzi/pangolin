@@ -27,6 +27,7 @@
 //!
 //! See `docs/design/gateway-headers.md` for the full contract.
 
+use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 
 use knownbots::Validator;
@@ -61,8 +62,14 @@ pub const PGL_HEADER_NAMES: [&str; 4] = [
 ];
 
 /// The computed values of the four gateway headers.
+///
+/// The country and the region are **borrowed** from the request
+/// headers they were read out of: the request path holds them already,
+/// and copying them per request was an allocation per value
+/// (issue #338). The client IP is the one value that has to be built
+/// — an address has no borrowed form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PglHeaders {
+pub struct PglHeaders<'a> {
     /// The registry id of the knownbots-**verified** crawler
     /// (`googlebot`, `gptbot`, …); `None` when the request did not
     /// come from one.
@@ -77,12 +84,12 @@ pub struct PglHeaders {
     /// The authoritative client IP; `None` when there is none.
     pub client_ip: Option<IpAddr>,
     /// Country code; `None` when unknown.
-    pub country: Option<String>,
+    pub country: Option<&'a str>,
     /// Region code; `None` when unknown.
-    pub region: Option<String>,
+    pub region: Option<&'a str>,
 }
 
-impl PglHeaders {
+impl<'a> PglHeaders<'a> {
     /// The `P-Known-Bot` value: the verified bot's registry id, or an
     /// empty string when there is no verified bot.
     ///
@@ -99,23 +106,28 @@ impl PglHeaders {
 
     /// The `P-Client-Country` value: the country code, empty when
     /// unknown.
-    pub fn country_value(&self) -> String {
-        self.country.clone().unwrap_or_default()
+    pub fn country_value(&self) -> &'a str {
+        self.country.unwrap_or("")
     }
 
     /// The `P-Client-Region` value: the region code, empty when
     /// unknown.
-    pub fn region_value(&self) -> String {
-        self.region.clone().unwrap_or_default()
+    pub fn region_value(&self) -> &'a str {
+        self.region.unwrap_or("")
     }
 
     /// The four `(name, value)` pairs, in the canonical order.
-    pub fn to_pairs(&self) -> Vec<(&'static str, String)> {
-        vec![
-            (HEADER_KNOWN_BOT, self.known_bot_value().to_string()),
-            (HEADER_CLIENT_IP, self.client_ip_value()),
-            (HEADER_CLIENT_COUNTRY, self.country_value()),
-            (HEADER_CLIENT_REGION, self.region_value()),
+    ///
+    /// The pairs are a **fixed-size array**: the four headers are
+    /// always the same four, and a `Vec` of them was an allocation on
+    /// every request (issue #338). Only the client IP is owned — the
+    /// other three values are borrowed from the request.
+    pub fn to_pairs(&self) -> [(&'static str, Cow<'_, str>); 4] {
+        [
+            (HEADER_KNOWN_BOT, Cow::Borrowed(self.known_bot_value())),
+            (HEADER_CLIENT_IP, Cow::Owned(self.client_ip_value())),
+            (HEADER_CLIENT_COUNTRY, Cow::Borrowed(self.country_value())),
+            (HEADER_CLIENT_REGION, Cow::Borrowed(self.region_value())),
         ]
     }
 }
@@ -138,15 +150,15 @@ impl PglHeaders {
 /// served** — the site's own setting when it has one, the global
 /// default otherwise. The header names therefore always come from
 /// the same provider whose published ranges the origin guard uses.
-pub fn resolve_headers<F>(
+pub fn resolve_headers<'a, F>(
     provider_cfg: &SiteProviderConfig,
     peer: Option<SocketAddr>,
     get_header: F,
     user_agent: Option<&str>,
     verifier: Option<&Validator>,
-) -> PglHeaders
+) -> PglHeaders<'a>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<&'a str>,
 {
     let client_ip = resolve_authoritative(provider_cfg, peer, &get_header);
     let bot = match (verifier, user_agent, client_ip) {
@@ -244,21 +256,21 @@ impl Default for FirstLevelHeaders<'_> {
 /// (issue #253): the lookup is a scan over at most
 /// [`MAX_FIRST_LEVEL_HEADERS`] entries, so the request path allocates
 /// neither a map nor a name list.
-pub fn resolve_headers_from_snapshot(
+pub fn resolve_headers_from_snapshot<'a>(
     provider_cfg: &SiteProviderConfig,
     peer: Option<SocketAddr>,
-    first_level: &FirstLevelHeaders<'_>,
+    first_level: &FirstLevelHeaders<'a>,
     user_agent: Option<&str>,
     verifier: Option<&Validator>,
-) -> PglHeaders {
-    let get = |name: &str| first_level.get(name).map(String::from);
+) -> PglHeaders<'a> {
+    let get = |name: &str| first_level.get(name);
     resolve_headers(provider_cfg, peer, get, user_agent, verifier)
 }
 
 /// The country code, or `None` when there is none.
-fn resolve_country<F>(provider_cfg: &SiteProviderConfig, get_header: &F) -> Option<String>
+fn resolve_country<'a, F>(provider_cfg: &SiteProviderConfig, get_header: &F) -> Option<&'a str>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<&'a str>,
 {
     match provider_cfg.provider {
         ProviderKey::Direct => None,
@@ -277,9 +289,9 @@ where
 ///
 /// Cloudflare exposes the region under two headers depending on the
 /// zone / plan; `CF-Region-Code` wins when both are present.
-fn resolve_region<F>(provider_cfg: &SiteProviderConfig, get_header: &F) -> Option<String>
+fn resolve_region<'a, F>(provider_cfg: &SiteProviderConfig, get_header: &F) -> Option<&'a str>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<&'a str>,
 {
     match provider_cfg.provider {
         ProviderKey::Direct => None,
@@ -301,16 +313,20 @@ where
 
 /// Read a header and return its trimmed value, or `None` when the
 /// header is absent or empty.
-fn header_value<F>(get_header: &F, name: &str) -> Option<String>
+///
+/// The value is a **slice** of the header's own bytes: the trimmed
+/// form of a value that needs no trimming is the value itself, and
+/// copying it was an allocation per request (issue #338).
+fn header_value<'a, F>(get_header: &F, name: &str) -> Option<&'a str>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<&'a str>,
 {
     let raw = get_header(name)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(trimmed)
     }
 }
 

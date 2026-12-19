@@ -964,23 +964,14 @@ fn sketch_estimate_grows_with_distinct_pages() {
 
 #[test]
 fn window_advance_releases_the_slots() {
-    let mut st = SiteState::new(&policy(1, 0), &BTreeSet::new());
-    let client = ip(203, 0, 113, 50);
-    assert_eq!(
-        st.check(
-            "site",
-            &SiteLimitConfig::default(),
-            client,
-            None,
-            None,
-            ClientGeo::default()
-        ),
-        LimitDecision::Allow
-    );
+    let mut st = LimiterState::new(&policy(1, 0));
     // Move the epoch start far into the past — the window elapsed.
     let now = Instant::now();
     st.req_epoch_start = now - Duration::from_secs(70);
-    st.advance_req_epoch(now, 60);
+    assert!(
+        st.advance_req_epoch(now, 60),
+        "the epoch must move on when the window elapsed"
+    );
     assert_eq!(st.req_epoch, 1);
 }
 
@@ -995,6 +986,7 @@ fn epoch_advance_is_o1() {
 
 #[test]
 fn log_throttle_logs_the_first_and_every_thousandth() {
+    assert!(!should_log(0));
     assert!(should_log(1));
     assert!(!should_log(2));
     assert!(!should_log(999));
@@ -1135,7 +1127,13 @@ fn the_reputation_verdict_reaches_the_snapshot() {
     ));
 
     // The proxy asks the library and records what it said.
-    limiter.record_badbot_verdict("site", client, BadbotVerdict::BotUserAgent);
+    limiter.record_rejection_details(
+        "site",
+        None,
+        client,
+        None,
+        Some(BadbotVerdict::BotUserAgent),
+    );
 
     let snap = limiter.snapshot_now();
     assert_eq!(snap.blocked.len(), 1, "the client must be remembered");
@@ -1160,7 +1158,13 @@ fn a_verdict_for_a_client_that_was_never_rejected_is_dropped() {
     use crate::reputation::BadbotVerdict;
 
     let (limiter, _cfg) = limiter_with(policy(1, 0));
-    limiter.record_badbot_verdict("site", ip(198, 51, 100, 31), BadbotVerdict::BadAddress);
+    limiter.record_rejection_details(
+        "site",
+        None,
+        ip(198, 51, 100, 31),
+        None,
+        Some(BadbotVerdict::BadAddress),
+    );
     let snap = limiter.snapshot_now();
     assert!(snap.blocked.is_empty(), "no row, no verdict");
     assert!(snap.top_over.is_empty());
@@ -1890,7 +1894,7 @@ fn the_user_agent_of_a_rejected_client_reaches_the_snapshot() {
     throttle(&limiter, &cfg, client);
 
     // The gateway records the header of the request it rejected.
-    limiter.record_user_agent("site", client, Some("scraper/1.0"));
+    limiter.record_rejection_details("site", None, client, Some("scraper/1.0"), None);
 
     let snap = limiter.snapshot_now();
     let over = snap
@@ -1912,7 +1916,13 @@ fn the_user_agent_of_a_rejected_client_reaches_the_snapshot() {
 #[test]
 fn a_user_agent_for_a_client_that_was_never_rejected_is_dropped() {
     let (limiter, _cfg) = limiter_with(policy(1, 0));
-    limiter.record_user_agent("site", ip(198, 51, 100, 61), Some("scraper/1.0"));
+    limiter.record_rejection_details(
+        "site",
+        None,
+        ip(198, 51, 100, 61),
+        Some("scraper/1.0"),
+        None,
+    );
     let snap = limiter.snapshot_now();
     assert!(snap.blocked.is_empty(), "no row, no user agent");
     assert!(snap.top_over.is_empty());
@@ -1926,11 +1936,11 @@ fn the_most_recent_user_agent_wins() {
     let client = ip(198, 51, 100, 62);
     throttle(&limiter, &cfg, client);
 
-    limiter.record_user_agent("site", client, Some("A"));
+    limiter.record_rejection_details("site", None, client, Some("A"), None);
     // A request without a user agent leaves the recorded one
     // alone.
-    limiter.record_user_agent("site", client, None);
-    limiter.record_user_agent("site", client, Some(""));
+    limiter.record_rejection_details("site", None, client, None, None);
+    limiter.record_rejection_details("site", None, client, Some(""), None);
     let snap = limiter.snapshot_now();
     assert_eq!(
         snap.blocked[0].user_agent.as_deref(),
@@ -1939,7 +1949,7 @@ fn the_most_recent_user_agent_wins() {
     );
 
     // A later request that carries one replaces it.
-    limiter.record_user_agent("site", client, Some("B"));
+    limiter.record_rejection_details("site", None, client, Some("B"), None);
     let snap = limiter.snapshot_now();
     assert_eq!(snap.blocked[0].user_agent.as_deref(), Some("B"));
 }
@@ -1953,7 +1963,7 @@ fn a_long_user_agent_is_truncated() {
     throttle(&limiter, &cfg, client);
 
     let long = "x".repeat(1000);
-    limiter.record_user_agent("site", client, Some(&long));
+    limiter.record_rejection_details("site", None, client, Some(&long), None);
     let snap = limiter.snapshot_now();
     let recorded = snap.blocked[0]
         .user_agent
@@ -1968,7 +1978,7 @@ fn a_long_user_agent_is_truncated() {
 
     // A user agent that fits is kept unchanged.
     let exact = "y".repeat(MAX_USER_AGENT_BYTES);
-    limiter.record_user_agent("site", client, Some(&exact));
+    limiter.record_rejection_details("site", None, client, Some(&exact), None);
     let snap = limiter.snapshot_now();
     assert_eq!(
         snap.blocked[0].user_agent.as_deref(),
@@ -2021,7 +2031,7 @@ fn the_merged_row_keeps_a_user_agent_a_later_rejection_did_not_carry() {
         ),
         LimitDecision::Throttled { .. }
     ));
-    limiter.record_user_agent("a", client, Some("scraper/1.0"));
+    limiter.record_rejection_details("a", None, client, Some("scraper/1.0"), None);
     // …and site "b" rejects the very same address.
     let cfg_b = &cfgs["b"];
     assert_eq!(
@@ -2046,7 +2056,7 @@ fn the_merged_row_keeps_a_user_agent_a_later_rejection_did_not_carry() {
         ),
         LimitDecision::Throttled { .. }
     ));
-    limiter.record_user_agent("b", client, None);
+    limiter.record_rejection_details("b", None, client, None, None);
 
     let snap = limiter.snapshot_now();
     let row = snap
@@ -2074,11 +2084,13 @@ fn nth_ip(second: u8, n: u32) -> IpAddr {
 }
 
 #[test]
-fn full_blocked_list_does_not_log_every_new_ip_rejection() {
-    // R1 (issue #329): once the list of blocked clients is full, the
-    // rejection of a client that is not in it must not produce a log
-    // line of its own — the site writes one summary line instead.
-    let mut state = SiteState::new(&policy(0, 0), &BTreeSet::new());
+fn the_rejected_client_list_full_logs_at_a_reduced_rate() {
+    // R1 (issue #329), R7 (issue #330): once the list of blocked
+    // clients is full, the rejection of a client that is not in it
+    // must not produce a log line of its own — the site writes one
+    // summary line instead, on the dropped-rejection counter's
+    // cadence.
+    let state = SiteRuntime::new(&policy(0, 0));
     for n in 0..MAX_BLOCKED_IPS as u32 {
         let outcome = state.record_rejection(
             nth_ip(0, n),
@@ -2091,7 +2103,7 @@ fn full_blocked_list_does_not_log_every_new_ip_rejection() {
             "the client fits in the list and must be remembered"
         );
     }
-    assert_eq!(state.blocked_ips.len(), MAX_BLOCKED_IPS);
+    assert_eq!(state.blocked.lock().len(), MAX_BLOCKED_IPS);
 
     // The list is full: every new client is rejected but not
     // remembered, and only the summary is logged — the first drop
@@ -2119,11 +2131,14 @@ fn full_blocked_list_does_not_log_every_new_ip_rejection() {
         "only the first and the LOG_EVERY-th dropped rejection are logged"
     );
     assert_eq!(
-        state.blocked_ips.len(),
+        state.blocked.lock().len(),
         MAX_BLOCKED_IPS,
         "the list must not grow past its cap"
     );
-    assert_eq!(state.blocked_dropped, LOG_EVERY);
+    assert_eq!(
+        state.counters.blocked_overflow.load(Ordering::Relaxed),
+        LOG_EVERY
+    );
 
     // The real caller: a blacklisted client is still **rejected**,
     // it is just not remembered — the rejection goes to the summary,
@@ -2135,12 +2150,12 @@ fn full_blocked_list_does_not_log_every_new_ip_rejection() {
         LimitDecision::Blocked
     );
     assert_eq!(
-        state.blocked_dropped,
+        state.counters.blocked_overflow.load(Ordering::Relaxed),
         LOG_EVERY + 1,
         "the rejection of an unremembered client is a drop"
     );
     assert_eq!(
-        state.blocked_ips.len(),
+        state.blocked.lock().len(),
         MAX_BLOCKED_IPS,
         "the client must not be remembered"
     );
@@ -2151,20 +2166,20 @@ fn blocked_ips_entries_age_out_after_the_ttl() {
     // R2 (issue #329): the list of blocked clients must not stay full
     // for the life of the process — an entry that has not been
     // refreshed for the TTL is forgotten.
-    let mut state = SiteState::new(&policy(0, 0), &BTreeSet::new());
+    let state = SiteRuntime::new(&policy(0, 0));
     state.record_rejection(
         ip(192, 0, 2, 5),
         /* rule_block */ true,
         ClientGeo::default(),
         None,
     );
-    assert_eq!(state.blocked_ips.len(), 1);
+    assert_eq!(state.blocked.lock().len(), 1);
 
     let now = Instant::now();
     // Not expired yet.
     state.sweep_expired_blocked_ips(now + Duration::from_secs(BLOCKED_IP_TTL.as_secs() - 1));
     assert_eq!(
-        state.blocked_ips.len(),
+        state.blocked.lock().len(),
         1,
         "a fresh entry must survive the sweep"
     );
@@ -2172,7 +2187,7 @@ fn blocked_ips_entries_age_out_after_the_ttl() {
     // Expired.
     state.sweep_expired_blocked_ips(now + Duration::from_secs(601));
     assert_eq!(
-        state.blocked_ips.len(),
+        state.blocked.lock().len(),
         0,
         "an entry past the TTL must be dropped"
     );
@@ -2196,7 +2211,7 @@ fn an_unremembered_client_is_not_logged_by_the_badbot_path() {
     // writes asks the limiter whether to log — a client the limiter
     // does not remember has no counter of its own and must not
     // produce a line.
-    let mut state = SiteState::new(&policy(0, 0), &BTreeSet::new());
+    let state = SiteRuntime::new(&policy(0, 0));
     for n in 0..MAX_BLOCKED_IPS as u32 {
         state.record_rejection(
             nth_ip(0, n),
@@ -2207,20 +2222,20 @@ fn an_unremembered_client_is_not_logged_by_the_badbot_path() {
     }
     // A client in the list: its first rejection is logged.
     assert!(
-        state.should_log_rejection(nth_ip(0, 0)),
+        state.record_rejection_details(nth_ip(0, 0), None, None),
         "the first rejection of a remembered client is logged"
     );
     // A client that is not in the list — the list is full: not
     // logged.
     assert!(
-        !state.should_log_rejection(nth_ip(1, 0)),
+        !state.record_rejection_details(nth_ip(1, 0), None, None),
         "a client the limiter does not remember must not be logged"
     );
 
     // An unknown site fails open: the line is written.
     let limiter = RateLimiter::new();
     assert!(
-        limiter.should_log_rejection("site", nth_ip(1, 0)),
+        limiter.record_rejection_details("site", None, nth_ip(1, 0), None, None),
         "a site the limiter does not know fails open"
     );
 }
@@ -2232,7 +2247,7 @@ fn the_dropped_counter_restarts_with_a_new_saturation_episode() {
     // operator without a line for the whole of a second episode —
     // its first drop would carry a lifetime count of 6 and the
     // cadence would not fire until 1000 (issue #329).
-    let mut state = SiteState::new(&policy(0, 0), &BTreeSet::new());
+    let state = SiteRuntime::new(&policy(0, 0));
     // The first episode: the list fills up, and a few clients do not
     // fit into it.
     for n in 0..MAX_BLOCKED_IPS as u32 {
@@ -2257,17 +2272,18 @@ fn the_dropped_counter_restarts_with_a_new_saturation_episode() {
             "the list is full: the client must not be remembered"
         );
     }
-    assert_eq!(state.blocked_dropped, 5);
+    assert_eq!(state.counters.blocked_overflow.load(Ordering::Relaxed), 5);
     assert!(
-        !should_log(state.blocked_dropped),
+        !should_log(state.counters.blocked_overflow.load(Ordering::Relaxed)),
         "the summary is throttled between the first and the LOG_EVERY-th drop"
     );
 
     // The list ages out: it has room again, so a new episode starts.
     state.sweep_expired_blocked_ips(Instant::now() + Duration::from_secs(601));
-    assert_eq!(state.blocked_ips.len(), 0);
+    assert_eq!(state.blocked.lock().len(), 0);
     assert_eq!(
-        state.blocked_dropped, 0,
+        state.counters.blocked_overflow.load(Ordering::Relaxed),
+        0,
         "the counter restarts with the episode"
     );
 
@@ -2302,21 +2318,19 @@ fn the_publisher_sweeps_the_expired_clients() {
     let (limiter, _cfg) = limiter_with(policy(0, 0));
     let client = ip(192, 0, 2, 9);
     {
-        let state = limiter
-            .sites
-            .read()
-            .get("site")
-            .cloned()
-            .expect("the site is known to the limiter");
-        let mut st = state.lock();
-        st.record_rejection(
+        let sites = limiter.sites.read();
+        let entry = sites.get("site").expect("the site is known to the limiter");
+        entry.runtime.record_rejection(
             client,
             /* rule_block */ true,
             ClientGeo::default(),
             None,
         );
         // Age the entry past the TTL, so the next sweep must take it.
-        st.blocked_ips
+        entry
+            .runtime
+            .blocked
+            .lock()
             .get_mut(&client)
             .expect("the client is remembered")
             .last_seen = Instant::now() - Duration::from_secs(BLOCKED_IP_TTL.as_secs() + 60);
@@ -2325,16 +2339,371 @@ fn the_publisher_sweeps_the_expired_clients() {
     // The publisher ticks once a second.
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        let state = limiter
-            .sites
-            .read()
-            .get("site")
-            .cloned()
-            .expect("the site is known to the limiter");
-        if state.lock().blocked_ips.is_empty() {
+        let sites = limiter.sites.read();
+        let entry = sites.get("site").expect("the site is known to the limiter");
+        if entry.runtime.blocked.lock().is_empty() {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("the publisher must sweep the expired clients");
+}
+
+// ─────────────────────────────────────────────────────────────────
+//  Issue #330 — the lock-free fast path
+// ─────────────────────────────────────────────────────────────────
+
+/// Evaluate one request while the site's hot lock is held.
+///
+/// Returns the decision, or `None` when the evaluation had to wait
+/// for the lock. The lock is released before the helper returns, so
+/// an evaluation that did block does not leak its thread.
+fn check_while_the_site_lock_is_held(
+    limiter: &Arc<RateLimiter>,
+    cfg: &SiteLimitConfig,
+    ip: IpAddr,
+    bot_name: Option<&str>,
+) -> Option<LimitDecision> {
+    let runtime = cfg.runtime().expect("the limiter reconciled the site");
+    let guard = runtime.limiter.lock();
+    let limiter = Arc::clone(limiter);
+    let cfg = cfg.clone();
+    // The thread outlives the call, so the borrowed bot name has to
+    // become an owned one.
+    let bot_name = bot_name.map(str::to_string);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let decision = limiter.check(
+            "site",
+            &cfg,
+            Some(ip),
+            bot_name.as_deref(),
+            Some("/"),
+            ClientGeo::default(),
+        );
+        let _ = tx.send(decision);
+    });
+    let decision = rx.recv_timeout(Duration::from_secs(5)).ok();
+    drop(guard);
+    let _ = handle.join();
+    decision
+}
+
+#[test]
+fn ratelimit_disabled_policy_skips_the_site_lock() {
+    // R1 (issue #330): a site whose limits are off must not make the
+    // request path wait for the site's lock — the site's traffic is
+    // the hot path of the gateway.
+    let mut p = policy(1, 0);
+    p.enabled = false;
+    let (limiter, cfg) = limiter_with(p);
+    let runtime = cfg.runtime().expect("the limiter reconciled the site");
+    let before = runtime.hot_lock_acquisitions();
+
+    let decision = check_while_the_site_lock_is_held(&limiter, &cfg, ip(198, 51, 100, 90), None)
+        .expect("the check must not wait for the site's lock");
+    assert_eq!(decision, LimitDecision::Allow);
+    assert_eq!(
+        runtime.hot_lock_acquisitions(),
+        before,
+        "a site whose limits are off must not take the site's lock at all"
+    );
+}
+
+#[test]
+fn a_whitelisted_client_skips_the_site_lock() {
+    // R2 (issue #330): a whitelisted client is exempt from every
+    // count and every limit — it must not queue behind the site's
+    // traffic either.
+    let mut cfg = config(policy(1, 0));
+    cfg.whitelist.insert("198.51.100.91/32").unwrap();
+    let limiter = RateLimiter::new();
+    let mut configs = HashMap::new();
+    configs.insert("site".to_string(), Arc::new(cfg.clone()));
+    limiter.reconfigure(&configs);
+    let runtime = cfg.runtime().expect("the limiter reconciled the site");
+    let before = runtime.hot_lock_acquisitions();
+
+    let decision = check_while_the_site_lock_is_held(&limiter, &cfg, ip(198, 51, 100, 91), None)
+        .expect("the check must not wait for the site's lock");
+    assert_eq!(decision, LimitDecision::Allow);
+    assert_eq!(
+        runtime.hot_lock_acquisitions(),
+        before,
+        "a whitelisted client must not take the site's lock at all"
+    );
+}
+
+#[test]
+fn a_verified_bot_skips_the_site_lock() {
+    // R2 (issue #330): a verified bot that the site does not limit is
+    // exempt — it must not queue behind the site's traffic either.
+    let (limiter, cfg) = limiter_with(policy(1, 0));
+    let runtime = cfg.runtime().expect("the limiter reconciled the site");
+    let before = runtime.hot_lock_acquisitions();
+
+    let decision =
+        check_while_the_site_lock_is_held(&limiter, &cfg, ip(198, 51, 100, 92), Some("googlebot"))
+            .expect("the check must not wait for the site's lock");
+    assert_eq!(decision, LimitDecision::Allow);
+    assert_eq!(
+        runtime.hot_lock_acquisitions(),
+        before,
+        "an exempt bot must not take the site's lock at all"
+    );
+}
+
+#[test]
+fn rejected_request_takes_site_lock_once() {
+    // R3 (issue #330): the rejected path must not walk the site's
+    // lock twice — the rings are behind the hot lock, the list of
+    // blocked clients behind the cold one, and the traffic of the
+    // site waits for the hot lock alone.
+    let (limiter, cfg) = limiter_with(policy(1, 0));
+    let runtime = cfg.runtime().expect("the limiter reconciled the site");
+    let client = ip(198, 51, 100, 93);
+
+    assert_eq!(
+        limiter.check(
+            "site",
+            &cfg,
+            Some(client),
+            None,
+            Some("/"),
+            ClientGeo::default()
+        ),
+        LimitDecision::Allow
+    );
+    let before = runtime.hot_lock_acquisitions();
+    assert!(
+        matches!(
+            limiter.check(
+                "site",
+                &cfg,
+                Some(client),
+                None,
+                Some("/"),
+                ClientGeo::default()
+            ),
+            LimitDecision::Throttled { .. }
+        ),
+        "the second request trips the limit"
+    );
+    assert_eq!(
+        runtime.hot_lock_acquisitions() - before,
+        1,
+        "the rejected path must take the site's lock once"
+    );
+}
+
+#[test]
+fn the_snapshot_takes_no_site_lock() {
+    // R4 (issue #330): the publisher thread must not take the hot
+    // lock of a site — the traffic of that site does not wait for
+    // the snapshot.
+    let (limiter, cfg) = limiter_with(policy(1, 0));
+    let runtime = cfg.runtime().expect("the limiter reconciled the site");
+    let client = ip(198, 51, 100, 94);
+    assert_eq!(
+        limiter.check(
+            "site",
+            &cfg,
+            Some(client),
+            None,
+            Some("/"),
+            ClientGeo::default()
+        ),
+        LimitDecision::Allow
+    );
+    let before = runtime.hot_lock_acquisitions();
+    let snap = limiter.snapshot_now();
+    assert_eq!(snap.sites.len(), 1);
+    assert_eq!(
+        runtime.hot_lock_acquisitions(),
+        before,
+        "the snapshot must not take the site's hot lock"
+    );
+}
+
+#[test]
+fn the_snapshot_counts_the_tracked_clients() {
+    // The "tracked clients" figure comes from a counter now, not
+    // from a walk over the request ring: a client that takes over a
+    // slot adds one, and the window that ends clears the counter.
+    let (limiter, cfg) = limiter_with(policy(10, 0));
+    let runtime = cfg.runtime().expect("the limiter reconciled the site");
+    for n in 0..3u8 {
+        assert_eq!(
+            limiter.check(
+                "site",
+                &cfg,
+                Some(ip(198, 51, 100, 100 + n)),
+                None,
+                Some("/"),
+                ClientGeo::default()
+            ),
+            LimitDecision::Allow
+        );
+    }
+    let snap = limiter.snapshot_now();
+    assert_eq!(
+        snap.sites[0].tracked_clients, 3,
+        "three clients, three slots"
+    );
+    assert_eq!(runtime.counters.tracked.load(Ordering::Relaxed), 3);
+    // The same client again: it holds a slot already, so the counter
+    // does not move.
+    assert_eq!(
+        limiter.check(
+            "site",
+            &cfg,
+            Some(ip(198, 51, 100, 100)),
+            None,
+            Some("/"),
+            ClientGeo::default()
+        ),
+        LimitDecision::Allow
+    );
+    let snap = limiter.snapshot_now();
+    assert_eq!(snap.sites[0].tracked_clients, 3);
+}
+
+#[test]
+fn the_window_turnover_clears_the_tracked_clients() {
+    // The counter of the tracked clients has two halves: a client
+    // that takes over a slot adds one, and the window that ends
+    // clears the counter — the slots it held are free again. Without
+    // the second half the figure would grow across the windows and
+    // the admin's "tracked clients" column would be a lie.
+    let (limiter, cfg) = limiter_with(policy(10, 0));
+    let runtime = cfg.runtime().expect("the limiter reconciled the site");
+    assert_eq!(
+        limiter.check(
+            "site",
+            &cfg,
+            Some(ip(198, 51, 100, 120)),
+            None,
+            Some("/"),
+            ClientGeo::default()
+        ),
+        LimitDecision::Allow
+    );
+    assert_eq!(limiter.snapshot_now().sites[0].tracked_clients, 1);
+
+    // The counting window elapses: the next request opens a new one.
+    {
+        let mut state = runtime.limiter.lock();
+        state.req_epoch_start = Instant::now() - Duration::from_secs(70);
+    }
+    assert_eq!(
+        limiter.check(
+            "site",
+            &cfg,
+            Some(ip(198, 51, 100, 121)),
+            None,
+            Some("/"),
+            ClientGeo::default()
+        ),
+        LimitDecision::Allow
+    );
+    let snap = limiter.snapshot_now();
+    assert_eq!(
+        snap.sites[0].tracked_clients, 1,
+        "the client of the window that ended must not be counted any more"
+    );
+}
+
+#[test]
+fn a_configuration_change_clears_the_tracked_clients() {
+    // A configuration change releases the site's state — the counting
+    // windows and the penalty box — so the clients the request ring
+    // held are gone with it.
+    let mut cfg = config(policy(10, 0));
+    let limiter = RateLimiter::new();
+    let mut configs = HashMap::new();
+    configs.insert("site".to_string(), Arc::new(cfg.clone()));
+    limiter.reconfigure(&configs);
+    assert_eq!(
+        limiter.check(
+            "site",
+            &cfg,
+            Some(ip(198, 51, 100, 122)),
+            None,
+            Some("/"),
+            ClientGeo::default()
+        ),
+        LimitDecision::Allow
+    );
+    assert_eq!(limiter.snapshot_now().sites[0].tracked_clients, 1);
+
+    // The operator changes the bot list: the site's state is
+    // released.
+    cfg.bot_limited.insert("googlebot".to_string());
+    let mut configs = HashMap::new();
+    configs.insert("site".to_string(), Arc::new(cfg.clone()));
+    limiter.reconfigure(&configs);
+    assert_eq!(
+        limiter.snapshot_now().sites[0].tracked_clients,
+        0,
+        "a released state tracks no clients"
+    );
+}
+
+/// A **blank** custom `429` body is not a page: the built-in default
+/// answers instead.
+///
+/// The rule used to live in the request path — it trimmed the raw
+/// string on every rejection — and it moved into
+/// [`ErrorPages::build`] with the pre-built pages (issue #338). This
+/// test pins it: a dropped filter would serve an empty `429` page to
+/// every throttled client.
+#[test]
+fn error_pages_blank_429_falls_back_to_default() {
+    let pages = ErrorPages::build(&RateLimitPolicy {
+        custom_429_body: Some("   \n\t ".to_string()),
+        ..Default::default()
+    });
+    assert!(
+        pages.custom_429.is_none(),
+        "a blank custom 429 body must fall back to the built-in page"
+    );
+
+    // A body with content is the site's own page.
+    let pages = ErrorPages::build(&RateLimitPolicy {
+        custom_429_body: Some("<html>too many</html>".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(
+        pages.custom_429.as_deref(),
+        Some("<html>too many</html>".as_bytes()),
+        "the site's own 429 page must be served verbatim"
+    );
+}
+
+/// An **empty** custom `403` body is served **verbatim** — the
+/// operator wrote it, and a `403` is not the page that falls back to
+/// the default (only the `429` does).
+///
+/// The rule is the mirror of the `429` one, and it moved into
+/// [`ErrorPages::build`] with the pre-built pages (issue #338). This
+/// test pins it, so a filter that was added by mistake does not
+/// change the body a client receives.
+#[test]
+fn error_pages_empty_403_is_served_verbatim() {
+    let pages = ErrorPages::build(&RateLimitPolicy {
+        custom_403_body: Some(String::new()),
+        ..Default::default()
+    });
+    assert_eq!(
+        pages.custom_403.as_deref(),
+        Some("".as_bytes()),
+        "an empty custom 403 body is a page: it is served verbatim"
+    );
+
+    // A site without a page gets the built-in one.
+    let pages = ErrorPages::build(&RateLimitPolicy::default());
+    assert!(
+        pages.custom_403.is_none(),
+        "a site without a custom 403 page must fall back to the built-in one"
+    );
 }

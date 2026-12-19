@@ -81,7 +81,7 @@ matrix; only the transport and the schema-specific bits vary.
 | `Host` header rewrite (`host_mode` policy) | **yes** | `pangolin_core::proxy::apply_proxy_policy` | `ngx` direct, `ngx` tunnel |
 | Hop-by-hop header stripping | **yes** | `pangolin_core::proxy::strip_hop_by_hop_headers` | the gateway's `file://` branch; the upstream paths let pingora strip them |
 | `X-Forwarded-Host` / `X-Forwarded-Proto` | **yes** | same | `ngx` direct, `ngx` tunnel |
-| Static-file serving (`file://` backend) | **yes** | `pangolin_core::proxy::serve_file_target` | `ngx` direct |
+| Static-file serving (`file://` backend) | **yes** | `pangolin_core::proxy::serve_file_target` (async; the body of a big file is streamed — §8) | `ngx` direct |
 | Backend URL parsing | **yes** | `pangolin_core::parse::parse_backend` (existing) | `ngx` direct, `ngx` tunnel |
 | **HTTP/1.1 client to backend** | **yes** | `pingora-core` `Connector` + `HttpPeer` | `ngx` direct, `ngx` tunnel (via `tun`) |
 | **WebSocket upgrade to backend** | **yes** | pingora's built-in upgrade path | `ngx` direct, `ngx` tunnel (via `tun`) |
@@ -171,18 +171,27 @@ instruction (see §4.5).
 // crates/pangolin-core/src/proxy.rs
 pub enum Scheme { Http, Https }
 
-pub struct ProxyCtx {
-    pub original_host:   String,   // host the client used
-    pub original_scheme: Scheme,   // scheme the client used
-    pub host_mode:       HostMode, // per-site
-    pub host_custom:     Option<String>, // when host_mode=Custom
-    pub peer_ip:         Option<String>, // the TCP peer (appended to X-Forwarded-For)
+pub struct ProxyCtx<'a> {
+    pub original_host:   &'a str,         // host the client used
+    pub original_scheme: Scheme,           // scheme the client used
+    pub host_mode:       HostMode,         // per-site
+    pub host_custom:     Option<&'a str>,  // when host_mode=Custom
+    pub peer_ip:         Option<&'a str>,  // the TCP peer (appended to X-Forwarded-For)
 }
 ```
 
 Carries the inputs needed to apply the proxy policy. The
 `original_host` is preserved through the entire request lifecycle so
 that `X-Forwarded-Host` can echo it back.
+
+Every string the context carries is **borrowed** (issue #338): the
+request path already holds the host, the site's custom host name and
+the peer address, and copying them per request was an allocation each.
+The same holds for the policy the context produces — `HeaderPolicy`
+carries `Cow`s, so the `Host`, the `X-Forwarded-Host` and the
+`X-Forwarded-For` of a request without a chain are the borrowed
+values themselves. Only the chain that has to be **extended** is
+built.
 
 `peer_ip` is the address of the host we accepted the connection
 from — the **hop path**, not the visitor. It is the only value
@@ -301,6 +310,17 @@ the name instead:
   502 and the log names the host. It is never a panic;
 - an IP literal is parsed, never resolved and never cached.
 
+The cache is keyed by the **lower-cased** name (DNS names are
+case-insensitive), and the key is built without an allocation: the
+cache is nested — the name is looked up with a borrowed `&str`, the
+port with a number — and a name that is already lower-case is
+borrowed rather than copied (issue #338).
+
+The background refresh of an expired entry checks the single-flight
+registry **before** it spawns: every request that hit an expired
+entry used to spawn a task that then joined the attempt that was
+already running (issue #338).
+
 The gateway's request path therefore does **no** name resolution at
 all.
 
@@ -392,7 +412,7 @@ pingora: workers=4, listener_tasks_per_fd=4, upstream_keepalive_pool=1024 (256 p
 ```rust
 // pangolin-tun (the published crate, issue #159)
 /// Wire-format version of the tunnel protocol.
-pub const TUNNEL_PROTOCOL_VERSION: u32 = 2;
+pub const TUNNEL_PROTOCOL_VERSION: u32 = 3;
 
 /// The instruction the gateway writes at the start of a stream.
 pub fn encode_connect(host: &str, port: u16) -> Vec<u8>;
@@ -469,7 +489,7 @@ change without any tun-side state to invalidate.
                served here          site lookup
                                          │
                                          ▼
-                              parse_backend_to_target
+                       the revision's parsed backend
                                          │
               ┌──────────────────────────┴──────────────────────────┐
               │                                                     │
@@ -513,12 +533,18 @@ point, so that is where the `Host` rewrite and the `X-Forwarded-*`
 family belong.
 
 The routing decision is made **once**: `request_filter` resolves the
-site and parses the backend, and both travel with the request (in the
-per-request state) to `upstream_peer` and `upstream_request_filter`.
-Neither of them reads the routing index again — a second read could
-see a **newer** revision, so a request could be routed by one
-revision and sent to another (issue #253). See
+site and reads the revision's **pre-parsed** backend, and both travel
+with the request (in the per-request state) to `upstream_peer` and
+`upstream_request_filter`. Neither of them reads the routing index
+again — a second read could see a **newer** revision, so a request
+could be routed by one revision and sent to another (issue #253). See
 [routing-and-index.md](routing-and-index.md).
+
+The parse itself belongs to the revision (issue #338): the request
+path used to parse the site's backend on **every** request and format
+the access-log label and the backend's authority per request. The
+revision carries all four values — the target, the tunnel, the label
+and the authority — and the request path only reads them.
 
 The streaming detection (`is_streaming_header`) is **not** part of
 the routing. It runs in `request_filter`, but all it decides is the
@@ -631,7 +657,9 @@ context of a stream is the `CONNECT` instruction it reads off it.
 
 ---
 
-## 8. `file://` backend parity
+## 8. The `file://` backend
+
+### 8.1 Where it lives
 
 Before the v8 refactor, `ngx` carried a `serve_static_file` helper
 inline in `crates/ngx/src/proxy.rs` (path traversal guard, hidden
@@ -665,7 +693,92 @@ HTTP, so it cannot synthesise a response for one either. The gateway
 refuses such a backend with a 501; `real_e2e_tunnel_file_backend_is_refused`
 is the regression net for that.
 
----
+### 8.2 The shape of the answer
+
+`serve_file_target` is `async` (issue #332). The file system calls
+it makes — the `stat` that resolves the path and the read that
+fills the body — run on the blocking pool, so a slow disk cannot
+block the worker thread and every request multiplexed on it.
+
+The body of the answer is a `ResponseBody`:
+
+| Variant | When | What the transport does |
+|---|---|---|
+| `Bytes(Vec<u8>)` | the answer is at most `FILE_STREAM_THRESHOLD` (256 KiB) | writes it in one go |
+| `File { path, offset, len }` | the answer is bigger | reads it in `FILE_STREAM_CHUNK_SIZE` (64 KiB) chunks and writes them as they arrive |
+
+The threshold is judged on the number of bytes the **answer** sends,
+not on the size of the file: a range over a huge file sends few
+bytes and is buffered. The memory one request holds is therefore
+capped at the threshold, whatever the file's size, and a big file is
+never read into memory in full — the reader holds one chunk.
+
+nginx serves a big file with `sendfile`, which copies the page cache
+into the socket without the bytes passing through user space. The
+gateway cannot: pingora's `Session::write_response_body` takes
+`Bytes` and has no file-descriptor path, so a zero-copy answer
+would need a change in pingora itself. The gateway reads into a
+64 KiB buffer instead — the gap is named here on purpose, so the
+next maintainer does not read the chunked path as a design choice.
+
+### 8.3 The HTTP semantics
+
+The table below is the **contract** of the backend: every row has a
+regression test in `crates/pangolin-core/src/proxy/tests.rs`, and
+the e2e suite pins the ones a client can see. The left column is
+the rule, the middle one the norm it comes from, the right one what
+the gateway does.
+
+| Behaviour | Norm | What the gateway does |
+|---|---|---|
+| The methods it serves | nginx's `ngx_http_static_module` | GET and HEAD only; every other method gets a 405 that carries `Allow: GET, HEAD` (RFC 9110 §15.5.6 requires the header) |
+| The body of a HEAD | RFC 9110 §9.3.2 | no body, the headers a GET would carry, `Content-Length` of the representation — and the file is not read at all |
+| The body of a GET | RFC 9110 §8.6 | the whole file, or the range the client asked for |
+| `Accept-Ranges` | RFC 9110 §14.3 | `bytes` on the 200 and on the 206 |
+| A conditional request | RFC 9110 §13.1.2, §13.1.3 | `If-None-Match` is compared with the **weak** comparison function, answers a list of tags and `*`; `If-Modified-Since` is only looked at when the request carries no `If-None-Match`, and only for GET and HEAD |
+| The index file | — | takes part in the conditional request like any other file |
+| A `Range` header | RFC 9110 §14.1, §14.2 | only GET has one; see the table below |
+| `If-Range` | RFC 9110 §13.1.5 | a validator that does not match makes the gateway ignore the range and send the whole representation |
+| The path | RFC 3986 §6.2.2.2, nginx's `ngx_http_parse_complex_uri` | percent-decoded **before** the guards run on it; an illegal escape, an encoded slash (`%2F`) and an encoded NUL (`%00`) are a 400; `..` and hidden files are still refused after the decoding |
+| The decoded path | — | has to be valid UTF-8: the gateway names its files in UTF-8, and bytes that are not a UTF-8 string name no file it can serve (nginx, which works on bytes, serves them) |
+| `+` in the path | nginx's `plus_in_uri` | stays a `+` — it only means a space in a query string |
+| The errors | RFC 9110 §15 | `text/plain; charset=utf-8` with a correct `Content-Length`, and **no** `Connection` header: the header is hop-by-hop (RFC 9113 §8.2.2 forbids it in an h2 response) and the connection belongs to the transport |
+
+The `Range` header is answered by this table. A conditional request
+is decided **first**: a hit answers 304 and the range is not looked
+at (RFC 9110 §14.2).
+
+| `Range` header | Answer |
+|---|---|
+| none | 200, the whole representation |
+| a unit other than `bytes` | 200, the whole representation |
+| an invalid ranges-specifier (`bytes=abc`, `bytes=5-3`, `bytes=`) | 416 with `Content-Range: bytes */<length>` |
+| the representation is empty | 200, the whole representation |
+| `bytes=<start>-<end>` with `start` behind the end | 416 with `Content-Range: bytes */<length>` |
+| `bytes=-<n>` with `n` at least the length | 206, the whole representation |
+| `bytes=-<n>` with `0 < n < <length>` | 206, the last `n` bytes |
+| `bytes=-0` | 416 |
+| `bytes=<start>-<end>` with `start` inside the representation | 206, `end` truncated to the last byte |
+| `bytes=<start>-` | 206, up to the last byte |
+
+A request for **several** ranges is ignored: the backend answers
+with the whole representation instead of a multipart body (RFC 9110
+§14.2 lets a server ignore a `Range` it cannot answer).
+
+The errors the backend synthesises are:
+
+| Status | Body |
+|---|---|
+| 400 | `Bad Request: path contains '..'` |
+| 400 | `Bad Request: encoded slash in path` |
+| 400 | `Bad Request: invalid percent-encoding in path` |
+| 400 | `Bad Request: NUL byte in path` |
+| 403 | `Forbidden: hidden file` |
+| 404 | `Not Found` |
+| 405 | `Method Not Allowed` (with `Allow: GET, HEAD`) |
+| 416 | `Range Not Satisfiable` (with `Content-Range: bytes */<length>`) |
+| 500 | `metadata error: {e}` |
+| 500 | `read error: {e}` |
 
 ## 9. WebSocket relay — same logic, pingora-native
 
@@ -738,6 +851,14 @@ published crate's own unit tests.
 | I-32 | A backend that never answers ends the request in a 502 at the connect timeout — not after the kernel's two-minute SYN timeout | `real_e2e_blackholed_backend_times_out_with_502` |
 | I-33 | The upstream keepalive pool's **global** size never exceeds `min(workers × 256, 4096)`; the configured value is the per-thread share that lands on it | `server_conf_folds_the_keepalive_pool_into_a_global_target`, `server_conf_configures_the_share_pingora_multiplies` |
 | I-34 | A worker count of zero is refused by the configuration, so the check fails before the database is opened | `a_worker_count_of_zero_is_refused`, `the_check_exits_non_zero_when_the_worker_count_is_zero` |
+| I-35 | A `file://` answer bigger than `FILE_STREAM_THRESHOLD` is streamed in `FILE_STREAM_CHUNK_SIZE` chunks: the file is never read into memory in full, the memory one request holds does not grow with the size of the file, and a file that ends before the bytes it promised is reported | `file_backend_streams_large_file_without_full_read`, `file_body_buffers_a_file_below_the_threshold`, `file_body_range_on_a_large_file_streams_only_the_range`, `file_chunk_reader_reports_a_short_source`, `real_e2e_static_file_large_file_streams` |
+| I-36 | A `file://` answer answers the conditional requests RFC 9110 §13.1 defines: `If-None-Match` with the weak comparison function (a list of tags and `*` included), `If-Modified-Since` only when the request carries no `If-None-Match` | `serve_file_index_etag_304`, `serve_file_if_none_match_list_matches_any_tag`, `serve_file_if_none_match_weak_tag_matches`, `serve_file_if_none_match_star_is_304`, `serve_file_if_none_match_mismatch_ignores_if_modified_since`, `serve_file_if_modified_since_older_than_mtime_is_200`, `serve_file_if_modified_since_match_is_304`, `real_e2e_static_file_conditional_get` |
+| I-37 | A `file://` answer answers the `Range` header the way RFC 9110 §14 defines it, and honours `If-Range` (§8.3) | `serve_file_range`, `serve_file_range_unsatisfiable_is_416`, `serve_file_range_invalid_is_416`, `serve_file_range_suffix`, `serve_file_range_end_is_clamped`, `serve_file_range_unknown_unit_is_ignored`, `serve_file_range_on_empty_file_is_ignored`, `serve_file_range_is_ignored_for_head`, `serve_file_range_is_ignored_when_etag_matches`, `serve_file_if_range_match_applies_range`, `serve_file_if_range_mismatch_ignores_range`, `real_e2e_static_file_range_not_satisfiable` |
+| I-38 | A HEAD on a `file://` backend carries the headers of the GET and no body, and does not read the file | `serve_file_head_has_no_body`, `serve_file_head_content_length_matches_get`, `real_e2e_static_file_head` |
+| I-39 | A `file://` backend serves GET and HEAD only; every other method gets a 405 that carries `Allow: GET, HEAD` | `serve_file_method_not_allowed`, `real_e2e_static_file_method_not_allowed` |
+| I-40 | The path of a `file://` request is percent-decoded **before** the guards run on it: an illegal escape, an encoded slash and an encoded NUL are a 400, the decoded path has to be valid UTF-8, and `..` and hidden files are still refused | `serve_file_decodes_percent_escapes`, `serve_file_rejects_encoded_traversal`, `serve_file_rejects_encoded_slash`, `serve_file_rejects_invalid_percent_escape`, `serve_file_rejects_nul_byte`, `serve_file_rejects_a_non_utf8_path`, `serve_file_hidden_file_after_decoding_is_forbidden`, `real_e2e_static_file_percent_encoded_path` |
+| I-41 | A `file://` error carries no `Connection` header, and the 304 carries the same `Cache-Control` as the 200 | `serve_file_errors_carry_no_connection_header`, `serve_file_304_carries_cache_control` |
+| I-42 | The access log carries the status the **client** received: a file the gateway cannot open is a 500 the log knows about, not a 500 only the client sees | `a_file_body_that_cannot_be_opened_becomes_a_500`, `access_log_file_backend_reports_the_status_the_client_got` |
 
 ---
 
@@ -879,3 +1000,19 @@ To keep the scope tight:
 | `crates/pangolin-core/src/types.rs` | unchanged | `HostMode` already there |
 | DB schema | unchanged | `sites.host_mode` already there |
 | admin UI | unchanged | no schema or form changes |
+
+### 14.1 The `file://` backend (issue #332)
+
+The change that took the file backend's IO off the worker thread and
+aligned its HTTP semantics with RFC 9110 and nginx touches these
+files:
+
+| File | Change |
+|---|---|
+| `crates/pangolin-core/src/proxy.rs` | `serve_file_target` is `async`; the resolution and the read run on the blocking pool; the body is a `ResponseBody` (`Bytes` or a range of a file on disk); `FileChunkReader` reads a range in bounded chunks; the response contract of §8.3 |
+| `crates/pangolin-core/src/proxy/tests.rs` | the unit tests of the contract: the conditional requests, the `Range` table, the methods, the path decoding, the streaming |
+| `crates/ngx/src/proxy.rs` | the file branch awaits `serve_file_target` and writes the answer; the body of a file answer is opened **before** the answer is logged, so the access log carries the status the client received; a body on disk is streamed in chunks; the WebSocket upgrade on a `file://` backend is refused before the file branch |
+| `crates/ngx/src/proxy/tests.rs` | the unit test of the open: a file that cannot be opened is a 500 |
+| `tests/src/harness.rs` | `raw_request_raw` — a raw request that answers with the whole response, so a test can assert on a header |
+| `tests/src/real_e2e.rs` | the e2e cases of the contract: the big file, the HEAD, the 416, the 405, the percent-encoded path, the conditional GET |
+| `tests/src/access_log_e2e.rs` | the e2e case of the log: a file the gateway cannot read is a 500 the access log carries |

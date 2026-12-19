@@ -565,7 +565,7 @@ the same issues for your code.
 ## Load testing
 
 `make bench` runs a reproducible local load-test baseline for the data
-plane: four fixed scenarios against a temporary backend, gateway and
+plane: eight fixed scenarios against a temporary backend, gateway and
 tun. The output is a copy-pasteable table for performance pull requests.
 
 ### Dependencies
@@ -613,7 +613,7 @@ tun transport, and one row per scenario:
 
 | Column | Meaning |
 | --- | --- |
-| `Scenario` | `direct-http`, `tun-backend`, `cache-hit` or `tls-new-connection` |
+| `Scenario` | `direct-http`, `tun-backend`, `cache-hit`, `cache-hit-big`, `cache-revalidate`, `tls-new-connection`, `rl-off` or `rl-on` |
 | `RPS` | Completed requests per second |
 | `p50(ms)` / `p99(ms)` | Median / 99th-percentile latency in milliseconds |
 | `Gateway CPU (%)` | Cumulative CPU time of the gateway supervisor and its generation process during the scenario, divided by wall-clock duration, times 100 |
@@ -624,12 +624,16 @@ stdout carries only the summary. On a readiness timeout or a scenario
 failure the script prints the tail of the relevant logs and exits
 non-zero.
 
-The four scenarios are:
+The eight scenarios are:
 
 - `direct-http` — `http://127.0.0.1:<http_port>/plain` with `Host: direct.bench.test`;
 - `tun-backend` — the same request with `Host: tun.bench.test`, routed through the tun to the backend;
 - `cache-hit` — `/asset.css` with `Host: cache.bench.test`, warmed before timing;
-- `tls-new-connection` — `https://localhost:<https_port>/plain` with `Host: localhost`, opening a new TLS connection per request to measure the SNI callback path.
+- `cache-hit-big` — `/asset-big.css` with `Host: cache.bench.test`, a 1 MiB asset warmed before timing: the same hit on a body big enough for the copy of it to show;
+- `cache-revalidate` — `/revalidate.css` with `Host: cache.bench.test`, an asset the origin answers with `Cache-Control: no-cache`: it is stored, but it is stale from the moment it lands, so every read of it revalidates the entry with a conditional request;
+- `tls-new-connection` — `https://localhost:<https_port>/plain` with `Host: localhost`, opening a new TLS connection per request to measure the SNI callback path;
+- `rl-off` — the same request as `direct-http` with `Host: rl-off.bench.test`, on a site **without** a rate-limit policy: the limiter's fast path, which takes no lock at all;
+- `rl-on` — the same request with `Host: rl-on.bench.test`, on a site whose limits are **enabled**: the limiter's counting path. The request limit is set so high that the run cannot reach it — the scenario measures the counting path, never the rejection path.
 
 ### Isolation and cleanup
 

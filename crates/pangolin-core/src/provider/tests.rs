@@ -176,7 +176,7 @@ fn a_custom_lb_site_with_no_header_names_has_no_visitor_ip() {
 
     let peer: SocketAddr = "1.2.3.4:5555".parse().unwrap();
     let authoritative =
-        crate::client_ip::resolve_authoritative(&cfg, Some(peer), |_| Some("9.9.9.9".into()));
+        crate::client_ip::resolve_authoritative(&cfg, Some(peer), |_| Some("9.9.9.9"));
     assert_eq!(authoritative, None, "there is no authoritative visitor IP");
 
     // The access log falls back to the peer.
@@ -258,7 +258,7 @@ fn a_direct_site_in_a_cloudflare_deployment_resolves_the_peer() {
     let peer: SocketAddr = "1.2.3.4:5555".parse().unwrap();
     let ip = crate::client_ip::resolve_authoritative(&cfg, Some(peer), |name| {
         if name == "CF-Connecting-IP" {
-            Some("203.0.113.7".to_string())
+            Some("203.0.113.7")
         } else {
             None
         }
@@ -283,7 +283,7 @@ fn a_cloudflare_site_in_a_direct_deployment_reads_the_header() {
     let peer: SocketAddr = "1.2.3.4:5555".parse().unwrap();
     let ip = crate::client_ip::resolve_authoritative(&cfg, Some(peer), |name| {
         if name == "CF-Connecting-IP" {
-            Some("203.0.113.7".to_string())
+            Some("203.0.113.7")
         } else {
             None
         }
@@ -390,4 +390,28 @@ fn missing_provider_ranges_returns_shared_empty_set() {
         std::ptr::eq(ranges_for(&map, ProviderKey::Direct), &*EMPTY_RANGES),
         "the other providers still miss"
     );
+}
+
+/// The guard's rejection counters are an array of atomics, one slot
+/// per provider — so the registry and the array must agree on how
+/// many providers there are.
+///
+/// The count is a constant of its own (`ProviderKey::COUNT`), and a
+/// provider that was added to the registry without it would index
+/// past the end of the array. The `index()` match is exhaustive, so
+/// the compiler catches a new variant; the **count** is what it cannot
+/// catch, and this test is what catches it (issue #338).
+#[test]
+fn the_guard_counter_array_covers_every_provider() {
+    assert_eq!(
+        ProviderKey::all().len(),
+        ProviderKey::COUNT,
+        "the registry and the counter array disagree on the number of providers"
+    );
+    for provider in ProviderKey::all() {
+        assert!(
+            provider.index() < ProviderKey::COUNT,
+            "{provider:?} indexes past the counter array"
+        );
+    }
 }

@@ -3,9 +3,11 @@
 //! Third side-channel, modelled directly on [`bot_log`]:
 //!
 //! 1. [`RefererLogEntry`] — the wire-format JSONL row. Flat and
-//!    `Clone` so it crosses the `tokio::sync::broadcast` channel +
-//!    the parking-lot ring buffer + the writer queue without
-//!    borrowing gymnastics.
+//!    `Clone` so it crosses the live channel + the parking-lot ring
+//!    buffer + the writer queue without borrowing gymnastics. The
+//!    three of them share **one** allocation: the fan-out hands out
+//!    an `Arc<RefererLogEntry>` (issue #335), so the entry's
+//!    strings are copied once per request, not once per sink.
 //! 2. [`RefererLogBuffer`] — bounded ring buffer used by the admin
 //!    UI's `/logs/referers` late-join replay.
 //! 3. [`RefererLogWriter`] — the background task that drains a queue
@@ -144,8 +146,13 @@ impl RefererLogEntry {
 /// `push_back`/`pop_front` pattern. Capacity 0 is allowed and turns
 /// the buffer into a no-op so a deploy that wants only the JSONL
 /// stream can disable the replay buffer entirely.
+///
+/// The buffer holds `Arc<RefererLogEntry>` (issue #335): the entry
+/// is built once per request and **shared** with the statistics, the
+/// writer queue and the live channel, instead of being copied into
+/// each of them.
 pub struct RefererLogBuffer {
-    entries: parking_lot::Mutex<VecDeque<RefererLogEntry>>,
+    entries: parking_lot::Mutex<VecDeque<Arc<RefererLogEntry>>>,
     capacity: usize,
 }
 
@@ -160,19 +167,34 @@ impl RefererLogBuffer {
     }
 
     /// Push an entry, evicting the oldest if full. Never blocks.
-    pub fn push(&self, entry: RefererLogEntry) {
+    ///
+    /// The evicted entry is released **outside** the lock
+    /// (issue #335): dropping the last reference to an entry frees
+    /// its strings, and doing that while the lock is held would
+    /// stall every other push behind the deallocation.
+    pub fn push(&self, entry: Arc<RefererLogEntry>) {
         if self.capacity == 0 {
             return;
         }
-        let mut entries = self.entries.lock();
-        if entries.len() >= self.capacity {
-            entries.pop_front();
-        }
-        entries.push_back(entry);
+        let evicted = {
+            let mut entries = self.entries.lock();
+            let evicted = if entries.len() >= self.capacity {
+                entries.pop_front()
+            } else {
+                None
+            };
+            entries.push_back(entry);
+            evicted
+        };
+        // The guard is gone by now — the drop below runs unlocked.
+        drop(evicted);
     }
 
     /// Snapshot in chronological order (oldest first).
-    pub fn snapshot(&self) -> Vec<RefererLogEntry> {
+    ///
+    /// The clone is an `Arc` clone — a reference-count bump, not a
+    /// copy of the entry.
+    pub fn snapshot(&self) -> Vec<Arc<RefererLogEntry>> {
         let entries = self.entries.lock();
         entries.iter().cloned().collect()
     }
@@ -215,7 +237,11 @@ pub const MAX_QUEUE: usize = 10_000;
 pub struct RefererLogWriter {
     /// Shared queue. `parking_lot::Mutex<VecDeque<_>>` because the
     /// hot-path push must not pay for an async lock.
-    queue: parking_lot::Mutex<VecDeque<RefererLogEntry>>,
+    ///
+    /// The queue holds `Arc<RefererLogEntry>` (issue #335): the entry
+    /// is shared with the ring buffer and the live channel, so the
+    /// writer serialises the same allocation the request path built.
+    queue: parking_lot::Mutex<VecDeque<Arc<RefererLogEntry>>>,
     /// Wake-up signal from `enqueue` → `run_writer`.
     notify: Arc<Notify>,
     /// Shutdown signal (one-shot).
@@ -256,18 +282,20 @@ impl RefererLogWriter {
     ///
     /// Back-pressure: when the queue is at [`MAX_QUEUE`], the
     /// **oldest** entry is dropped to make room.
-    pub fn enqueue(&self, entry: RefererLogEntry) {
-        let dropped = {
+    pub fn enqueue(&self, entry: Arc<RefererLogEntry>) {
+        let (dropped, evicted) = {
             let mut q = self.queue.lock();
-            let dropped = if q.len() >= MAX_QUEUE {
-                q.pop_front();
-                true
+            let evicted = if q.len() >= MAX_QUEUE {
+                q.pop_front()
             } else {
-                false
+                None
             };
             q.push_back(entry);
-            dropped
+            (evicted.is_some(), evicted)
         };
+        // The guard is gone by now — the drop below runs unlocked, so
+        // a deallocation never holds up the next push (issue #335).
+        drop(evicted);
         if dropped {
             let total = self
                 .dropped_total
@@ -291,6 +319,18 @@ impl RefererLogWriter {
     pub fn dropped_total(&self) -> u64 {
         self.dropped_total
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The entries waiting in the queue, oldest first.
+    ///
+    /// Test-only: it is the proof that the writer queue holds the
+    /// **same** allocation the ring buffer and the live channel got
+    /// (issue #335) — a copy would be equal in every field, so only
+    /// the allocation's identity tells the two designs apart.
+    #[cfg(test)]
+    pub fn queued(&self) -> Vec<Arc<RefererLogEntry>> {
+        let q = self.queue.lock();
+        q.iter().cloned().collect()
     }
 
     /// Signal the background task to perform a final flush and exit.
@@ -327,7 +367,7 @@ impl RefererLogWriter {
     /// file, and rotate if the UTC date has changed.
     async fn drain_and_write(&self) {
         // 1) Snapshot the queue (release the lock before any await).
-        let batch: Vec<RefererLogEntry> = {
+        let batch: Vec<Arc<RefererLogEntry>> = {
             let mut q = self.queue.lock();
             q.drain(..).collect()
         };
@@ -344,9 +384,12 @@ impl RefererLogWriter {
         }
 
         // 3) Serialise the batch. Each entry is one JSON line + `\n`.
+        //    The entry is shared (`Arc`), so the line is serialised
+        //    from the inner value — the JSONL row format is the one
+        //    it has always been.
         let mut bytes = Vec::with_capacity(batch.len() * 256);
         for entry in &batch {
-            match serde_json::to_string(entry) {
+            match serde_json::to_string(&**entry) {
                 Ok(line) => {
                     bytes.extend_from_slice(line.as_bytes());
                     bytes.push(b'\n');

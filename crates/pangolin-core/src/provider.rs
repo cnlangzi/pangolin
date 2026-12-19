@@ -34,6 +34,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,25 @@ impl ProviderKey {
             ProviderKey::Cloudflare,
             ProviderKey::CustomLb,
         ]
+    }
+
+    /// The number of providers in the registry.
+    ///
+    /// The guard's rejection counters are an array of atomics, one
+    /// slot per provider (issue #338) — the array's size.
+    pub const COUNT: usize = 3;
+
+    /// The index of this provider in the registry.
+    ///
+    /// The index is the provider's **discriminant**: the guard's
+    /// rejection counters are an array of atomics, one slot per
+    /// provider (issue #338). The order matches [`ProviderKey::all`].
+    pub fn index(self) -> usize {
+        match self {
+            ProviderKey::Direct => 0,
+            ProviderKey::Cloudflare => 1,
+            ProviderKey::CustomLb => 2,
+        }
     }
 }
 
@@ -500,9 +520,23 @@ pub const GUARD_LOG_EVERY: u64 = 1000;
 /// Guard rejections are answered inside the request filter and
 /// therefore never reach the access log, so without a counter the
 /// operator would have no way of seeing bypass attempts at all.
-#[derive(Debug, Default)]
+///
+/// The counters are **atomics**, one slot per provider: the counter
+/// used to be a `Mutex<HashMap>`, and a lock on the request path for
+/// a counter that only ever grows (issue #338).
+#[derive(Debug)]
 pub struct GuardRejectionCounter {
-    counts: parking_lot::Mutex<std::collections::HashMap<ProviderKey, u64>>,
+    counts: [AtomicU64; ProviderKey::COUNT],
+}
+
+impl Default for GuardRejectionCounter {
+    fn default() -> Self {
+        // A provider added to the registry must get its own slot.
+        debug_assert_eq!(ProviderKey::all().len(), ProviderKey::COUNT);
+        Self {
+            counts: [const { AtomicU64::new(0) }; ProviderKey::COUNT],
+        }
+    }
 }
 
 impl GuardRejectionCounter {
@@ -515,21 +549,30 @@ impl GuardRejectionCounter {
     ///
     /// Returns `true` when the rejection should be logged.
     pub fn record(&self, provider: ProviderKey) -> bool {
-        let mut counts = self.counts.lock();
-        let count = counts.entry(provider).or_insert(0);
-        *count += 1;
-        let n = *count;
+        // The counter only grows, and the log rate-limit does not
+        // need the operations to be ordered against each other.
+        let n = self.counts[provider.index()].fetch_add(1, Ordering::Relaxed) + 1;
         n == 1 || n.is_multiple_of(GUARD_LOG_EVERY)
     }
 
     /// The number of rejections of `provider` so far.
     pub fn get(&self, provider: ProviderKey) -> u64 {
-        self.counts.lock().get(&provider).copied().unwrap_or(0)
+        self.counts[provider.index()].load(Ordering::Relaxed)
     }
 
     /// The counters of every provider that saw a rejection.
+    ///
+    /// A provider that never saw a rejection is **not** listed: the
+    /// snapshot is the operator's view of the bypass attempts, and a
+    /// zero is not an attempt.
     pub fn snapshot(&self) -> std::collections::HashMap<ProviderKey, u64> {
-        self.counts.lock().clone()
+        ProviderKey::all()
+            .iter()
+            .filter_map(|provider| {
+                let count = self.get(*provider);
+                (count > 0).then_some((*provider, count))
+            })
+            .collect()
     }
 }
 

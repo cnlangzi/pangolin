@@ -106,7 +106,11 @@ fn bench_script_passes_posix_shell_syntax_check() {
         "direct-http",
         "tun-backend",
         "cache-hit",
+        "cache-hit-big",
+        "cache-revalidate",
         "tls-new-connection",
+        "rl-off",
+        "rl-on",
     ] {
         assert!(
             text.contains(scenario),
@@ -152,6 +156,43 @@ fn make_bench_target_depends_on_build_and_invokes_the_script() {
     assert!(
         makefile.contains("make bench"),
         "make help must list the bench target"
+    );
+}
+
+/// The baseline measures a hit on a big body as well as on a small
+/// one.
+///
+/// The small asset shows what the lock costs; the big one shows what
+/// copying the body costs. Both have to be served from the memory
+/// tier, so the memory tier's limits are written out instead of being
+/// left to the defaults.
+#[test]
+fn bench_script_caches_a_one_mebibyte_asset_next_to_the_small_one() {
+    let text = read_repo_file("scripts/bench.sh");
+    assert!(
+        text.contains("/asset.css") && text.contains("/asset-big.css"),
+        "the backend must serve a small and a big cached asset"
+    );
+    assert!(
+        text.contains("BIG_BODY_SIZE = 1024 * 1024"),
+        "the big asset must be 1 MiB"
+    );
+    assert!(
+        text.contains("memory_max_object_size: 2097152"),
+        "the bench configuration must write the memory tier's object \
+         limit out, so the scenario does not depend on the default"
+    );
+    assert!(
+        text.contains("run_scenario \"cache-hit-big\""),
+        "the script must run the cache-hit-big scenario"
+    );
+    assert!(
+        text.contains("run_scenario \"cache-hit\""),
+        "the small asset's scenario must stay"
+    );
+    assert!(
+        text.contains("for warm_path in /asset.css /asset-big.css;"),
+        "both cached assets must be warmed up before the scenarios run"
     );
 }
 

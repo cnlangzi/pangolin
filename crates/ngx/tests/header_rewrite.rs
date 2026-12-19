@@ -12,8 +12,9 @@
 //! wide, and a binary of its own keeps it away from every other
 //! test.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+mod common;
+
+use common::CountingAllocator;
 
 use pangolin_core::types::HostMode;
 use pangolin_core::{ProxyCtx, Scheme};
@@ -21,57 +22,8 @@ use pingora::http::RequestHeader;
 
 use ngx::proxy::rewrite_upstream_headers;
 
-/// Counts the allocations of the measured section.
-///
-/// The counter is **thread local** and off by default, so the rest of
-/// the binary — and every other thread — is unaffected.
-struct CountingAllocator;
-
-thread_local! {
-    static COUNTING: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-}
-
-fn count_one() {
-    let _ = COUNTING.try_with(|counting| {
-        if counting.get() {
-            ALLOCATIONS.with(|allocs| allocs.set(allocs.get() + 1));
-        }
-    });
-}
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count_one();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count_one();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count_one();
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-/// The allocations of `f`, and nothing else.
-fn allocations_of(f: impl FnOnce()) -> usize {
-    ALLOCATIONS.with(|allocs| allocs.set(0));
-    COUNTING.with(|counting| counting.set(true));
-    f();
-    COUNTING.with(|counting| counting.set(false));
-    ALLOCATIONS.with(|allocs| allocs.get())
-}
 
 /// A request header with `count` filler headers on top of the ones
 /// every request carries.
@@ -88,13 +40,13 @@ fn header_with(count: usize) -> RequestHeader {
 }
 
 /// The proxy context the rewrite reads.
-fn policy_ctx() -> ProxyCtx {
+fn policy_ctx() -> ProxyCtx<'static> {
     ProxyCtx {
-        original_host: "public.example.com".to_string(),
+        original_host: "public.example.com",
         original_scheme: Scheme::Http,
         host_mode: HostMode::Backend,
         host_custom: None,
-        peer_ip: Some("203.0.113.9".to_string()),
+        peer_ip: Some("203.0.113.9"),
     }
 }
 
@@ -110,12 +62,12 @@ fn the_rewrite_does_not_allocate_per_header() {
     let ctx = policy_ctx();
 
     let mut few = header_with(8);
-    let few_allocations = allocations_of(|| {
+    let few_allocations = common::allocations_of(|| {
         rewrite_upstream_headers(&mut few, &ctx, Some("backend.internal:8080"));
     });
 
     let mut many = header_with(500);
-    let many_allocations = allocations_of(|| {
+    let many_allocations = common::allocations_of(|| {
         rewrite_upstream_headers(&mut many, &ctx, Some("backend.internal:8080"));
     });
 

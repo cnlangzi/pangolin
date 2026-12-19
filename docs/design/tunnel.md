@@ -125,6 +125,42 @@ the tunnel port carrying a yamux session, with the streams carrying
 bytes instead of frames. The token stays in the WebSocket upgrade
 request, and the gateway's existing token validation is unchanged.
 
+### How many streams a session carries
+
+Both transports carry one stream per request, and a request may be a
+long-lived one — an event subscription or a WebSocket. How many such
+streams a session may hold at the same time, and how many bytes may
+be in flight over it, are **the crate's** parameters: the gateway
+sets neither and exposes neither. They belong to the crate because
+the crate owns the transport that enforces them, and this document
+deliberately does **not** copy the numbers — a copy would go stale at
+the next release, and the crate's own documentation is where they
+live.
+
+`pangolin-tun` 0.4.1 (issue #339) is the release that raised them.
+Before it, the QUIC transport carried the QUIC library's default of a
+hundred concurrent bidirectional streams, and a hundred long-lived
+requests were enough to exhaust them.
+
+**What the operator sees when the limit is reached** depends on the
+transport, because the two refuse differently:
+
+- **QUIC** waits for a free stream instead of refusing one, so the
+  gateway's own budget is what fires: the connector's `CONNECT_TIMEOUT`
+  (`crates/ngx/src/tunnel/connector.rs`) bounds the wait, the request
+  fails with the **`connect_timeout`** classification, and the client
+  gets the **502** every other tunnel failure produces. The tun log
+  carries the same row (`error_kind=connect_timeout`), so the operator
+  reads a classification and not just a status code.
+- **WebSocket/TCP** resets the stream it cannot accept, so the
+  gateway's bridge sees the stream break under the request and writes
+  the **`stream_broken`** row — the same row a session that dies
+  mid-request writes (see
+  [A session that dies mid-request](#a-session-that-dies-mid-request)).
+
+Neither is a configuration knob: the limits are the crate's, and the
+configuration keys are a published contract.
+
 ### The tunnel protocol version
 
 The tunnel's wire format changed in issue #153, so the tun and the
@@ -718,7 +754,12 @@ The end-to-end suite covers, with the real `pangolin-ngx` and
 - a tun whose QUIC attempt fails, serving the request over the
   fallback;
 - a tunnel session that dies mid-request, answered with the
-  gateway's own error.
+  gateway's own error;
+- more concurrent long-lived responses than the QUIC stream limit
+  used to allow, all served (see
+  [How many streams a session carries](#how-many-streams-a-session-carries));
+- a burst of concurrent requests over the fallback transport, with no
+  stream broken.
 
 Each test asserts the transport that was actually used, so a tun that
 silently fell back cannot make the QUIC tests pass.

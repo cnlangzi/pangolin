@@ -44,6 +44,14 @@
 //! live view, not an audit log: an entry that has not been refreshed
 //! for ten minutes is dropped by the publisher thread.
 //!
+//! The state is split by **access pattern** (issue #330): the three
+//! tables sit behind the site's hot lock, the list of rejected
+//! clients behind a cold one, and the counters are atomics outside
+//! every lock. A request that never reaches the tables — a
+//! whitelisted client, a verified bot, a site whose limits are off —
+//! takes no lock at all, and the publisher thread never takes the hot
+//! one.
+//!
 //! The counters are **not persisted**: they live in this process only
 //! and reset on restart. The configuration lives in SQLite and
 //! survives restarts.
@@ -53,12 +61,15 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::Serialize;
+
+use bytes::{Bytes, BytesMut};
 
 /// Number of registers in the per-client distinct-page sketch.
 ///
@@ -225,38 +236,81 @@ pub const MAX_CUSTOM_PAGE_BYTES: usize = 64 * 1024;
 ///
 /// `retry_after` is the number of seconds the client should wait
 /// before retrying; it is also sent in the `Retry-After` header.
+///
+/// The template is split in two around the number: the page is built
+/// **once** per rejection, and the parts that never change are
+/// constants (issue #338).
 pub fn default_429_page(retry_after: u64) -> String {
-    format!(
-        r#"<!DOCTYPE html>
+    use std::fmt::Write;
+    let mut page = String::with_capacity(
+        DEFAULT_429_PREFIX.len() + decimal_digits(retry_after) + DEFAULT_429_SUFFIX.len(),
+    );
+    page.push_str(DEFAULT_429_PREFIX);
+    let _ = write!(page, "{retry_after}");
+    page.push_str(DEFAULT_429_SUFFIX);
+    page
+}
+
+/// The default `429` page as bytes.
+///
+/// The one allocation the built-in page costs: the two constant parts
+/// and the number are joined into a single buffer, and the buffer is
+/// handed to the response as it is (issue #338).
+pub fn default_429_page_bytes(retry_after: u64) -> Bytes {
+    use std::fmt::Write;
+    // The buffer is sized **exactly**: a buffer with room to spare
+    // cannot be handed over as it is, and the copy that follows would
+    // cost an allocation the page does not need.
+    let mut page = BytesMut::with_capacity(
+        DEFAULT_429_PREFIX.len() + decimal_digits(retry_after) + DEFAULT_429_SUFFIX.len(),
+    );
+    page.extend_from_slice(DEFAULT_429_PREFIX.as_bytes());
+    let _ = write!(page, "{retry_after}");
+    page.extend_from_slice(DEFAULT_429_SUFFIX.as_bytes());
+    page.freeze()
+}
+
+/// The number of decimal digits of `value`.
+///
+/// The page's buffer is sized with it, so the number never makes the
+/// buffer grow.
+fn decimal_digits(value: u64) -> usize {
+    value
+        .checked_ilog10()
+        .map_or(1, |exponent| exponent as usize + 1)
+}
+
+/// The part of the default `429` page before the retry delay.
+const DEFAULT_429_PREFIX: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>429 Too Many Requests</title>
 <style>
-  :root {{ color-scheme: light dark; }}
-  body {{
+  :root { color-scheme: light dark; }
+  body {
     margin: 0; min-height: 100vh; display: flex; align-items: center;
     justify-content: center; padding: 2rem;
     font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI",
                  Roboto, "Helvetica Neue", Arial, "PingFang SC",
                  "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     background: #f8fafc; color: #0f172a;
-  }}
-  @media (prefers-color-scheme: dark) {{
-    body {{ background: #0f172a; color: #e2e8f0; }}
-    .card {{ background: #1e293b !important; border-color: #334155 !important; }}
-    .muted {{ color: #94a3b8; }}
-  }}
-  .card {{
+  }
+  @media (prefers-color-scheme: dark) {
+    body { background: #0f172a; color: #e2e8f0; }
+    .card { background: #1e293b !important; border-color: #334155 !important; }
+    .muted { color: #94a3b8; }
+  }
+  .card {
     max-width: 34rem; width: 100%; background: #fff; border: 1px solid #e2e8f0;
     border-radius: 1rem; padding: 2.5rem; box-shadow: 0 10px 30px rgba(15,23,42,.08);
-  }}
-  .code {{ font-size: 3rem; font-weight: 700; letter-spacing: -.02em; margin: 0; }}
-  h1 {{ font-size: 1.25rem; margin: .5rem 0 1rem; }}
-  p {{ line-height: 1.6; margin: .75rem 0; }}
-  .muted {{ color: #64748b; font-size: .875rem; }}
-  strong {{ font-variant-numeric: tabular-nums; }}
+  }
+  .code { font-size: 3rem; font-weight: 700; letter-spacing: -.02em; margin: 0; }
+  h1 { font-size: 1.25rem; margin: .5rem 0 1rem; }
+  p { line-height: 1.6; margin: .75rem 0; }
+  .muted { color: #64748b; font-size: .875rem; }
+  strong { font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -265,13 +319,14 @@ pub fn default_429_page(retry_after: u64) -> String {
     <h1>Too Many Requests</h1>
     <p>Your client sent too many requests to this site in a short period of time,
        so the request was rejected before it reached the origin server.</p>
-    <p class="muted">Please wait <strong>{retry_after}</strong> second(s) and try again.</p>
+    <p class="muted">Please wait <strong>"#;
+
+/// The part of the default `429` page after the retry delay.
+const DEFAULT_429_SUFFIX: &str = r#"</strong> second(s) and try again.</p>
   </main>
 </body>
 </html>
-"#
-    )
-}
+"#;
 
 /// The default `403` page — a self-contained HTML document (no
 /// external assets, no JavaScript) served when a site has no custom
@@ -281,7 +336,17 @@ pub fn default_429_page(retry_after: u64) -> String {
 /// that the site sits behind a CDN or that its address was rejected,
 /// because that leaks the deployment's topology to a scanner.
 pub fn default_403_page() -> String {
-    r#"<!DOCTYPE html>
+    DEFAULT_403_PAGE.to_string()
+}
+
+/// The default `403` page as bytes.
+///
+/// The page is a constant: it is built at compile time and served
+/// without an allocation (issue #338).
+pub static DEFAULT_403_PAGE_BYTES: Bytes = Bytes::from_static(DEFAULT_403_PAGE.as_bytes());
+
+/// The default `403` page.
+const DEFAULT_403_PAGE: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -321,9 +386,7 @@ pub fn default_403_page() -> String {
   </main>
 </body>
 </html>
-"#
-    .to_string()
-}
+"#;
 
 /// Whether an IP rule lets traffic through or blocks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -385,15 +448,63 @@ pub struct IpRule {
 /// see [`crate::cidr::CidrSet`].
 pub use crate::cidr::CidrSet as IpRules;
 
+/// The error pages of one site, built once with the routing revision.
+///
+/// The pages are **bytes**, not strings: a rejected request is served
+/// the page as it is, and copying it per rejection was two copies of
+/// up to 64 KiB (issue #338).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ErrorPages {
+    /// The site's own `403` page.
+    ///
+    /// `None` when the site has none — the built-in default page
+    /// answers then. An **empty** page is a page: the operator wrote
+    /// it, and it is served verbatim.
+    pub custom_403: Option<Bytes>,
+    /// The site's own `429` page.
+    ///
+    /// `None` when the site has none, or when the body it has is
+    /// blank: a blank body is not a page, and the built-in default
+    /// answers then.
+    pub custom_429: Option<Bytes>,
+}
+
+impl ErrorPages {
+    /// The pages of a site, built from its policy.
+    ///
+    /// The **raw** policy keeps its own copy of the operator's HTML:
+    /// the statistics report whether a site has a custom page, and
+    /// that answer must not change when the page is pre-built
+    /// (issue #338).
+    pub fn build(policy: &RateLimitPolicy) -> Self {
+        Self {
+            custom_403: policy
+                .custom_403_body
+                .as_deref()
+                .map(|body| Bytes::copy_from_slice(body.as_bytes())),
+            custom_429: policy
+                .custom_429_body
+                .as_deref()
+                .filter(|body| !body.trim().is_empty())
+                .map(|body| Bytes::copy_from_slice(body.as_bytes())),
+        }
+    }
+}
+
 /// The effective rate-limit configuration of one site: its policy
 /// plus the rules that apply to it.
 ///
 /// The policy and the rules live in the same value so a request can
 /// never see the limits of one revision and the rules of another —
 /// the whole configuration is swapped under a single lock.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SiteLimitConfig {
     pub policy: RateLimitPolicy,
+    /// The site's error pages, built with the configuration.
+    ///
+    /// The pages are pre-built: a rejected request is served the
+    /// bytes as they are, without a copy per rejection (issue #338).
+    pub pages: ErrorPages,
     /// Clients that are exempt from every count and every limit.
     pub whitelist: IpRules,
     /// Clients that are rejected with 403.
@@ -410,9 +521,57 @@ pub struct SiteLimitConfig {
     /// like a bot: a static asset is counted for a listed bot
     /// neither, exactly as it is for anybody else.
     pub bot_limited: BTreeSet<String>,
+    /// The runtime state of the site, filled by
+    /// [`RateLimiter::reconfigure`].
+    ///
+    /// The configuration travels to the request path inside the
+    /// routing revision, so carrying the handle with it saves the
+    /// request a lookup in the limiter's registry — a hash of the
+    /// site name, a read lock on the registry and a second reference
+    /// count on the site name, per request.
+    ///
+    /// The slot is written once, before the revision that carries
+    /// this configuration is published, so a request never sees it
+    /// empty. A configuration that was never reconciled — one the
+    /// limiter does not know — keeps the empty slot and falls back
+    /// to the registry.
+    runtime: Arc<OnceLock<Arc<SiteRuntime>>>,
+}
+
+impl std::fmt::Debug for SiteLimitConfig {
+    /// The runtime state is not part of the dump: it is a lock, three
+    /// rings and a hash map, and none of it describes the
+    /// configuration the operator configured.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SiteLimitConfig")
+            .field("policy", &self.policy)
+            .field("whitelist", &self.whitelist)
+            .field("blacklist", &self.blacklist)
+            .field("bot_limited", &self.bot_limited)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SiteLimitConfig {
+    /// The runtime state of the site, if the limiter has reconciled
+    /// this configuration.
+    ///
+    /// `None` for a configuration the limiter never saw: the request
+    /// path then falls back to the registry, and a site the registry
+    /// does not know either is not counted at all.
+    pub(crate) fn runtime(&self) -> Option<Arc<SiteRuntime>> {
+        self.runtime.get().cloned()
+    }
+
+    /// Publish the runtime state of the site.
+    ///
+    /// The slot is written once. A configuration that is reconciled
+    /// twice keeps the handle it had: the runtime state of a site
+    /// outlives the configuration revisions that describe it.
+    fn publish_runtime(&self, runtime: Arc<SiteRuntime>) {
+        let _ = self.runtime.set(runtime);
+    }
+
     /// Resolve the rule that applies to `ip`.
     ///
     /// The longest prefix wins. A whitelist match beats a blacklist
@@ -455,12 +614,14 @@ pub fn build_limit_configs(
         .iter()
         .map(|name| {
             let policy = policies.get(name).cloned().unwrap_or_default();
+            let pages = ErrorPages::build(&policy);
             let bot_limited = bot_limits.get(name).cloned().unwrap_or_default();
             (
                 name.clone(),
                 SiteLimitConfig {
                     policy,
                     bot_limited,
+                    pages,
                     ..Default::default()
                 },
             )
@@ -655,31 +816,43 @@ enum RejectionOutcome {
     Dropped { dropped: u64 },
 }
 
-/// The mutable per-site runtime state.
-struct SiteState {
-    policy: RateLimitPolicy,
-    /// The site's bot-limited list, as of the last configuration this
-    /// state was built from. A change releases the state (see
-    /// [`SiteState::apply_config`]).
-    bot_limited: BTreeSet<String>,
-    req_epoch: u32,
-    req_epoch_start: Instant,
-    page_epoch: u32,
-    page_epoch_start: Instant,
-    req_ring: Vec<ReqSlot>,
-    page_ring: Vec<PageSlot>,
-    penalty: Vec<PenaltySlot>,
-    counted: u64,
-    req_over_events: u64,
-    page_over_events: u64,
-    throttled: u64,
-    rule_blocks: u64,
-    exempt: u64,
-    untracked: u64,
-    /// The client IPs this site rejected, with their counters.
-    /// Backs the dashboard's live "blocked clients" list and the
-    /// log rate-limit.
-    blocked_ips: HashMap<IpAddr, BlockedIpStat>,
+/// The counters of one site.
+///
+/// Every counter is an atomic: the request path updates them
+/// **outside** every lock, and the publisher reads them without
+/// taking the site's lock at all.
+#[derive(Default)]
+struct SiteCounters {
+    /// Content requests counted since the process started. A static
+    /// asset is counted by neither dimension, so it is not part of
+    /// this figure.
+    counted: AtomicU64,
+    /// Requests that could not be tracked (the ring was full).
+    untracked: AtomicU64,
+    /// 429 responses sent.
+    throttled: AtomicU64,
+    /// 403 responses sent (blacklist).
+    rule_blocks: AtomicU64,
+    /// Requests exempted (whitelist or verified known bot).
+    exempt: AtomicU64,
+    /// Times the request dimension tripped.
+    req_over_events: AtomicU64,
+    /// Times the page dimension tripped.
+    page_over_events: AtomicU64,
+    /// The clients that currently hold a slot in the request ring.
+    ///
+    /// The counter replaces the full scan of the ring the snapshot
+    /// used to walk: a client that takes over a slot adds one, and
+    /// the epoch advance clears the counter. It is the same number
+    /// the scan produced — the scan saw the slots of the current
+    /// epoch, and so does the counter, which is cleared exactly when
+    /// the epoch moves on.
+    ///
+    /// The two can differ for the few instructions in which the
+    /// window is turned over: the counter and the epoch are two
+    /// separate words, and a snapshot that reads between them sees
+    /// the count of the window that just ended.
+    tracked: AtomicUsize,
     /// How many rejections this site dropped because the list of
     /// blocked clients was full (issue #329).
     ///
@@ -690,7 +863,52 @@ struct SiteState {
     /// without a line for the whole of a second episode: its first
     /// drop would carry a lifetime count of, say, 1001, and the
     /// summary's cadence would not fire until 2000.
-    blocked_dropped: u64,
+    blocked_overflow: AtomicU64,
+}
+
+/// The mutable part of a site's runtime state — the hot path.
+///
+/// It holds the two rings and the penalty box, and it is behind its
+/// own lock: the traffic of a site contends for exactly this lock.
+/// The blocked-clients list and the counters live outside it, so a
+/// rejection never holds it while it writes the list, and the
+/// publisher thread never takes it at all.
+struct LimiterState {
+    req_epoch: u32,
+    req_epoch_start: Instant,
+    page_epoch: u32,
+    page_epoch_start: Instant,
+    req_ring: Vec<ReqSlot>,
+    page_ring: Vec<PageSlot>,
+    penalty: Vec<PenaltySlot>,
+}
+
+/// The runtime state of one site.
+///
+/// The state is split by **access pattern**:
+///
+/// * `limiter` — the hot path: the request ring, the page ring and
+///   the penalty box. A counted request takes this lock once.
+/// * `blocked` — the cold path: the clients the site rejected. Only
+///   a rejection and the publisher thread take it, so a rejection
+///   never waits for the traffic of the site.
+/// * `counters` — outside every lock.
+pub(crate) struct SiteRuntime {
+    /// The hot path.
+    limiter: Mutex<LimiterState>,
+    /// The cold path: the client IPs this site rejected, with their
+    /// counters. Backs the dashboard's live "blocked clients" list
+    /// and the log rate-limit.
+    blocked: Mutex<HashMap<IpAddr, BlockedIpStat>>,
+    /// The counters, outside every lock.
+    counters: SiteCounters,
+    /// How many times the hot lock was taken.
+    ///
+    /// A test hook: it pins that the exempt paths take no lock at
+    /// all, that a rejected request takes it once, and that the
+    /// publisher thread never takes it (issue #330).
+    #[cfg(test)]
+    hot_lock_acquisitions: AtomicUsize,
 }
 
 /// The rejection counters of one client IP.
@@ -711,9 +929,13 @@ struct BlockedIpStat {
     /// Wall clock of that first rejection (for the operator).
     first_seen_at: chrono::DateTime<chrono::Utc>,
     /// The country of the first rejection that carried one.
-    country: Option<String>,
+    ///
+    /// An `Arc<str>`: the snapshot copies the list of blocked
+    /// clients under the site's lock, and a plain `String` would
+    /// make that copy copy every user agent (issue #330).
+    country: Option<Arc<str>>,
     /// The region of the first rejection that carried one.
-    region: Option<String>,
+    region: Option<Arc<str>>,
     /// The registry id of the verified known bot the client was
     /// identified as — `None` for every client that is not one.
     ///
@@ -721,7 +943,7 @@ struct BlockedIpStat {
     /// that names a bot replaces the name, a rejection that names none
     /// leaves the recorded name alone — an unidentified request never
     /// clears a known identity.
-    bot_name: Option<String>,
+    bot_name: Option<Arc<str>>,
     /// When the bot name above was observed.
     bot_name_at: Option<Instant>,
     /// What the IP reputation library said about this client
@@ -745,18 +967,16 @@ struct BlockedIpStat {
     /// that carried a user agent replaces it, a rejection that
     /// carried none leaves it alone — an unidentified request never
     /// clears what was seen before.
-    user_agent: Option<String>,
+    user_agent: Option<Arc<str>>,
     /// When the user agent above was observed.
     user_agent_at: Option<Instant>,
     /// When the client was last rejected.
     last_seen: Instant,
 }
 
-impl SiteState {
-    fn new(policy: &RateLimitPolicy, bot_limited: &BTreeSet<String>) -> Self {
+impl LimiterState {
+    fn new(policy: &RateLimitPolicy) -> Self {
         let mut st = Self {
-            policy: policy.clone(),
-            bot_limited: bot_limited.clone(),
             req_epoch: 0,
             req_epoch_start: Instant::now(),
             page_epoch: 0,
@@ -764,15 +984,6 @@ impl SiteState {
             req_ring: Vec::new(),
             page_ring: Vec::new(),
             penalty: Vec::new(),
-            counted: 0,
-            req_over_events: 0,
-            page_over_events: 0,
-            throttled: 0,
-            rule_blocks: 0,
-            exempt: 0,
-            untracked: 0,
-            blocked_ips: HashMap::new(),
-            blocked_dropped: 0,
         };
         st.allocate(policy);
         st
@@ -802,41 +1013,6 @@ impl SiteState {
         }
     }
 
-    /// Apply a new configuration.
-    ///
-    /// A configuration change releases the site's runtime state: the
-    /// counters, the sticky over-limit flags and the penalty box are
-    /// all reset, so the new limits take effect on the very next
-    /// request (an operator who raises a limit must not have to wait
-    /// out the block window of the clients that tripped the old one).
-    ///
-    /// The site's **bot-limited list** is part of that configuration
-    /// (issue #131): removing a bot from the list must not leave it in
-    /// the penalty box, and re-adding it must not make it over the
-    /// limit on the strength of counters it collected before it was
-    /// listed.
-    ///
-    /// An *unchanged* configuration keeps the state — a reload
-    /// triggered by an unrelated admin write must not hand every
-    /// client a fresh window.
-    fn apply_config(&mut self, policy: &RateLimitPolicy, bot_limited: &BTreeSet<String>) {
-        if *policy == self.policy && *bot_limited == self.bot_limited {
-            return;
-        }
-        let structure_changed = policy.enabled != self.policy.enabled
-            || policy.ip_capacity != self.policy.ip_capacity
-            || policy.throttle_capacity != self.policy.throttle_capacity;
-
-        if structure_changed {
-            self.allocate(policy);
-        }
-        // Any configuration change releases the current windows.
-        self.bump_epochs();
-        self.clear_penalty();
-        self.policy = policy.clone();
-        self.bot_limited = bot_limited.clone();
-    }
-
     /// Release every slot by moving to a fresh epoch.
     fn bump_epochs(&mut self) {
         let now = Instant::now();
@@ -855,13 +1031,19 @@ impl SiteState {
     }
 
     /// Advance the request epoch if its window elapsed.
-    fn advance_req_epoch(&mut self, now: Instant, window_secs: u64) {
+    ///
+    /// Reports whether the epoch moved on: the caller clears the
+    /// "tracked clients" counter when it did, because every slot of
+    /// the request ring is free again.
+    fn advance_req_epoch(&mut self, now: Instant, window_secs: u64) -> bool {
+        let before = self.req_epoch;
         advance_epoch(
             &mut self.req_epoch,
             &mut self.req_epoch_start,
             window_secs,
             now,
         );
+        self.req_epoch != before
     }
 
     /// Advance the page epoch if its window elapsed.
@@ -930,6 +1112,217 @@ impl SiteState {
         slot.ip = Some(ip);
         slot.expiry = Some(now + Duration::from_secs(ttl_secs));
     }
+}
+
+impl SiteRuntime {
+    /// Take the hot lock.
+    ///
+    /// The counter is a test hook: it pins that the exempt paths take
+    /// no lock at all, that a rejected request takes it once, and that
+    /// the publisher thread never takes it (issue #330).
+    fn lock_limiter(&self) -> parking_lot::MutexGuard<'_, LimiterState> {
+        #[cfg(test)]
+        self.hot_lock_acquisitions.fetch_add(1, Ordering::Relaxed);
+        self.limiter.lock()
+    }
+
+    /// How many times the hot lock was taken (test hook).
+    #[cfg(test)]
+    fn hot_lock_acquisitions(&self) -> usize {
+        self.hot_lock_acquisitions.load(Ordering::Relaxed)
+    }
+
+    /// Build the runtime state of a site.
+    fn new(policy: &RateLimitPolicy) -> Self {
+        Self {
+            limiter: Mutex::new(LimiterState::new(policy)),
+            blocked: Mutex::new(HashMap::new()),
+            counters: SiteCounters::default(),
+            #[cfg(test)]
+            hot_lock_acquisitions: AtomicUsize::new(0),
+        }
+    }
+
+    /// Apply a new configuration.
+    ///
+    /// A configuration change releases the site's counting windows and
+    /// its penalty box, so the new limits take effect on the very next
+    /// request (an operator who raises a limit must not have to wait
+    /// out the block window of the clients that tripped the old one).
+    /// The lifetime counters — the requests counted, the rejections
+    /// sent — describe the process, not the window, and keep
+    /// counting.
+    ///
+    /// The site's **bot-limited list** is part of that configuration
+    /// (issue #131): removing a bot from the list must not leave it in
+    /// the penalty box, and re-adding it must not make it over the
+    /// limit on the strength of counters it collected before it was
+    /// listed.
+    ///
+    /// An *unchanged* configuration keeps the state — a reload
+    /// triggered by an unrelated admin write must not hand every
+    /// client a fresh window.
+    fn apply_config(&self, old: &SiteLimitConfig, new: &SiteLimitConfig) {
+        if old.policy == new.policy && old.bot_limited == new.bot_limited {
+            return;
+        }
+        let structure_changed = new.policy.enabled != old.policy.enabled
+            || new.policy.ip_capacity != old.policy.ip_capacity
+            || new.policy.throttle_capacity != old.policy.throttle_capacity;
+
+        let mut state = self.lock_limiter();
+        if structure_changed {
+            state.allocate(&new.policy);
+        }
+        // Any configuration change releases the current windows.
+        state.bump_epochs();
+        state.clear_penalty();
+        // The clients the request ring tracked are gone with the
+        // window they belonged to.
+        self.counters.tracked.store(0, Ordering::Relaxed);
+    }
+
+    /// The evaluation of one request against this site's state.
+    ///
+    /// The order of the steps is the contract: the operator's rules
+    /// come first, then the known-bot exemption, then the site's own
+    /// switch. The first three steps touch **no lock at all** — a
+    /// whitelisted client, a verified bot and a site whose limits are
+    /// off never wait for the site's ring (issue #330).
+    fn check(
+        &self,
+        site: &str,
+        cfg: &SiteLimitConfig,
+        ip: IpAddr,
+        bot_name: Option<&str>,
+        target: Option<&str>,
+        geo: ClientGeo<'_>,
+    ) -> LimitDecision {
+        // 1. The operator's rules come first: an explicit block is
+        //    stronger than the implicit crawler exemption.
+        match cfg.rule_match(ip) {
+            Some(RuleKind::Whitelist) => {
+                self.counters.exempt.fetch_add(1, Ordering::Relaxed);
+                return LimitDecision::Allow;
+            }
+            Some(RuleKind::Blacklist) => {
+                self.counters.rule_blocks.fetch_add(1, Ordering::Relaxed);
+                let outcome = self.record_rejection(ip, /* rule_block */ true, geo, bot_name);
+                self.log_rejection(site, ip, outcome, "blacklist", "403", None);
+                return LimitDecision::Blocked;
+            }
+            None => {}
+        }
+
+        // 2. A verified known bot is exempt from every limit — unless
+        //    the site lists it as subject to the limits (issue #131).
+        if let Some(name) = bot_name
+            && !cfg.bot_limited.contains(name)
+        {
+            self.counters.exempt.fetch_add(1, Ordering::Relaxed);
+            return LimitDecision::Allow;
+        }
+
+        // 3. Limits disabled for this site.
+        if !cfg.policy.enabled {
+            return LimitDecision::Allow;
+        }
+
+        let now = Instant::now();
+        let policy = &cfg.policy;
+
+        // 4. A client in the penalty box is rejected without being
+        //    counted again.
+        let mut state = self.lock_limiter();
+        if let Some(remaining) = state.penalty_remaining(ip, now) {
+            self.counters.throttled.fetch_add(1, Ordering::Relaxed);
+            let retry_after = remaining.as_secs().max(1);
+            drop(state);
+            let outcome = self.record_rejection(ip, /* rule_block */ false, geo, bot_name);
+            self.log_rejection(site, ip, outcome, "penalty", "429", Some(retry_after));
+            return LimitDecision::Throttled { retry_after };
+        }
+
+        // 5. A static asset is not content: it is counted by neither
+        //    dimension. The skip comes after the penalty box, so a
+        //    client the limiter has already caught stays rejected even
+        //    when it switches to images.
+        if let Some(target) = target
+            && crate::static_asset::is_static_asset_target(target)
+        {
+            return LimitDecision::Allow;
+        }
+
+        let mut req_over = false;
+        let mut page_over = false;
+        let mut counted = false;
+
+        // 6. The request-count dimension.
+        if policy.req_limit > 0 {
+            if state.advance_req_epoch(now, policy.req_window_secs) {
+                // The window advanced: every slot of the request ring
+                // is free again, so no client holds one.
+                self.counters.tracked.store(0, Ordering::Relaxed);
+            }
+            let outcome = state.count_request(ip, policy.req_limit);
+            counted |= outcome.counted;
+            if outcome.took_over {
+                self.counters.tracked.fetch_add(1, Ordering::Relaxed);
+            }
+            if outcome.untracked {
+                self.counters.untracked.fetch_add(1, Ordering::Relaxed);
+            }
+            if outcome.over {
+                req_over = true;
+                self.counters
+                    .req_over_events
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // 7. The distinct-page dimension.
+        if policy.page_limit > 0 {
+            state.advance_page_epoch(now, policy.page_window_secs);
+            let outcome = state.count_page(ip, target, policy.page_limit);
+            counted |= outcome.counted;
+            if outcome.untracked {
+                self.counters.untracked.fetch_add(1, Ordering::Relaxed);
+            }
+            if outcome.over {
+                page_over = true;
+                self.counters
+                    .page_over_events
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if counted {
+            self.counters.counted.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // 8. The verdict is the union of the two dimensions.
+        if req_over || page_over {
+            self.counters.throttled.fetch_add(1, Ordering::Relaxed);
+            state.insert_penalty(ip, now, policy.throttle_secs);
+            let mut retry_after = 1;
+            if req_over {
+                retry_after =
+                    retry_after.max(state.req_window_remaining(now, policy.req_window_secs));
+            }
+            if page_over {
+                retry_after =
+                    retry_after.max(state.page_window_remaining(now, policy.page_window_secs));
+            }
+            // The hot lock is released before the rejection is
+            // recorded: the blocked-clients list has its own lock, and
+            // the traffic of the site must not queue behind it.
+            drop(state);
+            let outcome = self.record_rejection(ip, /* rule_block */ false, geo, bot_name);
+            self.log_rejection(site, ip, outcome, "limit", "429", Some(retry_after));
+            return LimitDecision::Throttled { retry_after };
+        }
+
+        LimitDecision::Allow
+    }
 
     /// Record a rejection of `ip` and report what it produced.
     ///
@@ -960,26 +1353,29 @@ impl SiteState {
     /// alone — an unidentified request never clears a known identity
     /// (issue #134).
     fn record_rejection(
-        &mut self,
+        &self,
         ip: IpAddr,
         rule_block: bool,
         geo: ClientGeo<'_>,
         bot_name: Option<&str>,
     ) -> RejectionOutcome {
-        if self.blocked_ips.len() >= MAX_BLOCKED_IPS && !self.blocked_ips.contains_key(&ip) {
+        let mut blocked = self.blocked.lock();
+        if blocked.len() >= MAX_BLOCKED_IPS && !blocked.contains_key(&ip) {
             // The list is full — the client is still rejected, it is
             // just not remembered (issue #329). The drop is counted
             // so the site can say in one line how many rejections it
             // is no longer remembering.
-            self.blocked_dropped = self.blocked_dropped.saturating_add(1);
-            return RejectionOutcome::Dropped {
-                dropped: self.blocked_dropped,
-            };
+            let dropped = self
+                .counters
+                .blocked_overflow
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            return RejectionOutcome::Dropped { dropped };
         }
         let now = Instant::now();
         // `or_insert_with`, not `or_insert`: the wall clock is only
         // read when the record is created.
-        let stat = self.blocked_ips.entry(ip).or_insert_with(|| BlockedIpStat {
+        let stat = blocked.entry(ip).or_insert_with(|| BlockedIpStat {
             rule_blocks: 0,
             throttled: 0,
             total: 0,
@@ -1010,12 +1406,12 @@ impl SiteState {
         // through exit nodes, first seen without a region and later
         // seen in another country).
         if stat.country.is_none() {
-            stat.country = geo.country.map(str::to_string);
+            stat.country = geo.country.map(Arc::from);
         }
         if stat.region.is_none()
             && (geo.country.is_none() || geo.country == stat.country.as_deref())
         {
-            stat.region = geo.region.map(str::to_string);
+            stat.region = geo.region.map(Arc::from);
         }
         // The bot name: the most recent observation that named a bot
         // wins. A rejection without a bot identity leaves the recorded
@@ -1023,49 +1419,63 @@ impl SiteState {
         if let Some(name) = bot_name
             && !name.is_empty()
         {
-            stat.bot_name = Some(name.to_string());
+            stat.bot_name = Some(Arc::from(name));
             stat.bot_name_at = Some(now);
         }
         RejectionOutcome::Remembered { total: stat.total }
     }
 
-    /// Record the reputation verdict of a client (issue #141).
+    /// Record the evidence of a rejection and report whether the
+    /// rejection is due a line of its own.
     ///
-    /// The verdict is attached to the client's row, which the
-    /// dashboard's "top over-limit clients" table shows. A client that
-    /// was never rejected has no row and is not remembered: the
-    /// reputation library is only consulted on the throttle path, so
-    /// a verdict always belongs to a client the limiter rejected.
-    fn record_badbot_verdict(&mut self, ip: IpAddr, verdict: crate::reputation::BadbotVerdict) {
-        let Some(stat) = self.blocked_ips.get_mut(&ip) else {
-            return;
-        };
-        stat.badbot = Some(verdict);
-        stat.badbot_at = Some(Instant::now());
-    }
-
-    /// Record the `User-Agent` a rejected client sent (issue #149).
-    ///
-    /// The user agent is attached to the client's row, which the
-    /// rate-limit tables show: it is what tells a scraper from a
-    /// misconfigured crawler from a residential client.
+    /// The evidence is the `User-Agent` the client sent (issue #149)
+    /// and what the IP reputation library said about it (issue
+    /// #141). Both are attached to the client's row, which the
+    /// rate-limit tables show.
     ///
     /// A client the limiter never rejected has no row and is not
-    /// remembered — the gateway only records the user agent of a
+    /// remembered — the gateway only records the evidence of a
     /// request it has just rejected.
     ///
     /// The **most recent** observation that carried one wins: a
     /// request without a user agent leaves the recorded one alone,
     /// exactly like the bot name (issue #134).
-    fn record_user_agent(&mut self, ip: IpAddr, user_agent: Option<&str>) {
-        let Some(ua) = user_agent.filter(|u| !u.is_empty()) else {
-            return;
+    ///
+    /// The return value is the log cadence: the client's own counter
+    /// decides whether the rejection gets a line — the first one,
+    /// then every [`LOG_EVERY`]-th one. A client the limiter does
+    /// **not** remember — the list of blocked clients is full — has
+    /// no counter of its own, so it gets no line (issue #329).
+    ///
+    /// The whole recording takes the cold lock **once**, so the
+    /// rejected path does not walk the site's lock again for the
+    /// user agent, again for the verdict and again for the cadence.
+    fn record_rejection_details(
+        &self,
+        ip: IpAddr,
+        user_agent: Option<&str>,
+        verdict: Option<crate::reputation::BadbotVerdict>,
+    ) -> bool {
+        // The user agent is cut down and copied **before** the lock:
+        // the truncation depends on the argument alone, and the copy
+        // is an allocation — neither belongs in the critical section
+        // (issue #330).
+        let user_agent = user_agent
+            .filter(|u| !u.is_empty())
+            .map(|ua| Arc::from(truncate_user_agent(ua)));
+        let mut blocked = self.blocked.lock();
+        let Some(stat) = blocked.get_mut(&ip) else {
+            return false;
         };
-        let Some(stat) = self.blocked_ips.get_mut(&ip) else {
-            return;
-        };
-        stat.user_agent = Some(truncate_user_agent(ua));
-        stat.user_agent_at = Some(Instant::now());
+        if let Some(ua) = user_agent {
+            stat.user_agent = Some(ua);
+            stat.user_agent_at = Some(Instant::now());
+        }
+        if let Some(verdict) = verdict {
+            stat.badbot = Some(verdict);
+            stat.badbot_at = Some(Instant::now());
+        }
+        should_log(stat.total)
     }
 
     /// Log a rejection of a client.
@@ -1120,25 +1530,6 @@ impl SiteState {
         }
     }
 
-    /// Whether this rejection of the client should be logged.
-    ///
-    /// A client the limiter **remembers** has a counter, and the line
-    /// follows that counter's cadence: the first rejection, then every
-    /// [`LOG_EVERY`]-th one.
-    ///
-    /// A client the limiter does **not** remember — the list of
-    /// blocked clients is full — has no counter of its own to rate
-    /// limit with, so its line is not written (issue #329): the
-    /// limiter's own summary already says the list is full, and one
-    /// line per rejected client is exactly the flood the counter
-    /// exists to stop.
-    fn should_log_rejection(&self, ip: IpAddr) -> bool {
-        match self.blocked_ips.get(&ip) {
-            Some(stat) => should_log(stat.total),
-            None => false,
-        }
-    }
-
     /// Drop the clients that have not been rejected for a while.
     ///
     /// The list of blocked clients is a live view of the rejections,
@@ -1149,24 +1540,39 @@ impl SiteState {
     ///
     /// A list that has room again starts a new saturation episode,
     /// so the drop counter restarts with it — see
-    /// [`SiteState::blocked_dropped`].
+    /// [`SiteCounters::blocked_overflow`].
     ///
     /// `now` is a parameter so the test can move the clock forward
     /// instead of waiting for it.
-    fn sweep_expired_blocked_ips(&mut self, now: Instant) {
-        self.blocked_ips.retain(|_, stat| {
+    fn sweep_expired_blocked_ips(&self, now: Instant) {
+        let mut blocked = self.blocked.lock();
+        blocked.retain(|_, stat| {
             // `saturating_duration_since`, not `duration_since`: a
             // request thread can record a rejection between the
             // clock reading and this lock, so `last_seen` may be
             // *after* `now`.
             now.saturating_duration_since(stat.last_seen) < BLOCKED_IP_TTL
         });
-        if self.blocked_ips.len() < MAX_BLOCKED_IPS {
+        if blocked.len() < MAX_BLOCKED_IPS {
             // The list has room again: the next client is
             // remembered, and the next episode's drops start their
             // count from one.
-            self.blocked_dropped = 0;
+            self.counters.blocked_overflow.store(0, Ordering::Relaxed);
         }
+    }
+
+    /// A shallow copy of the clients this site rejected.
+    ///
+    /// The copy is taken under the cold lock and the formatting of the
+    /// rows happens outside it: the four string fields of a row are
+    /// `Arc<str>`, so the copy is a refcount bump and not a copy of
+    /// the user agent (issue #330).
+    fn blocked_snapshot(&self) -> Vec<(IpAddr, BlockedIpStat)> {
+        let blocked = self.blocked.lock();
+        blocked
+            .iter()
+            .map(|(ip, stat)| (*ip, stat.clone()))
+            .collect()
     }
 }
 
@@ -1205,8 +1611,13 @@ fn window_remaining(window_secs: u64, epoch_start: Instant, now: Instant) -> u64
 
 /// Whether this occurrence of an event should be logged: the first
 /// one, then every [`LOG_EVERY`]-th.
+///
+/// A count of **zero** is never logged. Zero is a multiple of every
+/// number, so a counter that never moved would otherwise pass the
+/// "every LOG_EVERY-th" test and produce a line per event — the
+/// flood the counter exists to stop (issue #330).
 fn should_log(count: u64) -> bool {
-    count == 1 || count.is_multiple_of(LOG_EVERY)
+    count != 0 && (count == 1 || count.is_multiple_of(LOG_EVERY))
 }
 
 /// Cut a user agent down to at most [`MAX_USER_AGENT_BYTES`] bytes.
@@ -1453,7 +1864,7 @@ pub struct RateLimitSnapshot {
 /// the routing table; this struct owns the *counters*, which are
 /// in-memory only and reset when the process restarts.
 pub struct RateLimiter {
-    sites: Arc<RwLock<HashMap<String, Arc<Mutex<SiteState>>>>>,
+    sites: Arc<RwLock<HashMap<String, SiteEntry>>>,
     published: Arc<RwLock<Arc<RateLimitSnapshot>>>,
     shutdown: Arc<AtomicBool>,
     /// Sleep handle of the publisher thread — notified on shutdown so
@@ -1461,6 +1872,20 @@ pub struct RateLimiter {
     wake: Arc<(Mutex<()>, Condvar)>,
     started_at: Instant,
     thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// One site's entry in the limiter's registry.
+///
+/// The entry carries the site's runtime state **and** the
+/// configuration the state was reconciled with: the publisher reads
+/// the policy from the configuration (it is immutable, so it needs no
+/// lock) and the reconciliation compares the new configuration
+/// against this one.
+struct SiteEntry {
+    /// The runtime state of the site.
+    runtime: Arc<SiteRuntime>,
+    /// The configuration this entry was reconciled with.
+    config: Arc<SiteLimitConfig>,
 }
 
 impl RateLimiter {
@@ -1474,8 +1899,7 @@ impl RateLimiter {
         let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let started_at = Instant::now();
 
-        let sites: Arc<RwLock<HashMap<String, Arc<Mutex<SiteState>>>>> =
-            Arc::new(RwLock::new(HashMap::new()));
+        let sites: Arc<RwLock<HashMap<String, SiteEntry>>> = Arc::new(RwLock::new(HashMap::new()));
         let sites_t = Arc::clone(&sites);
         let published_t = Arc::clone(&published);
         let shutdown_t = Arc::clone(&shutdown);
@@ -1526,24 +1950,62 @@ impl RateLimiter {
 
     /// Rebuild the runtime state for the given configurations.
     ///
-    /// Called on every index reload. Sites that disappeared (or whose
-    /// limits were turned off) lose their runtime state; sites whose
-    /// policy changed keep their counters unless the ring capacity or
-    /// the window lengths changed.
+    /// Called on every index reload. A site that disappeared loses its
+    /// runtime state; a site whose policy or bot-limited list changed
+    /// releases its counting windows and its penalty box, so the new
+    /// limits take effect on the very next request.
+    ///
+    /// The runtime state of a site outlives the configuration
+    /// revisions that describe it: the registry keeps it, and the
+    /// configuration that goes out with the new routing revision
+    /// carries a handle to it (see [`SiteLimitConfig::runtime`]).
+    /// The handle is filled **before** the revision is published, so
+    /// a request never sees an empty one.
     pub fn reconfigure(&self, configs: &HashMap<String, Arc<SiteLimitConfig>>) {
         let mut sites = self.sites.write();
-        sites.retain(|name, state| {
+        sites.retain(|name, entry| {
             let Some(cfg) = configs.get(name) else {
+                // The site is gone: its runtime state goes with it.
                 return false;
             };
-            state.lock().apply_config(&cfg.policy, &cfg.bot_limited);
+            // `apply_config` owns the comparison: an unchanged
+            // configuration keeps the state, and it decides that
+            // before it takes the site's lock.
+            entry.runtime.apply_config(&entry.config, cfg);
             true
         });
+
         for (name, cfg) in configs {
-            sites.entry(name.clone()).or_insert_with(|| {
-                Arc::new(Mutex::new(SiteState::new(&cfg.policy, &cfg.bot_limited)))
-            });
+            let runtime = cfg
+                .runtime()
+                .or_else(|| sites.get(name).map(|entry| entry.runtime.clone()))
+                .unwrap_or_else(|| Arc::new(SiteRuntime::new(&cfg.policy)));
+            cfg.publish_runtime(runtime.clone());
+            sites.insert(
+                name.clone(),
+                SiteEntry {
+                    runtime,
+                    config: cfg.clone(),
+                },
+            );
         }
+    }
+
+    /// The runtime state of a site.
+    ///
+    /// The configuration carries the handle, so the request path does
+    /// not look the site up in the registry — the lookup is the
+    /// fallback for a configuration the limiter never reconciled.
+    fn runtime_for(&self, site: &str, cfg: Option<&SiteLimitConfig>) -> Option<Arc<SiteRuntime>> {
+        if let Some(cfg) = cfg
+            && let Some(runtime) = cfg.runtime()
+        {
+            return Some(runtime);
+        }
+        self.sites
+            .read()
+            .get(site)
+            .map(|entry| entry.runtime.clone())
     }
 
     /// Evaluate the limits for one request.
@@ -1579,7 +2041,7 @@ impl RateLimiter {
             // limited (it is still forwarded).
             return LimitDecision::Allow;
         };
-        let Some(state) = self.sites.read().get(site).cloned() else {
+        let Some(runtime) = self.runtime_for(site, Some(cfg)) else {
             // The site is not known to the limiter (should not happen
             // — every site in the index has an entry). Fail open.
             return match cfg.rule_match(ip) {
@@ -1587,70 +2049,56 @@ impl RateLimiter {
                 _ => LimitDecision::Allow,
             };
         };
-        state.lock().check(site, cfg, ip, bot_name, target, geo)
+        runtime.check(site, cfg, ip, bot_name, target, geo)
     }
 
-    /// Record what the IP reputation library said about a client
-    /// (issue #141).
+    /// Record the evidence of a rejection and report whether the
+    /// rejection is due a line of its own.
     ///
-    /// Called by the proxy after the limiter decided to throttle a
-    /// client and the library answered for its address. The verdict is
-    /// **not** part of the limiter's decision — the limiter's counters
-    /// and its verdict stay exactly what they were — the recording
-    /// only exists so the operator can see on the rate-limit page why
-    /// a client was escalated.
-    ///
-    /// A client the limiter never rejected is not recorded: there is
-    /// no row to attach the verdict to.
-    pub fn record_badbot_verdict(
-        &self,
-        site: &str,
-        ip: IpAddr,
-        verdict: crate::reputation::BadbotVerdict,
-    ) {
-        let Some(state) = self.sites.read().get(site).cloned() else {
-            return;
-        };
-        state.lock().record_badbot_verdict(ip, verdict);
-    }
-
-    /// Record the `User-Agent` a rejected client sent (issue #149).
-    ///
-    /// Called by the proxy for every request the limiter rejected, so
-    /// the operator can tell a scraper from a misconfigured crawler
-    /// from a residential client without leaving the admin UI.
+    /// The evidence is the `User-Agent` the client sent (issue #149)
+    /// and what the IP reputation library said about it (issue #141).
+    /// Both are attached to the row of a client that was already
+    /// rejected, so the operator can tell a scraper from a
+    /// misconfigured crawler from a residential client without
+    /// leaving the admin UI.
     ///
     /// The recording never changes the limiter's verdict — it only
     /// annotates the row of a client that was already rejected. A
     /// client the limiter never rejected is not recorded: there is
-    /// no row to attach the user agent to. An unknown site is a
-    /// no-op.
-    pub fn record_user_agent(&self, site: &str, ip: IpAddr, user_agent: Option<&str>) {
-        let Some(state) = self.sites.read().get(site).cloned() else {
-            return;
-        };
-        state.lock().record_user_agent(ip, user_agent);
-    }
-
-    /// Whether a rejection of this client should reach the log.
+    /// no row to attach the evidence to.
     ///
-    /// The limiter logs the first rejection of a client and then every
-    /// [`LOG_EVERY`]-th one, so an attack cannot flood the log. A
-    /// caller that writes its **own** rejection line — the escalation
-    /// the reputation check produces (issue #141) — asks here, so its
-    /// line follows the same cadence as the limiter's.
-    ///
-    /// The count is the client's rejection counter, which
-    /// [`Self::check`] has already incremented. A client the limiter
-    /// does **not** remember — the list of blocked clients is full —
-    /// has no counter of its own and is not logged: the limiter's own
+    /// The return value is the log cadence: the client's own counter
+    /// decides whether the rejection gets a line — the first one,
+    /// then every [`LOG_EVERY`]-th one. A caller that writes its
+    /// **own** rejection line — the escalation the reputation check
+    /// produces (issue #141) — uses it, so its line follows the same
+    /// cadence as the limiter's. A client the limiter does **not**
+    /// remember — the list of blocked clients is full — has no
+    /// counter of its own and is not logged: the limiter's own
     /// summary already says the list is full (issue #329). An unknown
     /// **site** fails open: the line is written.
-    pub fn should_log_rejection(&self, site: &str, ip: IpAddr) -> bool {
-        let Some(state) = self.sites.read().get(site).cloned() else {
+    ///
+    /// The whole recording takes the site's cold lock **once**, so
+    /// the rejected path does not walk the lock again for the user
+    /// agent, again for the verdict and again for the cadence.
+    ///
+    /// `cfg` is the site's configuration — the request path has it
+    /// at hand, and it carries the handle to the site's runtime
+    /// state. A caller that does not have it passes `None`: the
+    /// limiter then finds the site in its registry.
+    pub fn record_rejection_details(
+        &self,
+        site: &str,
+        cfg: Option<&SiteLimitConfig>,
+        ip: IpAddr,
+        user_agent: Option<&str>,
+        verdict: Option<crate::reputation::BadbotVerdict>,
+    ) -> bool {
+        let Some(runtime) = self.runtime_for(site, cfg) else {
+            // An unknown **site** fails open: the line is written.
             return true;
         };
-        state.lock().should_log_rejection(ip)
+        runtime.record_rejection_details(ip, user_agent, verdict)
     }
 
     /// The latest published snapshot.
@@ -1723,7 +2171,7 @@ struct MergedBlocked {
 /// it (issue #329); a reader that only wants a reading does not
 /// mutate the state it reads.
 fn build_snapshot(
-    sites: &RwLock<HashMap<String, Arc<Mutex<SiteState>>>>,
+    sites: &RwLock<HashMap<String, SiteEntry>>,
     started_at: Instant,
     sweep: bool,
 ) -> RateLimitSnapshot {
@@ -1735,37 +2183,38 @@ fn build_snapshot(
     // The rejected clients, merged across the sites.
     let mut blocked: HashMap<IpAddr, MergedBlocked> = HashMap::new();
 
-    for (name, state) in sites.iter() {
-        let mut state = state.lock();
+    for (name, entry) in sites.iter() {
+        let runtime = &entry.runtime;
+        let policy = &entry.config.policy;
         if sweep {
-            // The sweep rides on the lock the snapshot takes anyway
-            // — one lock per site per tick, not two.
-            state.sweep_expired_blocked_ips(now);
+            // The sweep takes the cold lock — the list of blocked
+            // clients — and never the hot one: the traffic of the
+            // site does not wait for the publisher (issue #330).
+            runtime.sweep_expired_blocked_ips(now);
         }
-        let tracked = state
-            .req_ring
-            .iter()
-            .filter(|s| s.ip.is_some() && s.epoch == state.req_epoch)
-            .count();
+        // The counters and the number of tracked clients are atomics:
+        // the snapshot reads them without taking the site's lock at
+        // all (issue #330).
+        let counters = &runtime.counters;
         let stat = SiteLimitStat {
             site: name.clone(),
-            enabled: state.policy.enabled,
-            req_limit: state.policy.req_limit,
-            req_window_secs: state.policy.req_window_secs,
-            page_limit: state.policy.page_limit,
-            page_window_secs: state.policy.page_window_secs,
-            ip_capacity: state.policy.ip_capacity,
-            throttle_capacity: state.policy.throttle_capacity,
-            throttle_secs: state.policy.throttle_secs,
-            tracked_clients: tracked,
-            counted: state.counted,
-            untracked: state.untracked,
-            req_over_events: state.req_over_events,
-            page_over_events: state.page_over_events,
-            throttled: state.throttled,
-            rule_blocks: state.rule_blocks,
-            exempt: state.exempt,
-            custom_429: state.policy.custom_429_body.is_some(),
+            enabled: policy.enabled,
+            req_limit: policy.req_limit,
+            req_window_secs: policy.req_window_secs,
+            page_limit: policy.page_limit,
+            page_window_secs: policy.page_window_secs,
+            ip_capacity: policy.ip_capacity,
+            throttle_capacity: policy.throttle_capacity,
+            throttle_secs: policy.throttle_secs,
+            tracked_clients: counters.tracked.load(Ordering::Relaxed),
+            counted: counters.counted.load(Ordering::Relaxed),
+            untracked: counters.untracked.load(Ordering::Relaxed),
+            req_over_events: counters.req_over_events.load(Ordering::Relaxed),
+            page_over_events: counters.page_over_events.load(Ordering::Relaxed),
+            throttled: counters.throttled.load(Ordering::Relaxed),
+            rule_blocks: counters.rule_blocks.load(Ordering::Relaxed),
+            exempt: counters.exempt.load(Ordering::Relaxed),
+            custom_429: policy.custom_429_body.is_some(),
         };
         if stat.enabled {
             totals.enabled_sites += 1;
@@ -1777,21 +2226,23 @@ fn build_snapshot(
         totals.rule_blocks += stat.rule_blocks;
         totals.exempt += stat.exempt;
 
-        for (ip, stat) in state.blocked_ips.iter() {
+        // The list of blocked clients: one cold lock, a shallow copy,
+        // and the formatting of the rows outside it.
+        for (ip, client) in runtime.blocked_snapshot() {
             top.push(OverLimitClient {
                 site: name.clone(),
                 ip: ip.to_string(),
-                country: stat.country.clone(),
-                region: stat.region.clone(),
-                bot_name: stat.bot_name.clone(),
-                badbot: stat.badbot,
-                user_agent: stat.user_agent.clone(),
-                rule_blocks: stat.rule_blocks,
-                throttled: stat.throttled,
-                first_seen_secs: now.duration_since(stat.first_seen).as_secs(),
-                first_seen_at: stat.first_seen_at,
+                country: client.country.as_ref().map(|c| c.to_string()),
+                region: client.region.as_ref().map(|r| r.to_string()),
+                bot_name: client.bot_name.as_ref().map(|b| b.to_string()),
+                badbot: client.badbot,
+                user_agent: client.user_agent.as_ref().map(|u| u.to_string()),
+                rule_blocks: client.rule_blocks,
+                throttled: client.throttled,
+                first_seen_secs: now.duration_since(client.first_seen).as_secs(),
+                first_seen_at: client.first_seen_at,
             });
-            let entry = blocked.entry(*ip).or_insert_with(|| MergedBlocked {
+            let entry = blocked.entry(ip).or_insert_with(|| MergedBlocked {
                 client: BlockedClient {
                     ip: ip.to_string(),
                     site: name.clone(),
@@ -1802,34 +2253,34 @@ fn build_snapshot(
                     throttled: 0,
                     last_seen_secs: 0,
                 },
-                site_at: stat.last_seen,
+                site_at: client.last_seen,
                 bot_at: None,
                 badbot_at: None,
                 ua_at: None,
             });
-            entry.client.rule_blocks = entry.client.rule_blocks.saturating_add(stat.rule_blocks);
-            entry.client.throttled = entry.client.throttled.saturating_add(stat.throttled);
+            entry.client.rule_blocks = entry.client.rule_blocks.saturating_add(client.rule_blocks);
+            entry.client.throttled = entry.client.throttled.saturating_add(client.throttled);
             // The site that rejected the client last wins.
-            if stat.last_seen >= entry.site_at {
+            if client.last_seen >= entry.site_at {
                 entry.client.site = name.clone();
-                entry.site_at = stat.last_seen;
+                entry.site_at = client.last_seen;
             }
             // The bot name of the most recent observation that named
             // one wins (issue #134). A site that did not name a bot
             // never clears the name another site recorded — the merge
             // iterates a `HashMap`, so "first one wins" would let the
             // column change between two renders of the same state.
-            if let (Some(name), Some(at)) = (&stat.bot_name, stat.bot_name_at)
+            if let (Some(bot), Some(at)) = (&client.bot_name, client.bot_name_at)
                 && entry.bot_at.is_none_or(|seen| at >= seen)
             {
-                entry.client.bot_name = Some(name.clone());
+                entry.client.bot_name = Some(bot.to_string());
                 entry.bot_at = Some(at);
             }
             // The reputation verdict of the most recent observation
             // that carried one wins (issue #141), by the same rule as
             // the bot name: a site that produced no verdict never
             // clears the verdict another site recorded.
-            if let (Some(verdict), Some(at)) = (stat.badbot, stat.badbot_at)
+            if let (Some(verdict), Some(at)) = (client.badbot, client.badbot_at)
                 && entry.badbot_at.is_none_or(|seen| at >= seen)
             {
                 entry.client.badbot = Some(verdict);
@@ -1839,13 +2290,13 @@ fn build_snapshot(
             // carried one wins (issue #149), by the same rule as the
             // bot name: a site that recorded no user agent never
             // clears the one another site recorded.
-            if let (Some(ua), Some(at)) = (&stat.user_agent, stat.user_agent_at)
+            if let (Some(ua), Some(at)) = (&client.user_agent, client.user_agent_at)
                 && entry.ua_at.is_none_or(|seen| at >= seen)
             {
-                entry.client.user_agent = Some(ua.clone());
+                entry.client.user_agent = Some(ua.to_string());
                 entry.ua_at = Some(at);
             }
-            entry.client.last_seen_secs = now.duration_since(stat.last_seen).as_secs();
+            entry.client.last_seen_secs = now.duration_since(client.last_seen).as_secs();
         }
         out.push(stat);
     }
@@ -1876,135 +2327,41 @@ fn build_snapshot(
     }
 }
 
-impl SiteState {
-    /// The evaluation of one request against this site's state.
-    fn check(
-        &mut self,
-        site: &str,
-        cfg: &SiteLimitConfig,
-        ip: IpAddr,
-        bot_name: Option<&str>,
-        target: Option<&str>,
-        geo: ClientGeo<'_>,
-    ) -> LimitDecision {
-        // 1. The operator's rules come first: an explicit block is
-        //    stronger than the implicit crawler exemption.
-        match cfg.rule_match(ip) {
-            Some(RuleKind::Whitelist) => {
-                self.exempt += 1;
-                return LimitDecision::Allow;
-            }
-            Some(RuleKind::Blacklist) => {
-                self.rule_blocks += 1;
-                let outcome = self.record_rejection(ip, /* rule_block */ true, geo, bot_name);
-                self.log_rejection(site, ip, outcome, "blacklist", "403", None);
-                return LimitDecision::Blocked;
-            }
-            None => {}
-        }
+/// What one counting step produced.
+#[derive(Clone, Copy, Debug, Default)]
+struct CountOutcome {
+    /// The client is over the limit of this dimension.
+    over: bool,
+    /// The request was counted against the client's slot.
+    counted: bool,
+    /// The client took over a slot that was free — it holds one now.
+    ///
+    /// Only the request ring counts: the number of clients the ring
+    /// tracks is the number of slots it holds.
+    took_over: bool,
+    /// The client could not be tracked — the slot was held by
+    /// somebody else.
+    untracked: bool,
+}
 
-        // 2. A verified known bot is exempt from every limit — unless
-        //    the site lists it as subject to the limits (issue #131).
-        if let Some(name) = bot_name
-            && !cfg.bot_limited.contains(name)
-        {
-            self.exempt += 1;
-            return LimitDecision::Allow;
-        }
-
-        // 3. Limits disabled for this site.
-        if !cfg.policy.enabled {
-            return LimitDecision::Allow;
-        }
-
-        let now = Instant::now();
-        let policy = &cfg.policy;
-
-        // 4. A client in the penalty box is rejected without being
-        //    counted again.
-        if let Some(remaining) = self.penalty_remaining(ip, now) {
-            self.throttled += 1;
-            let retry_after = remaining.as_secs().max(1);
-            let outcome = self.record_rejection(ip, /* rule_block */ false, geo, bot_name);
-            self.log_rejection(site, ip, outcome, "penalty", "429", Some(retry_after));
-            return LimitDecision::Throttled { retry_after };
-        }
-
-        // 5. A static asset is not content: it is counted by neither
-        //    dimension. The skip comes after the penalty box, so a
-        //    client the limiter has already caught stays rejected even
-        //    when it switches to images.
-        if let Some(target) = target
-            && crate::static_asset::is_static_asset_target(target)
-        {
-            return LimitDecision::Allow;
-        }
-
-        let mut req_over = false;
-        let mut page_over = false;
-        let mut tracked = false;
-
-        // 6. The request-count dimension.
-        if policy.req_limit > 0 {
-            self.advance_req_epoch(now, policy.req_window_secs);
-            let (over, was_tracked) = self.count_request(ip, policy.req_limit);
-            tracked |= was_tracked;
-            if over {
-                req_over = true;
-                self.req_over_events += 1;
-            }
-        }
-
-        // 7. The distinct-page dimension.
-        if policy.page_limit > 0 {
-            self.advance_page_epoch(now, policy.page_window_secs);
-            let (over, was_tracked) = self.count_page(ip, target, policy.page_limit);
-            tracked |= was_tracked;
-            if over {
-                page_over = true;
-                self.page_over_events += 1;
-            }
-        }
-        if tracked {
-            self.counted += 1;
-        }
-
-        // 8. The verdict is the union of the two dimensions.
-        if req_over || page_over {
-            self.throttled += 1;
-            self.insert_penalty(ip, now, policy.throttle_secs);
-            let mut retry_after = 1;
-            if req_over {
-                retry_after =
-                    retry_after.max(self.req_window_remaining(now, policy.req_window_secs));
-            }
-            if page_over {
-                retry_after =
-                    retry_after.max(self.page_window_remaining(now, policy.page_window_secs));
-            }
-            let outcome = self.record_rejection(ip, /* rule_block */ false, geo, bot_name);
-            self.log_rejection(site, ip, outcome, "limit", "429", Some(retry_after));
-            return LimitDecision::Throttled { retry_after };
-        }
-
-        LimitDecision::Allow
-    }
-
+impl LimiterState {
     /// Count one request in the request ring.
     ///
-    /// Returns `(over_the_limit, was_tracked)`. A client whose slot is
-    /// held by somebody else is not counted and not limited (fail
-    /// open).
-    fn count_request(&mut self, ip: IpAddr, limit: u32) -> (bool, bool) {
+    /// A client whose slot is held by somebody else is not counted and
+    /// not limited (fail open).
+    fn count_request(&mut self, ip: IpAddr, limit: u32) -> CountOutcome {
         let Some(idx) = Self::slot_index(self.req_ring.len(), &ip) else {
-            self.untracked += 1;
-            return (false, false);
+            return CountOutcome {
+                untracked: true,
+                ..Default::default()
+            };
         };
         let epoch = self.req_epoch;
         let (stale, empty, mine) = {
             let slot = &self.req_ring[idx];
             (slot.epoch != epoch, slot.ip.is_none(), slot.ip == Some(ip))
         };
+        let mut took_over = false;
         if stale || empty {
             // The slot was written in an older window (or is unused) —
             // take it over and start a fresh count.
@@ -2014,12 +2371,15 @@ impl SiteState {
             slot.count = 0;
             slot.over = false;
             slot.over_events = 0;
+            took_over = true;
         } else if !mine {
             // The slot is held by *another* client in the current
             // window — the incumbent is never evicted, so the newcomer
             // is left untracked (and therefore unlimited).
-            self.untracked += 1;
-            return (false, false);
+            return CountOutcome {
+                untracked: true,
+                ..Default::default()
+            };
         }
         let over;
         {
@@ -2031,16 +2391,21 @@ impl SiteState {
             }
             over = slot.over;
         }
-        (over, true)
+        CountOutcome {
+            over,
+            counted: true,
+            took_over,
+            untracked: false,
+        }
     }
 
     /// Count one distinct page in the page ring.
-    ///
-    /// Returns `(over_the_limit, was_tracked)`.
-    fn count_page(&mut self, ip: IpAddr, key: Option<&str>, limit: u32) -> (bool, bool) {
+    fn count_page(&mut self, ip: IpAddr, key: Option<&str>, limit: u32) -> CountOutcome {
         let Some(idx) = Self::slot_index(self.page_ring.len(), &ip) else {
-            self.untracked += 1;
-            return (false, false);
+            return CountOutcome {
+                untracked: true,
+                ..Default::default()
+            };
         };
         let epoch = self.page_epoch;
         let (stale, empty, mine) = {
@@ -2055,8 +2420,10 @@ impl SiteState {
             slot.over = false;
             slot.over_limit = 0;
         } else if !mine {
-            self.untracked += 1;
-            return (false, false);
+            return CountOutcome {
+                untracked: true,
+                ..Default::default()
+            };
         }
         let over;
         {
@@ -2074,7 +2441,12 @@ impl SiteState {
             }
             over = slot.over;
         }
-        (over, true)
+        CountOutcome {
+            over,
+            counted: true,
+            took_over: false,
+            untracked: false,
+        }
     }
 }
 

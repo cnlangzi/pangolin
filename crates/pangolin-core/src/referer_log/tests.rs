@@ -71,6 +71,19 @@ fn entry_at(
     )
 }
 
+/// The entry the fan-out sinks take: a shared one (issue #335) — the
+/// ring buffer, the writer queue and the live channel hold the same
+/// allocation.
+fn arc_at(
+    referer_host: &str,
+    host: &str,
+    path: &str,
+    ip: &str,
+    ts: DateTime<Utc>,
+) -> Arc<RefererLogEntry> {
+    Arc::new(entry_at(referer_host, host, path, ip, ts))
+}
+
 /// Write `entries` into `dir` as the JSONL file for `day`.
 fn seed_file(dir: &Path, day: NaiveDate, entries: &[RefererLogEntry]) {
     std::fs::create_dir_all(dir).unwrap();
@@ -225,16 +238,16 @@ fn entry_without_a_ua_key_still_parses() {
 #[test]
 fn buffer_capacity_zero_is_noop() {
     let buf = RefererLogBuffer::new(0);
-    buf.push(entry_at("a.example", "example.com", "/", "1.2.3.4", ts(0)));
+    buf.push(arc_at("a.example", "example.com", "/", "1.2.3.4", ts(0)));
     assert!(buf.snapshot().is_empty());
 }
 
 #[test]
 fn buffer_evicts_oldest_on_overflow() {
     let buf = RefererLogBuffer::new(2);
-    buf.push(entry_at("a.example", "example.com", "/1", "1.2.3.4", ts(0)));
-    buf.push(entry_at("b.example", "example.com", "/2", "1.2.3.4", ts(1)));
-    buf.push(entry_at("c.example", "example.com", "/3", "1.2.3.4", ts(2)));
+    buf.push(arc_at("a.example", "example.com", "/1", "1.2.3.4", ts(0)));
+    buf.push(arc_at("b.example", "example.com", "/2", "1.2.3.4", ts(1)));
+    buf.push(arc_at("c.example", "example.com", "/3", "1.2.3.4", ts(2)));
     let snap = buf.snapshot();
     assert_eq!(snap.len(), 2);
     assert_eq!(snap[0].path, "/2");
@@ -244,8 +257,8 @@ fn buffer_evicts_oldest_on_overflow() {
 #[test]
 fn buffer_snapshot_chronological_order() {
     let buf = RefererLogBuffer::new(10);
-    buf.push(entry_at("a.example", "example.com", "/1", "1.2.3.4", ts(0)));
-    buf.push(entry_at("b.example", "example.com", "/2", "1.2.3.4", ts(1)));
+    buf.push(arc_at("a.example", "example.com", "/1", "1.2.3.4", ts(0)));
+    buf.push(arc_at("b.example", "example.com", "/2", "1.2.3.4", ts(1)));
     let snap = buf.snapshot();
     assert_eq!(snap[0].path, "/1");
     assert_eq!(snap[1].path, "/2");
@@ -274,7 +287,7 @@ async fn writer_appends_jsonl_and_rotates_daily() {
     let writer = RefererLogWriter::new(dir.path().to_path_buf());
     let task = tokio::spawn(writer.clone().run());
 
-    writer.enqueue(entry_at("a.example", "example.com", "/1", "1.2.3.4", ts(0)));
+    writer.enqueue(arc_at("a.example", "example.com", "/1", "1.2.3.4", ts(0)));
     let today = Utc::now().date_naive();
     assert!(
         wait_for_file(dir.path(), today).await,
@@ -305,7 +318,7 @@ async fn writer_creates_the_directory_lazily() {
     assert!(!nested.exists());
     let writer = RefererLogWriter::new(nested.clone());
     let task = tokio::spawn(writer.clone().run());
-    writer.enqueue(entry_at("a.example", "example.com", "/1", "1.2.3.4", ts(0)));
+    writer.enqueue(arc_at("a.example", "example.com", "/1", "1.2.3.4", ts(0)));
     assert!(
         wait_for_file(&nested, Utc::now().date_naive()).await,
         "the writer did not flush the row to disk"
@@ -321,7 +334,7 @@ async fn writer_drops_the_oldest_entry_when_the_queue_is_full() {
     let writer = RefererLogWriter::new(dir.path().to_path_buf());
     // Never start the drain task, so the queue fills up.
     for i in 0..(MAX_QUEUE + 5) {
-        writer.enqueue(entry_at(
+        writer.enqueue(arc_at(
             "a.example",
             "example.com",
             &format!("/{i}"),
@@ -349,7 +362,7 @@ async fn writer_rotates_to_a_new_file_on_date_change() {
 
     // Open for today and write a row into it.
     writer.ensure_open(today).await.unwrap();
-    writer.enqueue(entry_at(
+    writer.enqueue(arc_at(
         "a.example",
         "example.com",
         "/before",
@@ -368,7 +381,7 @@ async fn writer_rotates_to_a_new_file_on_date_change() {
     assert!(writer.file.lock().await.is_some());
 
     // A row written after the rotation lands in today's file.
-    writer.enqueue(entry_at(
+    writer.enqueue(arc_at(
         "a.example",
         "example.com",
         "/after",

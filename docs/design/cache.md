@@ -239,14 +239,54 @@ inside one implementation.
 ### The memory tier
 
 The tier is split into **size classes** — 16 KiB, 64 KiB, 256 KiB and
-`cache.memory_max_object_size` (1 MiB by default) — and each class
-holds its own LRU. The tier as a whole is capped at
-`cache.memory_size` (64 MiB by default).
+`cache.memory_max_object_size` (1 MiB by default). The tier as a
+whole is capped at `cache.memory_size` (64 MiB by default).
 
-When the cap is reached, the **largest** class is drained first: a
-small file earns its bytes back far more often than a large one, so
-the large one is the first to go. Within a class it is the least
-recently used entry that goes.
+**One map, one lock.** The tier holds a single map from a key's
+digest to its entry, and the size classes live behind it as one
+**CLOCK ring** each — a ring whose slots hold the entries of that
+class. A hit is one hash lookup under a **read** lock: the readers of
+a hot asset never wait for each other. An insert, an eviction, a purge
+and a clear take the **write** lock, so a hit waits for the writer
+that is running — and for nothing else. The disk write of an entry the
+tier drops happens outside the lock: a slow disk must not stall the
+requests being served from RAM.
+
+The tier's counters are changed under the same write lock as the map
+they describe, so the occupancy and the tier's content cannot drift
+apart (issue #260).
+
+**The body is not copied.** The tier keeps the body as one shared
+buffer, and a hit hands out a **view** of it: the bytes the client
+receives are the bytes the tier holds. The body is copied on its way
+in — the origin's chunks are accumulated into one buffer — and never
+on the way out.
+
+**The eviction is approximate.** When the cap is reached, the
+**largest** class is drained first: a small file earns its bytes back
+far more often than a large one, so the large one is the first to go.
+That rule is exact.
+
+*Within* a class it is not. The class is a **CLOCK ring** — the
+second-chance algorithm. A hit sets a reference bit on the entry it
+**serves**; the eviction scans the ring, and an entry whose bit is set
+is given a second chance (the bit is cleared and the scan moves on).
+The first entry with a clear bit is the one that goes. A hot entry
+therefore survives an eviction that a strict least-recently-used order
+would have dropped it in. The price is an approximation: two entries
+that were used at about the same time can be evicted in either order.
+
+The approximation is what makes the hit cheap. A strict LRU rewrites
+the entry's place in the order on every hit, and that rewrite needs
+the **write** lock — the very thing the hit path is trying to avoid.
+The reference bit is a flag on the entry itself, so a hit touches no
+shared structure.
+
+The **metadata** is deserialized on every hit, and it is not cached
+alongside the body: pingora's `CacheMeta` cannot be cloned, so a
+cached copy could not carry the provenance and the update time of the
+entry it stands for — the two fields the engine reads to decide
+whether a variant is still valid and how old the answer is.
 
 An object bigger than `cache.memory_max_object_size` does not enter
 the memory tier at all: it goes straight to the disk tier.
@@ -309,12 +349,16 @@ not understand.
 
 #### The disk tier's I/O runs on the blocking pool
 
-**Every** disk operation — the read, the write, the delete, the
-sweep — runs on the blocking pool. The cache is a data-plane
-component: it takes part in the forwarding decision, so a slow disk
-must not stall the pingora worker that is serving the other
-requests. The memory tier's write is a copy and stays on the
-request's thread.
+**Every** disk operation — the read, the write, the delete — runs on
+the blocking pool. The cache is a data-plane component: it takes part
+in the forwarding decision, so a slow disk must not stall the pingora
+worker that is serving the other requests. The memory tier's write
+takes the body as it is and stays on the request's thread.
+
+A key the disk tier does not hold is answered from the index, so the
+common case — a miss in both tiers — never leaves the request's
+thread. A purge asks the index first (no I/O at all) and only then
+deletes the files.
 
 A key the disk tier does not hold is answered from the index, so the
 common case — a miss in both tiers — never leaves the request's
@@ -351,7 +395,7 @@ Two gates bound the background writes:
 - the **write gate** (4 permits) — how many disk writes may run at
   the same time. A spill waits for a permit **in the background**,
   never on the request's thread;
-- the **slot gate** (4 permits) — how many spills may be waiting to
+- the **slot gate** (16 permits) — how many spills may be waiting to
   be written. The request path takes a slot with a non-blocking
   acquire; when there is none, **the spill is dropped** and logged.
 
@@ -359,6 +403,10 @@ A dropped spill costs one more miss later — the object is fetched
 from the origin again. It never fails a request, and it is not
 counted: `CacheStats` is a published contract and does not grow a
 counter for it.
+
+A **purge** or a **clear** that lands while a spill waits wins: the
+spill is dropped, so the entry the operator removed does not come
+back from the background.
 
 #### The index is touched at most once a second
 

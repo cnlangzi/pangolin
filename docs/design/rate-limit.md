@@ -233,6 +233,62 @@ The table is a **live view** of the rejections, not an audit log:
   is what happens to every *new* client once the table holds its 1024
   addresses.
 
+### The lock model
+
+The runtime state of a site is split by **access pattern** (issue
+#330), so that the traffic of a site and the rejections of that site
+do not queue behind each other:
+
+| Part | Lock | Who takes it |
+| --- | --- | --- |
+| Request ring, page ring, penalty box | the **hot** lock | one counted request, at most once |
+| Blocked clients | the **cold** lock | a rejection, and the publisher thread |
+| The counters | none — atomics | everybody, lock-free |
+
+The consequences:
+
+- A request that never reaches the rings — a whitelisted client, a
+  verified bot, a site whose limits are off — takes **no lock at
+  all**.
+- The counters are atomics. The request path updates them outside
+  every lock, and the publisher reads them without taking the site's
+  lock at all.
+- A rejection takes the cold lock (twice: once to file the
+  rejection, once to attach the evidence the operator sees) and the
+  hot lock (at most once, when the request had to touch the rings).
+  The traffic of the site waits for the hot lock alone.
+- The publisher thread never takes the hot lock. It reads the
+  counters and the policy without a lock, and copies the list of
+  blocked clients under the cold lock — the copy is a refcount bump
+  per row, not a copy of the user agents, and the rows are formatted
+  outside the lock.
+
+The **tracked clients** figure — the clients that hold a slot in the
+request ring — is a counter rather than a walk over the ring: a
+client that takes over a slot adds one, and the window that ends
+clears the counter. It is the same number the walk produced, with one
+difference: the counter and the ring are two separate words, so a
+snapshot that reads between the two — while the window is being
+turned over, or while a request is in flight — can report the count
+of the window that just ended. The snapshot is a reading, not a
+transaction: the counters of the site (the requests counted, the
+rejections sent) are read at the same instant, and the rows are
+built from a copy of the blocked clients taken a moment earlier.
+
+### The runtime handle
+
+The effective configuration of a site (`SiteLimitConfig`) travels to
+the request path inside the routing revision, and it carries a
+handle to the site's runtime state. The request path therefore does
+not look the site up in the limiter's registry: a hash of the site
+name, a read lock on the registry and a second reference count on the
+site name, per request, are all gone.
+
+The handle is filled by `RateLimiter::reconfigure` **before** the new
+routing revision is published, so a request never sees it empty. A
+configuration the limiter never reconciled — one that was built by
+hand — keeps the empty handle and falls back to the registry.
+
 ### Page sketches
 
 The distinct-page count per client IP is a 64-register HyperLogLog
@@ -303,6 +359,20 @@ if request_over || page_over {
 `Retry-After` is the greater of the remaining seconds of the tripped
 dimensions' windows, clamped to `1..=window`.
 
+Steps 1 to 4 take **no lock**: the rules are matched against the
+immutable configuration, the exemption and the switch are decided
+against it, and the counters they move are atomics. The rings are
+behind the site's hot lock, and only steps 5 to 9 take it — once per
+request. A site whose limits are off therefore never makes its
+traffic queue behind a lock at all.
+
+The rejection path — the evidence the operator sees — takes the cold
+lock of the site's list of blocked clients, never the hot one. The
+gateway records it in **one** call (`record_rejection_details`), which
+writes the user agent and the reputation verdict and answers whether
+the rejection is due a line of its own; it does not walk the lock
+once per piece of evidence.
+
 ### The 429 page
 
 A throttled request is answered with an HTML page, not a bare status
@@ -324,6 +394,20 @@ Both are served with `Content-Type: text/html; charset=utf-8` and the
 The custom page belongs to the site's *policy*, so it is swapped
 atomically with the limits and the rules on a reload — a request never
 sees the limits of one revision and the page of another.
+
+**The pages are pre-built** (issue #338). The site's configuration
+carries the pages as **bytes** (`SiteLimitConfig::pages` →
+`ErrorPages`), built in the same pass as the limits and swapped with
+them. A rejection serves those bytes as they are: the page used to be
+copied twice per rejection — once out of the policy's `String`, once
+into the response — and a site under attack paid that on every
+request. The built-in `403` page is a constant (`Bytes::from_static`,
+no allocation at all); the built-in `429` page carries the retry delay
+and is built once per rejection (one allocation).
+
+The **raw** policy keeps its own copy of the operator's HTML: the
+statistics report whether a site has a custom page, and that answer
+must not change when the page is pre-built.
 
 ### Known-bot verdict
 
@@ -419,6 +503,12 @@ first cadence: it asks the limiter whether the client's own line is
 due. A client the limiter does not remember is not logged there
 either — the summary already says the table is full.
 
+The cadence is answered by the recording itself (issue #330): the
+call that writes the user agent and the verdict also answers whether
+the rejection is due a line of its own. The evidence and the cadence
+therefore cost one trip through the site's cold lock, not one per
+piece of evidence.
+
 ## Static assets
 
 A request for a static asset — an image, a script, a stylesheet, a
@@ -503,8 +593,11 @@ index and calls `RateLimiter::reconfigure`:
   reload triggered by an unrelated admin write must not hand every
   client a fresh window,
 - a site whose configuration **changed** releases its state: the
-  counters, the sticky over-limit flags and the penalty box are reset,
-  so the new limits take effect on the very next request.
+  counting windows (the per-slot counters and the sticky over-limit
+  flags) and the penalty box are reset, so the new limits take effect
+  on the very next request. The lifetime counters of the site — the
+  requests counted, the rejections sent — describe the process, not
+  the window, and keep counting.
 
 The site's **bot-limited list** is part of that configuration: adding
 or removing a bot releases the site's state too. A bot that is
@@ -512,8 +605,24 @@ removed from the list must not stay in the penalty box, and a bot that
 is re-added must not be over the limit on the strength of the counters
 it collected before it was listed.
 
+Only the **policy** and the **bot-limited list** are compared. A
+changed IP rule — a new whitelist entry, a new blacklist entry — does
+**not** release the state, exactly as before: the rules are matched
+against the configuration, not against the rings.
+
+The limiter keeps a registry of the sites it knows: the runtime state
+of each site together with the configuration it was reconciled with.
+The registry is what the reconciliation compares against, and it is
+what a request falls back to when its configuration carries no handle
+(see [The runtime handle](#the-runtime-handle)). The runtime state of
+a site outlives the configuration revisions that describe it: a
+reload hands the new configuration a handle to the state that is
+already there.
+
 The configuration is rebuilt *before* the index swap, so the runtime
-state always exists by the time a request sees the new policy.
+state always exists by the time a request sees the new policy — and
+the handle that points at it is filled before the swap too, so a
+request never sees an empty one.
 
 The counters are in-memory only and are reset when the process
 restarts; the configuration lives in SQLite and survives restarts.
@@ -620,6 +729,8 @@ successfully and logs a warning naming the retired key.
 | The site has no row in `site_rate_limit_bots` | Every verified bot is exempt — the behaviour before issue #131. |
 | A whitelisted IP is also over the site's limit | It is served, and it is not counted, so it never affects the limit for other clients. |
 | The site's policy has `enabled = 0` | The limits are inert; whitelist and blacklist rules still apply. |
+| The site's limits are off, or the client is whitelisted or an exempt bot | The request takes **no lock** of the site: the rules, the exemption and the switch are decided against the immutable configuration, and the counters they move are atomics. |
+| The publisher builds a snapshot | It takes no hot lock of any site. The counters and the policy are read without a lock, and the list of blocked clients is copied under the cold lock — the rows are formatted outside it. The tracked-client count can lag the ring by the request that is in flight. |
 | The provider reported no country / region | The cells render an em dash. In `direct` mode they always do — there a `CF-IPCountry` header could only have been sent by the client. |
 | The client's geo differs between two requests | The first recorded value is kept — the column does not jump around when the client rotates through exit nodes. A region is only filled in from a rejection of the *same* country, so the row never shows a country and a region that no request reported together. |
 | An ACME HTTP-01 challenge or the tunnel control channel is used | Served before the site is resolved; never counted, limited, or rule-checked. |

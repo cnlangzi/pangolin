@@ -645,6 +645,15 @@ async fn uncacheable_hot_key_skips_cache_lock_after_first_miss() {
         first_slowest >= ORIGIN_DELAY * 3 / 2,
         "the first wave must have waited for the cache lock: {first_slowest:?}"
     );
+    // The **fastest** request of the first wave is the one that did
+    // not wait: it paid the origin's latency once. It is the
+    // baseline the second wave is measured against, so the comparison
+    // does not depend on how fast the machine is.
+    let baseline = first
+        .iter()
+        .map(|(latency, _)| *latency)
+        .min()
+        .expect("the wave has requests");
 
     // The second wave: the key is remembered as uncacheable, so the
     // requests do not take the cache lock at all.
@@ -660,8 +669,9 @@ async fn uncacheable_hot_key_skips_cache_lock_after_first_miss() {
     // once — not twice.
     for (latency, response) in &second {
         assert!(
-            *latency < ORIGIN_DELAY * 3 / 2,
-            "a request must not wait for the cache lock: {latency:?}"
+            *latency < baseline * 3 / 2,
+            "a request must not wait for the cache lock: {latency:?} \
+             (the baseline is {baseline:?})"
         );
         // A bypassed request is a miss, not a hit: the header the
         // client reads does not change.
@@ -671,6 +681,16 @@ async fn uncacheable_hot_key_skips_cache_lock_after_first_miss() {
             "{response}"
         );
     }
+    let second_slowest = second
+        .iter()
+        .map(|(latency, _)| *latency)
+        .max()
+        .expect("the wave has requests");
+    assert!(
+        second_slowest < ORIGIN_DELAY * 2,
+        "no request of the second wave may pay the origin's latency twice: \
+         {second_slowest:?}"
+    );
 }
 
 /// A `no-cache` response is stored, but it is stale from the start.
