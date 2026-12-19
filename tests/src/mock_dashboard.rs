@@ -1,16 +1,19 @@
-//! The mock dashboard the node talks to (issue #262).
+//! The mock dashboard the node talks to (issue #262, reworked by issue
+//! #366).
 //!
 //! The node dials **out** to the dashboard, so the end-to-end suite
 //! needs a dashboard to dial. This module is it: a small HTTP server
-//! that answers the `join` subscription with a stream of commands and
-//! collects the `report` of every result.
+//! that answers the `connect` subscription with a stream of commands
+//! and collects the `result` of every command.
 //!
-//! It is a **mock**, not a stub: it verifies the node's HMAC with the
-//! very function the real dashboard would use
-//! ([`api::client::verify_node_request`]), so a node that signs
-//! wrongly is caught here.
+//! It is a **mock**, not a stub: it checks the node's request the way
+//! the real dashboard does — the headers, the timestamp window, the
+//! identity and the replay check, in that order — and it **enrols** a
+//! node that presents a valid access token (issue #366). A node that
+//! presents neither a known node key nor a valid access token is
+//! refused, and the two refusals carry two different codes.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -18,9 +21,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use api::client::NodeAuthenticator;
+use api::protocol::canonical::{NONCE_TTL_SECS, is_in_window, is_valid_nonce};
+use api::protocol::error::{ApiError, codes, error_body};
 use api::protocol::signature::{
-    HEADER_DASHBOARD_NONCE, HEADER_DASHBOARD_SIG, HEADER_DASHBOARD_TS, HEADER_NODE_NONCE,
+    HEADER_ACCESS_TOKEN, HEADER_AUTHORIZATION, HEADER_DASHBOARD_NONCE, HEADER_DASHBOARD_SIG,
+    HEADER_DASHBOARD_TS, HEADER_NODE_NONCE, HEADER_NODE_TS,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -38,7 +43,7 @@ use tokio::sync::{Mutex, Notify};
 /// The body type of the mock's answers.
 type MockBody = BoxBody<Bytes, Infallible>;
 
-/// How the mock answers the node's `join` request.
+/// How the mock answers the node's `connect` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handshake {
     /// The dashboard answers correctly.
@@ -54,34 +59,58 @@ pub enum Handshake {
 /// The state the mock shares between its connections.
 #[derive(Debug)]
 struct MockState {
-    /// The authenticator: the four checks plus the replay cache.
-    auth: Arc<NodeAuthenticator>,
+    /// The organisation's **access token** — what a node presents to
+    /// enrol itself.
+    access_token: String,
+    /// The node keys the dashboard knows.
+    enrolled: Mutex<HashSet<String>>,
+    /// The nonces that were already spent: nonce → the Unix second it
+    /// falls out of the window.
+    nonces: Mutex<HashMap<String, i64>>,
     /// The commands the test queued.
     commands: Mutex<VecDeque<serde_json::Value>>,
     /// Wakes the connection that is waiting for a command.
     command_notify: Notify,
-    /// The reports the node sent.
-    reports: Mutex<Vec<serde_json::Value>>,
-    /// Wakes the test that waits for a report.
-    report_notify: Notify,
+    /// The results the node sent.
+    results: Mutex<Vec<serde_json::Value>>,
+    /// Wakes the test that waits for a result.
+    result_notify: Notify,
+    /// The headers of the last `connect` request.
+    connect_headers: Mutex<hyper::HeaderMap>,
+    /// The headers of the last `result` request.
+    result_headers: Mutex<hyper::HeaderMap>,
     /// How the handshake answers.
     handshake: Mutex<Handshake>,
-    /// How many `join` requests the node made.
-    joins: AtomicUsize,
+    /// How many `connect` requests the node made.
+    connects: AtomicUsize,
     /// Whether the subscriptions were closed by the test.
     closed: AtomicBool,
 }
 
 impl MockState {
-    /// Record a report and wake the waiter.
-    async fn record_report(&self, report: serde_json::Value) {
-        self.reports.lock().await.push(report);
-        self.report_notify.notify_waiters();
+    /// Record a result and wake the waiter.
+    async fn record_result(&self, result: serde_json::Value) {
+        self.results.lock().await.push(result);
+        self.result_notify.notify_waiters();
     }
 
     /// Take the next queued command, if there is one.
     async fn next_command(&self) -> Option<serde_json::Value> {
         self.commands.lock().await.pop_front()
+    }
+
+    /// Whether the nonce was already used inside the window.
+    async fn is_replay(&self, nonce: &str, now: i64) -> bool {
+        let mut nonces = self.nonces.lock().await;
+        nonces.retain(|_, expiry| *expiry > now);
+        nonces.contains_key(nonce)
+    }
+
+    /// Remember a nonce until `now + ttl`.
+    async fn remember(&self, nonce: &str, now: i64) {
+        let mut nonces = self.nonces.lock().await;
+        nonces.retain(|_, expiry| *expiry > now);
+        nonces.insert(nonce.to_string(), now + NONCE_TTL_SECS);
     }
 }
 
@@ -94,19 +123,27 @@ pub struct MockDashboard {
 
 impl MockDashboard {
     /// Start the dashboard on a free port.
-    pub async fn start(token: &str) -> Self {
+    ///
+    /// `access_token` is the organisation's enrolment token: a node
+    /// that presents it registers itself, and a node that presents
+    /// nothing else is refused.
+    pub async fn start(access_token: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind the mock dashboard");
         let port = listener.local_addr().expect("the local address").port();
         let state = Arc::new(MockState {
-            auth: Arc::new(NodeAuthenticator::new(token)),
+            access_token: access_token.to_string(),
+            enrolled: Mutex::new(HashSet::new()),
+            nonces: Mutex::new(HashMap::new()),
             commands: Mutex::new(VecDeque::new()),
             command_notify: Notify::new(),
-            reports: Mutex::new(Vec::new()),
-            report_notify: Notify::new(),
+            results: Mutex::new(Vec::new()),
+            result_notify: Notify::new(),
+            connect_headers: Mutex::new(hyper::HeaderMap::new()),
+            result_headers: Mutex::new(hyper::HeaderMap::new()),
             handshake: Mutex::new(Handshake::Good),
-            joins: AtomicUsize::new(0),
+            connects: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
         });
 
@@ -147,6 +184,19 @@ impl MockDashboard {
         &self.base
     }
 
+    /// Register a node key as **already known** to the dashboard.
+    ///
+    /// This is the "the dashboard already knows this node" case: the
+    /// node presents its key, the dashboard lets it through and the
+    /// access token is ignored.
+    pub async fn enroll(&self, node_key: &str) {
+        self.state
+            .enrolled
+            .lock()
+            .await
+            .insert(node_key.to_string());
+    }
+
     /// Queue a command; the node receives it on the open subscription.
     pub async fn send_command(&self, command: serde_json::Value) {
         self.state.commands.lock().await.push_back(command);
@@ -176,21 +226,21 @@ impl MockDashboard {
         id
     }
 
-    /// Wait for the next report the node sent.
+    /// Wait for the next result the node sent.
     ///
-    /// The report is **taken** out of the queue: a second call waits
+    /// The result is **taken** out of the queue: a second call waits
     /// for the next one.
-    pub async fn wait_for_report(&self, within: Duration) -> Option<serde_json::Value> {
+    pub async fn wait_for_result(&self, within: Duration) -> Option<serde_json::Value> {
         let deadline = tokio::time::Instant::now() + within;
         loop {
-            // A report that arrived while the test was not waiting is
-            // still a report.
-            let mut reports = self.state.reports.lock().await;
-            if !reports.is_empty() {
-                return Some(reports.remove(0));
+            // A result that arrived while the test was not waiting is
+            // still a result.
+            let mut results = self.state.results.lock().await;
+            if !results.is_empty() {
+                return Some(results.remove(0));
             }
-            drop(reports);
-            let notified = self.state.report_notify.notified();
+            drop(results);
+            let notified = self.state.result_notify.notified();
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return None;
             }
@@ -207,14 +257,24 @@ impl MockDashboard {
         self.state.command_notify.notify_waiters();
     }
 
-    /// Take every report the node sent.
-    pub async fn take_reports(&self) -> Vec<serde_json::Value> {
-        std::mem::take(&mut *self.state.reports.lock().await)
+    /// Take every result the node sent.
+    pub async fn take_results(&self) -> Vec<serde_json::Value> {
+        std::mem::take(&mut *self.state.results.lock().await)
     }
 
-    /// How many `join` requests the node made.
-    pub fn joins(&self) -> usize {
-        self.state.joins.load(Ordering::SeqCst)
+    /// How many `connect` requests the node made.
+    pub fn connects(&self) -> usize {
+        self.state.connects.load(Ordering::SeqCst)
+    }
+
+    /// The headers of the last `connect` request.
+    pub async fn connect_headers(&self) -> hyper::HeaderMap {
+        self.state.connect_headers.lock().await.clone()
+    }
+
+    /// The headers of the last `result` request.
+    pub async fn result_headers(&self) -> hyper::HeaderMap {
+        self.state.result_headers.lock().await.clone()
     }
 
     /// Change how the handshake answers.
@@ -226,11 +286,11 @@ impl MockDashboard {
 /// One HTTP request of the mock dashboard.
 async fn handle(state: Arc<MockState>, req: hyper::Request<Incoming>) -> hyper::Response<MockBody> {
     let path = req.uri().path().to_string();
-    if path.ends_with("/join") {
-        return join(state, req).await;
+    if path.ends_with("/connect") {
+        return connect(state, req).await;
     }
-    if path.ends_with("/report") {
-        return report(state, req).await;
+    if path.ends_with("/result") {
+        return result(state, req).await;
     }
     hyper::Response::builder()
         .status(404)
@@ -240,28 +300,22 @@ async fn handle(state: Arc<MockState>, req: hyper::Request<Incoming>) -> hyper::
         .expect("the 404 response builds")
 }
 
-/// The `join` subscription: the handshake headers and the stream of
+/// The `connect` subscription: the handshake headers and the stream of
 /// commands.
-async fn join(state: Arc<MockState>, req: hyper::Request<Incoming>) -> hyper::Response<MockBody> {
-    state.joins.fetch_add(1, Ordering::SeqCst);
+async fn connect(
+    state: Arc<MockState>,
+    req: hyper::Request<Incoming>,
+) -> hyper::Response<MockBody> {
+    state.connects.fetch_add(1, Ordering::SeqCst);
+    *state.connect_headers.lock().await = req.headers().clone();
 
-    // The dashboard verifies the node's signature with the very
-    // function the real one uses: a node that holds another token
-    // does not get a subscription.
+    // The dashboard checks the node's request the way the real one
+    // does: the headers, the timestamp window, the identity and the
+    // replay check — in that order.
     let now = api::protocol::now_secs();
-    let path = req
-        .uri()
-        .path_and_query()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_default();
-    if let Err(e) = state
-        .auth
-        .authenticate(&req.headers(), "GET", &path, b"", now)
-    {
-        return hyper::Response::builder()
-            .status(401)
-            .body(BoxBody::new(Full::new(Bytes::from(e.message))))
-            .expect("the 401 response builds");
+    if let Err(e) = authenticate(&state, req.headers(), now).await {
+        log::warn!("mock dashboard: the connect was refused: {e}");
+        return error_response(&e);
     }
 
     let handshake = *state.handshake.lock().await;
@@ -320,11 +374,11 @@ async fn join(state: Arc<MockState>, req: hyper::Request<Incoming>) -> hyper::Re
     }
     response
         .body(BoxBody::new(SseBody { rx }))
-        .expect("the join response builds")
+        .expect("the connect response builds")
 }
 
-/// The `report` of a command's result.
-async fn report(state: Arc<MockState>, req: hyper::Request<Incoming>) -> hyper::Response<MockBody> {
+/// The `result` of a command's result.
+async fn result(state: Arc<MockState>, req: hyper::Request<Incoming>) -> hyper::Response<MockBody> {
     let method = req.method().clone();
     let path = req.uri().path_and_query().map(|p| p.as_str().to_string());
     let headers = req.headers().clone();
@@ -334,40 +388,29 @@ async fn report(state: Arc<MockState>, req: hyper::Request<Incoming>) -> hyper::
         .await
         .map(|b| b.to_bytes().to_vec())
         .unwrap_or_default();
+    *state.result_headers.lock().await = headers.clone();
 
-    // The dashboard refuses a report bigger than the limit — the
+    // The dashboard refuses a result bigger than the limit — the
     // same limit the inbound API put on a request body.
     if body.len() > ngx::dashboard_client::MAX_REPORT_BYTES {
         return hyper::Response::builder()
             .status(413)
             .body(BoxBody::new(Full::new(Bytes::from_static(
-                b"the report is too big",
+                b"the result is too big",
             ))))
             .expect("the 413 response builds");
     }
 
-    // The dashboard verifies the node's signature with the very
-    // function the real one uses.
     let now = api::protocol::now_secs();
-    let verified = state.auth.authenticate(
-        &headers,
-        method.as_str(),
-        path.as_deref().unwrap_or(""),
-        &body,
-        now,
-    );
-    if let Err(e) = verified {
-        log::warn!("mock dashboard: the report was refused: {e}");
-        return hyper::Response::builder()
-            .status(401)
-            .body(BoxBody::new(Full::new(Bytes::from(e.message))))
-            .expect("the 401 response builds");
+    if let Err(e) = authenticate(&state, &headers, now).await {
+        log::warn!("mock dashboard: the result was refused: {e}");
+        return error_response(&e);
     }
 
     let parsed: serde_json::Value =
         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-    log::debug!("mock dashboard: a report arrived: {parsed}");
-    state.record_report(parsed).await;
+    log::debug!("mock dashboard: a result arrived: {parsed}");
+    state.record_result(parsed).await;
 
     hyper::Response::builder()
         .status(200)
@@ -375,7 +418,117 @@ async fn report(state: Arc<MockState>, req: hyper::Request<Incoming>) -> hyper::
         .expect("the 200 response builds")
 }
 
-/// The three headers of the dashboard's answer to a `join` request.
+/// Authenticate a request the node sent.
+///
+/// The four checks run in the order the protocol names, and each of
+/// them carries its own error code:
+///
+/// | # | check | failure |
+/// | --- | --- | --- |
+/// | 1 | the three headers are present and well-formed | `400 malformed_request` |
+/// | 2 | `\|now - ts\| ≤ 300` | `401 timestamp_out_of_window` |
+/// | 3 | the node key is known — or the access token enrols it | `401 invalid_token` / `401 invalid_access_token` |
+/// | 4 | the nonce was not used inside the window | `401 replayed_nonce` |
+///
+/// The identity check is the enrolment (issue #366): a node key the
+/// dashboard does not know is enrolled with the access token, and a
+/// node that presents no access token at all is refused.
+async fn authenticate(
+    state: &MockState,
+    headers: &hyper::HeaderMap,
+    now: i64,
+) -> Result<(), ApiError> {
+    // 1 — the headers.
+    let ts = headers
+        .get(HEADER_NODE_TS)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::malformed(format!("the {HEADER_NODE_TS} header is missing")))?
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| {
+            ApiError::malformed(format!(
+                "the {HEADER_NODE_TS} header is not a Unix timestamp"
+            ))
+        })?;
+    let nonce = headers
+        .get(HEADER_NODE_NONCE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::malformed(format!("the {HEADER_NODE_NONCE} header is missing")))?
+        .trim()
+        .to_string();
+    if !is_valid_nonce(&nonce) {
+        return Err(ApiError::malformed(format!(
+            "the {HEADER_NODE_NONCE} header must be 32 hex characters"
+        )));
+    }
+    let presented = headers
+        .get(HEADER_AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::malformed("the Authorization header is missing"))?
+        .trim();
+    let bearer = presented
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim())
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| ApiError::malformed("the Authorization header is not a bearer token"))?;
+
+    // 2 — the timestamp window.
+    if !is_in_window(now, ts) {
+        return Err(ApiError::unauthorized(
+            codes::TIMESTAMP_OUT_OF_WINDOW,
+            "the request's timestamp is outside the accepted window",
+        ));
+    }
+
+    // 3 — the identity.
+    if !state.enrolled.lock().await.contains(bearer) {
+        let access = headers
+            .get(HEADER_ACCESS_TOKEN)
+            .and_then(|v| v.to_str().ok())
+            .map(|token| token.trim().to_string());
+        match access {
+            None => {
+                return Err(ApiError::unauthorized(
+                    codes::INVALID_TOKEN,
+                    "the node key is not known",
+                ));
+            }
+            Some(token) if token == state.access_token => {
+                // The access token is valid: the node key in the
+                // `Authorization` header becomes a known node.
+                state.enrolled.lock().await.insert(bearer.to_string());
+            }
+            Some(_) => {
+                return Err(ApiError::unauthorized(
+                    codes::INVALID_ACCESS_TOKEN,
+                    "the access token is not known",
+                ));
+            }
+        }
+    }
+
+    // 4 — the replay check.
+    if state.is_replay(&nonce, now).await {
+        return Err(ApiError::unauthorized(
+            codes::REPLAYED_NONCE,
+            "the nonce was already used inside the accepted window",
+        ));
+    }
+    state.remember(&nonce, now).await;
+    Ok(())
+}
+
+/// The error envelope of a refusal.
+fn error_response(e: &ApiError) -> hyper::Response<MockBody> {
+    hyper::Response::builder()
+        .status(e.status)
+        .header("content-type", "application/json")
+        .body(BoxBody::new(Full::new(Bytes::from(error_body(e)))))
+        .expect("the error response builds")
+}
+
+/// The three headers of the dashboard's answer to a `connect` request.
 fn handshake_headers(
     state: &MockState,
     req: &hyper::Request<Incoming>,

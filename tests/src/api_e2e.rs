@@ -1,11 +1,12 @@
-//! The outbound dashboard channel — the end-to-end suite (issue #262).
+//! The outbound dashboard channel — the end-to-end suite (issue #262,
+//! reworked by issue #366).
 //!
 //! The node dials **out** to the dashboard: it opens an SSE
 //! subscription, executes the commands that arrive on it and reports
 //! every result back over an HTTP POST. This suite drives a **real
 //! outbound client** against a **mock dashboard**
 //! ([`crate::mock_dashboard`]) — the whole path: the handshake, the
-//! SSE frames, the router and the report.
+//! SSE frames, the router and the result.
 //!
 //! The dashboard's Ed25519 signature is verified by the **mock**
 //! verifier (issue #262, R9): the suite never touches a real key
@@ -25,8 +26,12 @@ use ngx::dashboard_client::DashboardClient;
 use pangolin_core::{App, CertManager};
 use tokio_util::sync::CancellationToken;
 
-/// The token the node and the dashboard share.
-const TOKEN: &str = "the-e2e-token";
+/// The organisation's access token — what a node presents to enrol
+/// itself.
+const ACCESS_TOKEN: &str = "the-e2e-access-token";
+
+/// A node key the dashboard already knows.
+const KNOWN_NODE_KEY: &str = "the-known-node-key";
 
 /// How long a test waits for the node to answer.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -46,8 +51,12 @@ impl Drop for Node {
     }
 }
 
-/// Start a node that dials `dash_api` with `token`.
-async fn start_node(dash_api: &str, token: &str) -> Node {
+/// Start a node that dials `dash_api`.
+///
+/// `node_key` is the node's own credential and `access_token` the
+/// organisation's enrolment token. An empty node key and an empty
+/// access token mean "the node has nothing to dial with".
+async fn start_node(dash_api: &str, node_key: &str, access_token: &str) -> Node {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("pangolin.db");
     // The log directories point into the tempdir — the default ones
@@ -71,7 +80,8 @@ async fn start_node(dash_api: &str, token: &str) -> Node {
             &db,
             &pangolin_core::db::ApiConfigRow {
                 id: 1,
-                token: token.into(),
+                node_key: node_key.into(),
+                access_token: access_token.into(),
                 dash_api: dash_api.into(),
                 updated_at: chrono::Utc::now().to_rfc3339(),
             },
@@ -95,7 +105,7 @@ async fn start_node(dash_api: &str, token: &str) -> Node {
     }
 }
 
-/// Decode the body of a report.
+/// Decode the body of a result.
 fn decode_body(report: &serde_json::Value) -> Vec<u8> {
     let encoded = report["body"].as_str().expect("the body is base64");
     BASE64.decode(encoded).expect("the body is base64")
@@ -116,8 +126,8 @@ fn the_sse_parser_reads_a_command_frame() {
 /// request — the node only executes the frames it is told to.
 #[tokio::test]
 async fn a_frame_that_is_not_a_command_is_not_executed() {
-    let dashboard = MockDashboard::start(TOKEN).await;
-    let _node = start_node(dashboard.base_url(), TOKEN).await;
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let _node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
 
     dashboard
         .send_frame(
@@ -127,36 +137,11 @@ async fn a_frame_that_is_not_a_command_is_not_executed() {
         .await;
     assert!(
         dashboard
-            .wait_for_report(Duration::from_secs(3))
+            .wait_for_result(Duration::from_secs(3))
             .await
             .is_none(),
         "a frame that is not a command must not be executed"
     );
-}
-
-/// The node does not dial a dashboard whose address would put the
-/// token on the wire in clear text.
-///
-/// The channel carries the bearer token in every request, so a
-/// plain-HTTP address that leaves the machine is refused — by the
-/// settings page and, again, by the client before it dials.
-#[tokio::test]
-async fn the_node_refuses_to_dial_an_insecure_dashboard_address() {
-    let dashboard = MockDashboard::start(TOKEN).await;
-    // A plain-HTTP address on a host that is not the loopback: the
-    // token would travel in clear text.
-    let insecure = dashboard.base_url().replace("127.0.0.1", "example.com");
-    let _node = start_node(&insecure, TOKEN).await;
-
-    dashboard.send_get("c-10", "/api/v1/sites").await;
-    assert!(
-        dashboard
-            .wait_for_report(Duration::from_secs(3))
-            .await
-            .is_none(),
-        "the node must not dial an insecure address"
-    );
-    assert_eq!(dashboard.joins(), 0, "the dashboard must not be called");
 }
 
 /// An answer that does not fit in a report is reported as an error.
@@ -166,8 +151,8 @@ async fn the_node_refuses_to_dial_an_insecure_dashboard_address() {
 /// answer that never comes.
 #[tokio::test]
 async fn an_answer_that_does_not_fit_is_reported_as_an_error() {
-    let dashboard = MockDashboard::start(TOKEN).await;
-    let node = start_node(dashboard.base_url(), TOKEN).await;
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
 
     // A bot log bigger than a report may carry.
     let dir = node.app.config.log.bot.dir.clone();
@@ -179,7 +164,7 @@ async fn an_answer_that_does_not_fit_is_reported_as_an_error() {
     let path = format!("/api/v1/logs/bot/raw?date={}", date.format("%Y-%m-%d"));
     dashboard.send_get("c-11", &path).await;
     let report = dashboard
-        .wait_for_report(REPORT_TIMEOUT)
+        .wait_for_result(REPORT_TIMEOUT)
         .await
         .expect("the node reports the result");
 
@@ -196,8 +181,8 @@ async fn an_answer_that_does_not_fit_is_reported_as_an_error() {
 /// — and the token still never is.
 #[tokio::test]
 async fn a_tun_read_carries_the_last_error_keys() {
-    let dashboard = MockDashboard::start(TOKEN).await;
-    let node = start_node(dashboard.base_url(), TOKEN).await;
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
     {
         let db = node.app.db.lock().await;
         pangolin_core::db::upsert_tun(
@@ -232,7 +217,7 @@ async fn a_tun_read_carries_the_last_error_keys() {
 
     dashboard.send_get("c-14", "/api/v1/tun/office").await;
     let report = dashboard
-        .wait_for_report(REPORT_TIMEOUT)
+        .wait_for_result(REPORT_TIMEOUT)
         .await
         .expect("the node reports the result");
 
@@ -254,12 +239,12 @@ async fn a_tun_read_carries_the_last_error_keys() {
 /// The node subscribes and executes the command the dashboard sends.
 #[tokio::test]
 async fn the_node_executes_a_command_the_dashboard_sends() {
-    let dashboard = MockDashboard::start(TOKEN).await;
-    let _node = start_node(dashboard.base_url(), TOKEN).await;
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let _node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
 
     dashboard.send_get("c-1", "/api/v1/sites").await;
     let report = dashboard
-        .wait_for_report(REPORT_TIMEOUT)
+        .wait_for_result(REPORT_TIMEOUT)
         .await
         .expect("the node reports the result");
 
@@ -277,8 +262,8 @@ async fn the_node_executes_a_command_the_dashboard_sends() {
 /// channel without a change of the protocol.
 #[tokio::test]
 async fn a_paged_command_answers_with_the_page_it_asked_for() {
-    let dashboard = MockDashboard::start(TOKEN).await;
-    let node = start_node(dashboard.base_url(), TOKEN).await;
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
 
     // Two sites, so a page of one is not the whole list.
     {
@@ -298,7 +283,7 @@ async fn a_paged_command_answers_with_the_page_it_asked_for() {
         .send_get("c-13", "/api/v1/sites?limit=1&offset=1")
         .await;
     let report = dashboard
-        .wait_for_report(REPORT_TIMEOUT)
+        .wait_for_result(REPORT_TIMEOUT)
         .await
         .expect("the node reports the result");
 
@@ -313,8 +298,8 @@ async fn a_paged_command_answers_with_the_page_it_asked_for() {
 /// A write command is executed and its result reported.
 #[tokio::test]
 async fn the_node_executes_a_write_command() {
-    let dashboard = MockDashboard::start(TOKEN).await;
-    let node = start_node(dashboard.base_url(), TOKEN).await;
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
 
     dashboard
         .send_command(serde_json::json!({
@@ -325,7 +310,7 @@ async fn the_node_executes_a_write_command() {
         }))
         .await;
     let report = dashboard
-        .wait_for_report(REPORT_TIMEOUT)
+        .wait_for_result(REPORT_TIMEOUT)
         .await
         .expect("the node reports the result");
 
@@ -349,12 +334,12 @@ async fn the_node_executes_a_write_command() {
 /// error envelope — and the node reports it like any other result.
 #[tokio::test]
 async fn the_node_reports_the_error_of_a_failing_command() {
-    let dashboard = MockDashboard::start(TOKEN).await;
-    let _node = start_node(dashboard.base_url(), TOKEN).await;
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let _node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
 
     dashboard.send_get("c-3", "/api/v1/sites/nope").await;
     let report = dashboard
-        .wait_for_report(REPORT_TIMEOUT)
+        .wait_for_result(REPORT_TIMEOUT)
         .await
         .expect("the node reports the result");
 
@@ -364,118 +349,269 @@ async fn the_node_reports_the_error_of_a_failing_command() {
     assert_eq!(json["error"]["code"], "site_not_found");
 }
 
-/// The node rejects a join answer that echoes a different nonce.
+/// The node rejects a connect answer that echoes a different nonce.
 ///
 /// The regression this pins: a man in the middle that answers the
-/// `join` request with its own nonce must not get a command
+/// `connect` request with its own nonce must not get a command
 /// executed on the node.
 #[tokio::test]
-async fn the_node_rejects_a_join_response_with_a_wrong_nonce() {
-    let dashboard = MockDashboard::start(TOKEN).await;
+async fn the_node_rejects_a_connect_response_with_a_wrong_nonce() {
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
     dashboard.set_handshake(Handshake::WrongNonce).await;
-    let _node = start_node(dashboard.base_url(), TOKEN).await;
+    let _node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
 
     dashboard.send_get("c-4", "/api/v1/sites").await;
     assert!(
         dashboard
-            .wait_for_report(Duration::from_secs(3))
+            .wait_for_result(Duration::from_secs(3))
             .await
             .is_none(),
         "the node must not execute a command on a handshake it refused"
     );
 }
 
-/// The node rejects a join answer whose timestamp is outside the
-/// window.
+/// The node rejects a connect answer whose timestamp is outside
+/// the window.
 #[tokio::test]
-async fn the_node_rejects_a_join_response_outside_the_timestamp_window() {
-    let dashboard = MockDashboard::start(TOKEN).await;
+async fn the_node_rejects_a_connect_response_outside_the_timestamp_window() {
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
     dashboard.set_handshake(Handshake::StaleTimestamp).await;
-    let _node = start_node(dashboard.base_url(), TOKEN).await;
+    let _node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
 
     dashboard.send_get("c-5", "/api/v1/sites").await;
     assert!(
         dashboard
-            .wait_for_report(Duration::from_secs(3))
+            .wait_for_result(Duration::from_secs(3))
             .await
             .is_none(),
         "the node must not execute a command on a handshake it refused"
     );
 }
 
-/// The node rejects a join answer whose signature does not verify.
+/// The node rejects a connect answer whose signature does not verify.
 #[tokio::test]
-async fn the_node_rejects_a_join_response_with_a_bad_signature() {
-    let dashboard = MockDashboard::start(TOKEN).await;
+async fn the_node_rejects_a_connect_response_with_a_bad_signature() {
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
     dashboard.set_handshake(Handshake::BadSignature).await;
-    let _node = start_node(dashboard.base_url(), TOKEN).await;
+    let _node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
 
     dashboard.send_get("c-6", "/api/v1/sites").await;
     assert!(
         dashboard
-            .wait_for_report(Duration::from_secs(3))
+            .wait_for_result(Duration::from_secs(3))
             .await
             .is_none(),
         "the node must not execute a command on a handshake it refused"
     );
 }
 
-/// The node does not dial the dashboard without a token.
+/// The node does not dial the dashboard without a credential.
 ///
-/// A gateway that was never configured accepts nothing and reaches
-/// out to nothing — the proxy keeps serving (issue #262, R13).
+/// A gateway that was never configured — no access token, no node key
+/// — reaches out to nothing and the proxy keeps serving (issue #262,
+/// R13; issue #366, R12).
 #[tokio::test]
-async fn the_node_does_not_dial_without_a_token() {
-    let dashboard = MockDashboard::start(TOKEN).await;
-    let _node = start_node(dashboard.base_url(), "").await;
+async fn the_node_does_not_dial_without_a_credential() {
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let node = start_node(dashboard.base_url(), "", "").await;
 
     dashboard.send_get("c-7", "/api/v1/sites").await;
     assert!(
         dashboard
-            .wait_for_report(Duration::from_secs(3))
+            .wait_for_result(Duration::from_secs(3))
             .await
             .is_none(),
-        "a node without a token must not dial"
+        "a node without a credential must not dial"
     );
-    assert_eq!(dashboard.joins(), 0, "the dashboard must not be called");
+    assert_eq!(dashboard.connects(), 0, "the dashboard must not be called");
+    assert!(
+        !node.app.dashboard_status().online,
+        "the channel must not report itself online"
+    );
 }
 
-/// The node signs its requests with the token: a dashboard that
-/// expects another token refuses the join.
+/// The node enrols itself with the access token (issue #366).
+///
+/// The node holds no node key yet: it makes one, keeps it and
+/// presents it with the access token. The dashboard registers it, and
+/// the command round trip works.
 #[tokio::test]
-async fn the_node_signs_its_requests_with_the_token() {
-    let dashboard = MockDashboard::start(TOKEN).await;
-    // The node holds a different token: its signature does not verify.
-    let _node = start_node(dashboard.base_url(), "another-token").await;
+async fn the_node_enrols_itself_with_the_access_token() {
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
 
-    dashboard.send_get("c-8", "/api/v1/sites").await;
-    assert!(
-        dashboard
-            .wait_for_report(Duration::from_secs(3))
-            .await
-            .is_none(),
-        "a node with the wrong token must not get a command executed"
+    // The node connects at once — with the access token it was given.
+    let connected = wait_for(|| dashboard.connects() >= 1, Duration::from_secs(10)).await;
+    assert!(connected, "the node has to connect at once");
+
+    // The node made a key and stored it.
+    let key = {
+        let db = node.app.db.lock().await;
+        pangolin_core::db::get_api_config(&db)
+            .expect("the row")
+            .expect("the row exists")
+            .node_key
+    };
+    assert_eq!(
+        key.len(),
+        43,
+        "the node key is 43 base64url characters: {key}"
     );
+
+    // The connect request carried the access token and the node key.
+    let headers = dashboard.connect_headers().await;
+    let node_id = pangolin_core::node_id();
+    assert_eq!(
+        headers.get("authorization").and_then(|v| v.to_str().ok()),
+        Some(format!("Bearer {key}").as_str()),
+        "the node key is the bearer credential"
+    );
+    assert_eq!(
+        headers
+            .get("x-pangolin-access-token")
+            .and_then(|v| v.to_str().ok()),
+        Some(ACCESS_TOKEN),
+        "the access token is presented on the connect request"
+    );
+    assert_eq!(
+        headers
+            .get("x-pangolin-node-hostname")
+            .and_then(|v| v.to_str().ok()),
+        Some(node_id.as_str()),
+        "the hostname travels as readable information"
+    );
+    assert!(
+        headers.get("x-pangolin-node-sig").is_none(),
+        "the node signs nothing any more"
+    );
+
+    // And the round trip works.
+    dashboard.send_get("c-20", "/api/v1/sites").await;
+    let result = dashboard
+        .wait_for_result(REPORT_TIMEOUT)
+        .await
+        .expect("the node reports the result");
+    assert_eq!(result["id"], "c-20");
+    assert_eq!(result["status"], 200, "{result}");
+}
+
+/// The result request carries the credentials and nothing else.
+///
+/// The access token belongs to the connect request, and the hostname
+/// is not a credential at all (issue #366).
+#[tokio::test]
+async fn the_result_request_carries_no_access_token_and_no_hostname() {
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let _node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
+
+    dashboard.send_get("c-21", "/api/v1/sites").await;
+    let result = dashboard
+        .wait_for_result(REPORT_TIMEOUT)
+        .await
+        .expect("the node reports the result");
+    assert_eq!(result["id"], "c-21");
+
+    let headers = dashboard.result_headers().await;
+    assert!(
+        headers.get("x-pangolin-access-token").is_none(),
+        "the access token must not ride along on a result: {headers:?}"
+    );
+    assert!(
+        headers.get("x-pangolin-node-hostname").is_none(),
+        "the hostname must not ride along on a result: {headers:?}"
+    );
+    assert!(
+        headers.get("x-pangolin-node-sig").is_none(),
+        "the node signs nothing any more: {headers:?}"
+    );
+    assert!(
+        headers.get("authorization").is_some(),
+        "the node key is the bearer credential: {headers:?}"
+    );
+}
+
+/// The dashboard refuses a node key it does not know, and says so in
+/// its own words.
+///
+/// The two refusals an operator has to act on differently get two
+/// different sentences (issue #366, R14).
+#[tokio::test]
+async fn the_two_dashboard_refusals_are_told_apart() {
+    // The node holds a key the dashboard does not know and presents
+    // no access token: `invalid_token`.
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let node = start_node(dashboard.base_url(), "an-unknown-node-key", "").await;
+    let refused = wait_for(
+        || {
+            node.app
+                .dashboard_status()
+                .last_error
+                .is_some_and(|e| e.contains("does not know this node key"))
+        },
+        Duration::from_secs(20),
+    )
+    .await;
+    assert!(
+        refused,
+        "the node must say that the dashboard does not know its key: {:?}",
+        node.app.dashboard_status().last_error
+    );
+
+    // The node presents a key the dashboard does not know **and** an
+    // access token the dashboard does not know: `invalid_access_token`.
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let node = start_node(dashboard.base_url(), "an-unknown-node-key", "a-wrong-token").await;
+    let refused = wait_for(
+        || {
+            node.app
+                .dashboard_status()
+                .last_error
+                .is_some_and(|e| e.contains("refused the access token"))
+        },
+        Duration::from_secs(20),
+    )
+    .await;
+    assert!(
+        refused,
+        "the node must say that the access token was refused: {:?}",
+        node.app.dashboard_status().last_error
+    );
+}
+
+/// A node key the dashboard already knows is let through — the access
+/// token is ignored.
+///
+/// This is the "the dashboard issued this key" case: the node was
+/// enrolled by an earlier version, and the upgrade must not need a
+/// single manual step (issue #366, R2).
+#[tokio::test]
+async fn a_known_node_key_is_let_through() {
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    dashboard.enroll(KNOWN_NODE_KEY).await;
+    let _node = start_node(dashboard.base_url(), KNOWN_NODE_KEY, "").await;
+
+    let connected = wait_for(|| dashboard.connects() >= 1, Duration::from_secs(10)).await;
+    assert!(connected, "a known node key must be let through");
 }
 
 /// The node reconnects after the subscription ends.
 #[tokio::test]
 async fn the_node_reconnects_after_the_subscription_ends() {
-    let dashboard = MockDashboard::start(TOKEN).await;
-    let _node = start_node(dashboard.base_url(), TOKEN).await;
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let _node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
 
     // Wait for the first subscription.
-    let joined = wait_for(|| dashboard.joins() >= 1, Duration::from_secs(10)).await;
+    let joined = wait_for(|| dashboard.connects() >= 1, Duration::from_secs(10)).await;
     assert!(joined, "the node has to subscribe at least once");
 
     dashboard.close_subscriptions().await;
 
     // The node comes back on its own — within the backoff window.
-    let rejoined = wait_for(|| dashboard.joins() >= 2, Duration::from_secs(30)).await;
+    let rejoined = wait_for(|| dashboard.connects() >= 2, Duration::from_secs(30)).await;
     assert!(
         rejoined,
-        "the node has to rejoin after the subscription ended (joins: {})",
-        dashboard.joins()
+        "the node has to reconnect after the subscription ended (connects: {})",
+        dashboard.connects()
     );
 }
 
@@ -486,8 +622,8 @@ async fn the_node_reconnects_after_the_subscription_ends() {
 /// happened, and the retry says so (issue #262, R17).
 #[tokio::test]
 async fn a_retried_create_returns_conflict_and_the_dashboard_treats_it_as_success() {
-    let dashboard = MockDashboard::start(TOKEN).await;
-    let node = start_node(dashboard.base_url(), TOKEN).await;
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
 
     let command = serde_json::json!({
         "id": "c-9",
@@ -497,7 +633,7 @@ async fn a_retried_create_returns_conflict_and_the_dashboard_treats_it_as_succes
     });
     dashboard.send_command(command.clone()).await;
     let first = dashboard
-        .wait_for_report(REPORT_TIMEOUT)
+        .wait_for_result(REPORT_TIMEOUT)
         .await
         .expect("the node reports the result");
     assert_eq!(first["status"], 201, "{first}");
@@ -505,7 +641,7 @@ async fn a_retried_create_returns_conflict_and_the_dashboard_treats_it_as_succes
     // The dashboard did not see the answer and retries the command.
     dashboard.send_command(command).await;
     let second = dashboard
-        .wait_for_report(REPORT_TIMEOUT)
+        .wait_for_result(REPORT_TIMEOUT)
         .await
         .expect("the node reports the result");
     assert_eq!(second["status"], 409, "{second}");
@@ -540,8 +676,9 @@ async fn a_dashboard_outage_does_not_affect_forwarding() {
         // from the first attempt on.
         let now = chrono::Utc::now().to_rfc3339();
         conn.execute(
-            "INSERT INTO api_config (id, token, dash_api, updated_at)
-             VALUES (1, 'the-e2e-token', 'http://127.0.0.1:1/api/v1/', ?1)",
+            "INSERT INTO api_config (id, node_key, access_token, dash_api, updated_at)
+             VALUES (1, 'the-e2e-node-key', 'the-e2e-access-token',
+                     'http://127.0.0.1:1/api/v1/', ?1)",
             rusqlite::params![now],
         )
         .expect("seed the api_config row");

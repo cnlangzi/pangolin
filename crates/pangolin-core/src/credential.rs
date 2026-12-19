@@ -24,17 +24,21 @@ pub enum DashApiError {
     NotAUrl,
     /// The URL carries no host.
     NoHost,
-    /// The scheme is neither `https` nor `http` on the loopback.
-    NotSecure,
+    /// The scheme is neither `http` nor `https`.
+    UnsupportedScheme,
 }
 
 /// Check a dash API address.
 ///
 /// The address must be an absolute URL with a scheme and a host, and
-/// the scheme must be `https` — or `http` on the loopback interface.
-/// The channel carries the shared token, so a plain-HTTP address that
-/// leaves the machine would put the credential on the wire in clear
-/// text.
+/// the scheme must be `http` or `https`.
+///
+/// The protocol does not decide whether the address is **secure**:
+/// the address is the operator's to fill in, and a self-hosted
+/// deployment — or a test environment — often has no certificate at
+/// all. The cost of a plain-HTTP address is written down in
+/// `docs/apis/dash.md`: the node key and the access token travel in
+/// clear text on such a link.
 ///
 /// The error is a **reason**, not a message: the settings page turns
 /// it into the operator's language.
@@ -42,23 +46,13 @@ pub fn validate_dash_api(value: &str) -> Result<(), DashApiError> {
     let Ok(url) = url::Url::parse(value) else {
         return Err(DashApiError::NotAUrl);
     };
-    let Some(host) = url.host_str() else {
+    if url.host_str().is_none() {
         return Err(DashApiError::NoHost);
-    };
-    if url.scheme() == "https" {
-        return Ok(());
     }
-    if url.scheme() == "http" && is_loopback(host) {
-        return Ok(());
+    match url.scheme() {
+        "http" | "https" => Ok(()),
+        _ => Err(DashApiError::UnsupportedScheme),
     }
-    Err(DashApiError::NotSecure)
-}
-
-/// Whether a host names the loopback interface.
-fn is_loopback(host: &str) -> bool {
-    // `Url::host_str` keeps the brackets of an IPv6 literal.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
-//! The outbound dashboard channel (issue #262).
+//! The outbound dashboard channel (issue #262, reworked by issue
+//! #366).
 //!
 //! The node dials **out** to the dashboard: it opens an SSE
 //! subscription, executes the commands that arrive on it and reports
@@ -9,17 +10,29 @@
 //!
 //! ## The two directions
 //!
-//! * **down** — `GET {dash_api}join` with `Accept: text/event-stream`.
-//!   The dashboard answers with the stream of commands.
-//! * **up** — `POST {dash_api}report` with the JSON body
+//! * **down** — `GET {dash_api}connect` with `Accept:
+//!   text/event-stream`. The dashboard answers with the stream of
+//!   commands.
+//! * **up** — `POST {dash_api}result` with the JSON body
 //!   `{"id", "status", "headers", "body"}`.
 //!
-//! Every request the node sends carries the four credentials of the
-//! channel (`Authorization`, `X-Pangolin-Node-Ts`,
-//! `X-Pangolin-Node-Nonce`, `X-Pangolin-Node-Sig`); the signature is
-//! an HMAC-SHA256 under the shared token. The dashboard's answer to
-//! the `join` request is signed with the dashboard's Ed25519 key, and
-//! the node verifies it against the key compiled into the binary.
+//! ## The credentials (issue #366)
+//!
+//! The node holds **its own** identity on the channel: the **node
+//! key**. It travels as the bearer credential of every request, and
+//! the node signs nothing any more — a signature under the same key
+//! would say nothing the bearer does not.
+//!
+//! The **access token** is the organisation's enrolment token. It
+//! rides on the connect request only, and only when it is
+//! configured: the dashboard registers the node key it finds in the
+//! `Authorization` header and remembers it. Every connect request
+//! carries both, so the node needs no state of its own about whether
+//! it is enrolled — the dashboard decides.
+//!
+//! The dashboard's answer to the connect request is signed with the
+//! dashboard's Ed25519 key, and the node verifies it against the key
+//! compiled into the binary.
 //!
 //! ## What never happens here
 //!
@@ -33,10 +46,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use api::client::NodeClient;
+use api::client::{NodeClient, NodeRequest};
 use api::protocol::canonical::{CanonicalRequest, canonical_string, is_in_window, is_valid_nonce};
+use api::protocol::error::codes;
 use api::protocol::signature::{
-    DashboardKey, HEADER_DASHBOARD_NONCE, HEADER_DASHBOARD_SIG, HEADER_DASHBOARD_TS,
+    DashboardKey, HEADER_ACCESS_TOKEN, HEADER_DASHBOARD_NONCE, HEADER_DASHBOARD_SIG,
+    HEADER_DASHBOARD_TS, HEADER_NODE_HOSTNAME,
 };
 use api::server::{ApiRequest, ApiState};
 use base64::Engine;
@@ -44,6 +59,8 @@ use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use futures_util::StreamExt;
 use pangolin_core::{App, DashboardStatus};
 use rand::Rng;
+use rand::RngCore;
+use rand::rngs::OsRng;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify};
@@ -54,10 +71,10 @@ use crate::sse_client::{SseFrame, SseParser};
 
 /// The endpoint the node subscribes to, relative to the dash API
 /// base.
-pub const JOIN_PATH: &str = "join";
+pub const CONNECT_PATH: &str = "connect";
 
 /// The endpoint the node reports to, relative to the dash API base.
-pub const REPORT_PATH: &str = "report";
+pub const RESULT_PATH: &str = "result";
 
 /// The first backoff between two connection attempts.
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
@@ -66,7 +83,7 @@ const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 /// How long the node waits before it looks at the settings again when
-/// it has no token to dial with.
+/// it has nothing to dial with.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How often the node checks whether the operator changed the
@@ -88,6 +105,17 @@ const MAX_PENDING_RESULTS: usize = 64;
 /// result that does not fit is **dropped**, not retried — it never
 /// will.
 pub const MAX_REPORT_BYTES: usize = 1024 * 1024;
+
+/// How many bytes of a refusal the node reads.
+///
+/// The dashboard's answer to a refused connect carries the error
+/// envelope — the node reads the `code` out of it. The read is
+/// bounded: a dashboard that streams a gigabyte of prose is not
+/// allowed to make the node hold it in memory.
+const MAX_REFUSAL_BYTES: usize = 8 * 1024;
+
+/// How many bytes the node key is made of.
+const NODE_KEY_BYTES: usize = 32;
 
 /// The command the dashboard sends down the subscription.
 #[derive(Debug, Clone, Deserialize)]
@@ -127,10 +155,25 @@ pub struct CommandResult {
 /// The connection settings the node reads out of the database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChannelConfig {
-    /// The shared token — the key of the node's HMAC.
-    token: String,
+    /// The node key — the node's own credential on the channel.
+    node_key: String,
+    /// The organisation's enrolment token.
+    access_token: String,
     /// The dashboard's API base address.
     dash_api: String,
+}
+
+/// Generate a node key.
+///
+/// 32 bytes of cryptographic randomness, base64url without padding —
+/// 43 characters. The value travels in the `Authorization` header, so
+/// it has to be a value a header can carry: base64url is visible
+/// ASCII without spaces, which is exactly what
+/// `pangolin_core::credential::is_valid_token` demands.
+fn generate_node_key() -> String {
+    let mut bytes = [0u8; NODE_KEY_BYTES];
+    OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Why a result could not be reported.
@@ -175,6 +218,82 @@ fn endpoint(base: &str, name: &str) -> anyhow::Result<Endpoint> {
         None => url.path().to_string(),
     };
     Ok(Endpoint { url, target })
+}
+
+/// Read the error code out of a refused request's body.
+///
+/// The dashboard's envelope is `{"error":{"code":…}}`. Only the
+/// **code** is read: the message is third-party text, and a
+/// credential must never reach the node's log (issue #366).
+///
+/// The read is bounded — a dashboard that streams a gigabyte of prose
+/// is not allowed to make the node hold it in memory.
+async fn read_refusal(response: reqwest::Response) -> Option<String> {
+    let mut stream = response.bytes_stream();
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        let room = MAX_REFUSAL_BYTES.saturating_sub(body.len());
+        if room == 0 {
+            break;
+        }
+        let take = chunk.len().min(room);
+        body.extend_from_slice(&chunk[..take]);
+        if body.len() >= MAX_REFUSAL_BYTES {
+            break;
+        }
+    }
+    let json: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    json.get("error")?
+        .get("code")?
+        .as_str()
+        .map(|code| code.to_string())
+}
+
+/// Whether the channel may dial `dash_api`.
+///
+/// The address has to be one the protocol can use: an absolute `http`
+/// or `https` URL. The protocol does **not** insist on TLS — the
+/// address is the operator's to fill in, and a self-hosted deployment
+/// or a test environment often has no certificate (issue #366). A
+/// scheme that is neither is a typo, and a typo is refused here
+/// rather than at the dial.
+fn check_dash_api(dash_api: &str) -> anyhow::Result<()> {
+    if let Err(e) = pangolin_core::credential::validate_dash_api(dash_api) {
+        anyhow::bail!("the dashboard address {dash_api:?} is not usable: {e:?}");
+    }
+    Ok(())
+}
+
+/// The message the node writes down when the dashboard refuses the
+/// connect request.
+///
+/// The wording is the **node's own** — the dashboard's message is
+/// never echoed back. The two refusals an operator has to act on
+/// differently get two different sentences: a refused access token
+/// means the operator has to update it, an unknown node key means the
+/// node was never enrolled (or its record was deleted).
+fn refusal_message(code: Option<&str>, status: reqwest::StatusCode) -> String {
+    match code {
+        Some(codes::INVALID_ACCESS_TOKEN) => {
+            "the dashboard refused the access token — it was rotated, revoked or never valid; \
+             update it on the settings page"
+                .to_string()
+        }
+        Some(codes::INVALID_TOKEN) => {
+            "the dashboard does not know this node key — the node was never enrolled, or its \
+             record was deleted"
+                .to_string()
+        }
+        Some(codes::TIMESTAMP_OUT_OF_WINDOW) => {
+            "the dashboard refused the request: this machine's clock is more than five minutes off"
+                .to_string()
+        }
+        other => format!(
+            "the dashboard refused the connect request: {status} ({})",
+            other.unwrap_or("no code")
+        ),
+    }
 }
 
 /// The exponential backoff between two connection attempts.
@@ -262,8 +381,10 @@ impl DashboardClient {
                 }
                 continue;
             };
-            if config.token.trim().is_empty() {
-                // No token: the node does not dial. The gateway keeps
+            if config.node_key.trim().is_empty() && config.access_token.trim().is_empty() {
+                // Neither an access token nor a node key: the node has
+                // nothing to dial with and nothing to enrol itself
+                // with, so it does not dial at all. The gateway keeps
                 // serving.
                 self.publish_offline(None);
                 if !sleep_until(&shutdown, IDLE_POLL_INTERVAL).await {
@@ -303,6 +424,18 @@ impl DashboardClient {
     }
 
     /// Read the connection settings out of the database.
+    ///
+    /// The node key is **generated here** when the channel first needs
+    /// it: the row has an access token but no key yet, so the node
+    /// makes one and writes it back. Generating it at this point —
+    /// and not at the first boot — is what keeps a freshly installed
+    /// gateway from dialling the built-in default dashboard address
+    /// before an operator has configured anything (issue #366).
+    ///
+    /// The key is written **once**: the second read of the same
+    /// settings returns the very same key, so `config_changed` does
+    /// not mistake the generation for an operator's edit and
+    /// reconnect for nothing.
     async fn read_config(&self) -> Option<ChannelConfig> {
         // The read runs on the blocking pool (issue #254).
         let row = self
@@ -311,8 +444,48 @@ impl DashboardClient {
             .await?;
         // The effective address is read before the row is moved.
         let dash_api = row.effective_dash_api().to_string();
+        let node_key = row.node_key.trim().to_string();
+        let access_token = row.access_token.trim().to_string();
+
+        let node_key = if node_key.is_empty() && !access_token.is_empty() {
+            // The channel needs a key and there is none: make one and
+            // persist it. The write runs on the blocking pool too —
+            // it is synchronous SQLite work.
+            let generated = generate_node_key();
+            let written = generated.clone();
+            let persisted = self
+                .app
+                .with_db_res(move |db| {
+                    let Some(mut row) = pangolin_core::db::get_api_config(db)? else {
+                        return Ok(false);
+                    };
+                    row.node_key = written;
+                    pangolin_core::db::upsert_api_config(db, &row)?;
+                    Ok(true)
+                })
+                .await;
+            match persisted {
+                Ok(true) => generated,
+                Ok(false) => {
+                    log::warn!("dashboard: the node key could not be stored — the row is gone");
+                    return None;
+                }
+                Err(e) => {
+                    log::warn!("dashboard: the node key could not be stored: {e}");
+                    // The key is not persisted, so it cannot be used:
+                    // the next attempt makes a new one. The channel
+                    // stays down rather than running with a key the
+                    // dashboard would never learn.
+                    return None;
+                }
+            }
+        } else {
+            node_key
+        };
+
         Some(ChannelConfig {
-            token: row.token,
+            node_key,
+            access_token,
             dash_api,
         })
     }
@@ -323,35 +496,41 @@ impl DashboardClient {
         config: &ChannelConfig,
         shutdown: &CancellationToken,
     ) -> anyhow::Result<Disconnect> {
-        // The address must be one the channel may use: the token
-        // travels in every request, so a plain-HTTP address that
-        // leaves the machine is refused (the settings page refuses it
-        // too — this is the second line of defence).
-        if let Err(e) = pangolin_core::credential::validate_dash_api(&config.dash_api) {
-            anyhow::bail!(
-                "the dashboard address {:?} is not usable: {e:?}",
-                config.dash_api
-            );
-        }
-        let join = endpoint(&config.dash_api, JOIN_PATH)?;
-        let client = NodeClient::new(config.token.clone())?;
-        let signed = client.get(&join.target);
+        // The address must be one the channel may use: the settings
+        // page refuses an address the protocol cannot dial — this is
+        // the second line of defence.
+        check_dash_api(&config.dash_api)?;
+        let connect = endpoint(&config.dash_api, CONNECT_PATH)?;
+        let client = NodeClient::new(config.node_key.clone())?;
+        let request = client.get(&connect.target);
 
         let mut builder = self
             .http
-            .get(join.url.clone())
+            .get(connect.url.clone())
             .header(ACCEPT, "text/event-stream");
-        for (name, value) in signed.headers.iter() {
+        for (name, value) in request.headers.iter() {
             builder = builder.header(name, value);
         }
+        // The enrolment token: only the connect request carries it,
+        // and only when it is configured (issue #366). The dashboard
+        // registers the node key it finds in the `Authorization`
+        // header; an already-enrolled node does not need it.
+        if !config.access_token.is_empty() {
+            builder = builder.header(HEADER_ACCESS_TOKEN, &config.access_token);
+        }
+        // The hostname is readable information: the dashboard shows
+        // it next to the node, and no check depends on it.
+        builder = builder.header(HEADER_NODE_HOSTNAME, pangolin_core::node_id());
+
         let response = builder
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("the join request to {} failed: {e}", join.url))?;
+            .map_err(|e| anyhow::anyhow!("the connect request to {} failed: {e}", connect.url))?;
 
         let status = response.status();
         if !status.is_success() {
-            anyhow::bail!("the dashboard refused the join request: {status}");
+            let code = read_refusal(response).await;
+            anyhow::bail!("{}", refusal_message(code.as_deref(), status));
         }
         let content_type = response
             .headers()
@@ -360,15 +539,22 @@ impl DashboardClient {
             .unwrap_or_default()
             .to_ascii_lowercase();
         if !content_type.starts_with("text/event-stream") {
-            anyhow::bail!("the join request answered with {content_type:?}, not an event stream");
+            anyhow::bail!(
+                "the connect request answered with {content_type:?}, not an event stream"
+            );
         }
 
         // The handshake: the dashboard has to prove that it holds the
         // dashboard's private key, and it has to echo the nonce the
         // node just sent.
-        self.verify_handshake(response.headers(), &join.target, &config.token, &signed)?;
+        self.verify_handshake(
+            response.headers(),
+            &connect.target,
+            &config.node_key,
+            &request,
+        )?;
 
-        log::info!("dashboard: subscribed to {}", join.url);
+        log::info!("dashboard: subscribed to {}", connect.url);
         self.publish_online();
 
         let mut stream = response.bytes_stream();
@@ -380,8 +566,9 @@ impl DashboardClient {
                     return Ok(Disconnect::Ended);
                 }
                 _ = ticker.tick() => {
-                    // The operator may have rotated the token or moved
-                    // the dash API: reconnect with the new settings.
+                    // The operator may have rotated the access token,
+                    // replaced the node key or moved the dash API:
+                    // reconnect with the new settings.
                     if self.config_changed(config).await {
                         return Ok(Disconnect::Reconfigured);
                     }
@@ -410,7 +597,7 @@ impl DashboardClient {
         }
     }
 
-    /// Verify the dashboard's signature on the answer to the join
+    /// Verify the dashboard's signature on the answer to the connect
     /// request.
     ///
     /// Three checks, all of them fatal: the **nonce** has to be the
@@ -421,8 +608,8 @@ impl DashboardClient {
         &self,
         headers: &HeaderMap,
         target: &str,
-        token: &str,
-        sent: &api::client::SignedRequest,
+        node_key: &str,
+        sent: &NodeRequest,
     ) -> anyhow::Result<()> {
         let ts = headers
             .get(HEADER_DASHBOARD_TS)
@@ -448,9 +635,8 @@ impl DashboardClient {
             .ok_or_else(|| anyhow::anyhow!("the answer carries no {HEADER_DASHBOARD_SIG} header"))?
             .trim()
             .to_string();
-        // The dashboard's signature is base64url — the same encoding
-        // the node uses for its own. The padding is optional, so it
-        // is trimmed before the decode.
+        // The dashboard's signature is base64url. The padding is
+        // optional, so it is trimmed before the decode.
         let signature = URL_SAFE_NO_PAD
             .decode(signature.trim_end_matches('=').as_bytes())
             .map_err(|_| anyhow::anyhow!("the {HEADER_DASHBOARD_SIG} header is not base64url"))?;
@@ -474,7 +660,7 @@ impl DashboardClient {
             path: target,
             ts,
             nonce: &nonce,
-            token,
+            token: node_key,
             body: b"",
         });
         if !self.key.verify(canonical.as_bytes(), &signature) {
@@ -687,12 +873,14 @@ impl DashboardHandle {
                 "the dashboard is not configured"
             )));
         };
-        if row.token.trim().is_empty() {
+        if row.node_key.trim().is_empty() {
+            // The result cannot go out without a node key: it stays
+            // in the queue until the channel has one.
             return Err(ReportFailure::Transient(anyhow::anyhow!(
-                "there is no token to authenticate with"
+                "there is no node key to authenticate with"
             )));
         }
-        let report = endpoint(row.effective_dash_api(), REPORT_PATH).map_err(|e| {
+        let target = endpoint(row.effective_dash_api(), RESULT_PATH).map_err(|e| {
             ReportFailure::Permanent(anyhow::anyhow!("the dash API is not usable: {e}"))
         })?;
         let body = serde_json::to_vec(result).map_err(|e| {
@@ -706,39 +894,36 @@ impl DashboardHandle {
                 body.len()
             )));
         }
-        let client = NodeClient::new(row.token.clone()).map_err(|e| {
-            ReportFailure::Transient(anyhow::anyhow!("the token is not usable: {e}"))
+        let client = NodeClient::new(row.node_key.clone()).map_err(|e| {
+            ReportFailure::Transient(anyhow::anyhow!("the node key is not usable: {e}"))
         })?;
-        let signed = client.signed_request(
-            "POST",
-            &report.target,
-            &body,
-            api::protocol::now_secs(),
-            &NodeClient::nonce(),
-        );
+        let request = client.post(&target.target, &body);
 
+        // The result carries the three credentials and nothing else:
+        // the access token belongs to the connect request, and the
+        // hostname is not a credential at all (issue #366).
         let mut builder = self
             .http
-            .post(report.url.clone())
+            .post(target.url.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
-        for (name, value) in signed.headers.iter() {
+        for (name, value) in request.headers.iter() {
             builder = builder.header(name, value);
         }
         let response = builder.send().await.map_err(|e| {
             ReportFailure::Transient(anyhow::anyhow!(
-                "the report request to {} failed: {e}",
-                report.url
+                "the result request to {} failed: {e}",
+                target.url
             ))
         })?;
-        log::debug!("dashboard: the report was answered: {}", response.status());
+        log::debug!("dashboard: the result was answered: {}", response.status());
         let status = response.status();
         if !status.is_success() {
             // A 4xx other than "try again later" is definitive: the
             // dashboard will not take this result, and retrying it
             // would hold the queue for ever.
             let definitive = status.is_client_error() && status != 408 && status != 429;
-            let message = anyhow::anyhow!("the dashboard refused the report: {status}");
+            let message = anyhow::anyhow!("the dashboard refused the result: {status}");
             return Err(if definitive {
                 ReportFailure::Permanent(message)
             } else {
@@ -778,9 +963,9 @@ impl Service for DashboardService {
     }
 
     async fn run(&self, ctx: ServiceContext) -> anyhow::Result<()> {
-        // The row is created on the first boot: an empty token — a
-        // gateway that was never configured does not dial the
-        // dashboard at all.
+        // The row is created on the first boot: no credentials at all
+        // — a gateway that was never configured does not dial the
+        // dashboard.
         seed_api_config(&ctx.app).await;
         self.client.run(ctx.shutdown).await
     }
@@ -788,10 +973,10 @@ impl Service for DashboardService {
 
 /// Seed the `api_config` singleton.
 ///
-/// The row is created on the first boot with an empty token. The
-/// operator fills in the token on the settings page. The node's id is
-/// **not** stored: it is the machine's hostname, read at runtime
-/// (issue #364).
+/// The row is created on the first boot with empty credentials. The
+/// operator fills in the access token (or a node key of their own) on
+/// the settings page. The node's id is **not** stored: it is the
+/// machine's hostname, read at runtime (issue #364).
 async fn seed_api_config(app: &Arc<App>) {
     // The whole seeding runs on the blocking pool: it is synchronous
     // SQLite work, and the sequence belongs to one connection

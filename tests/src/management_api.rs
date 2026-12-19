@@ -71,7 +71,8 @@ async fn start_api() -> ApiServer {
             &db,
             &pangolin_core::db::ApiConfigRow {
                 id: 1,
-                token: "the-test-token".into(),
+                node_key: "the-test-node-key".into(),
+                access_token: "the-test-access-token".into(),
                 dash_api: "https://dash.example.com/api/v1/".into(),
                 updated_at: chrono::Utc::now().to_rfc3339(),
             },

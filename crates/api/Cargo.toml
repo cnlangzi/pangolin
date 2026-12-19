@@ -53,16 +53,7 @@ http = "1"
 # tree (rustls' provider), so this adds no new crate to the build.
 ring = "0.17"
 
-# HMAC-SHA256 — the node's signature. The version is the workspace's
-# (see the root manifest): `hmac` is already in the tree, so this adds
-# no new crate.
-hmac.workspace = true
-
-# The nonce cache's lock — sync, non-poisoning, no hot path.
-parking_lot.workspace = true
-
-# base64url for the signature header, hex for the key fingerprint.
-base64.workspace = true
+# hex for the key fingerprint and the nonce.
 hex.workspace = true
 
 # Percent-encoding for the form bodies the admin parsers read.

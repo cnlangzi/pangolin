@@ -136,12 +136,13 @@ pub struct BadbotsSettingsView {
 }
 
 /// The dashboard channel's settings as the settings page renders them
-/// (issue #185, reworked by issue #262, reworked again by issue #364).
+/// (issue #185, reworked by issue #262, reworked again by issue #364
+/// and issue #366).
 ///
-/// The bearer token is rendered **in cleartext**: the operator has to
-/// be able to read the credential the dashboard handed them, and to
-/// correct it by hand. The page that carries it is served with
-/// `Cache-Control: no-store`.
+/// The two credentials are rendered **in cleartext**: the operator
+/// has to be able to read the node key the gateway generated — and to
+/// correct it by hand when the dashboard issued one of its own. The
+/// page that carries them is served with `Cache-Control: no-store`.
 #[derive(Clone)]
 pub struct DashboardApiView {
     /// The id this node is known by in the dashboard: the machine's
@@ -153,11 +154,16 @@ pub struct DashboardApiView {
     /// The dashboard's API base address in force — the configured one,
     /// or the built-in default.
     pub effective_dash_api: String,
-    /// The bearer token, in cleartext — the very value the node
-    /// signs its requests with.
-    pub token: String,
-    /// Whether a bearer token is configured.
-    pub has_token: bool,
+    /// The node key, in cleartext — the node's own credential on the
+    /// channel.
+    pub node_key: String,
+    /// Whether a node key is configured.
+    pub has_node_key: bool,
+    /// The organisation's access token, in cleartext — the enrolment
+    /// token the dashboard issued.
+    pub access_token: String,
+    /// Whether an access token is configured.
+    pub has_access_token: bool,
     /// Whether the channel is up.
     pub online: bool,
     /// When the last successful handshake happened. Empty when there
@@ -168,19 +174,22 @@ pub struct DashboardApiView {
     pub last_error: String,
 }
 
-/// The view without the credential.
+/// The view without the credentials.
 ///
-/// The bearer token is in cleartext in this view, so a `{:?}` must not
-/// put it into a log line: every field but the token is printed, and
-/// the token is reported as present or not.
+/// The node key and the access token are in cleartext in this view, so
+/// a `{:?}` must not put either of them into a log line: every field
+/// but the two credentials is printed, and the credentials are
+/// reported as present or not.
 impl std::fmt::Debug for DashboardApiView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DashboardApiView")
             .field("node_id", &self.node_id)
             .field("dash_api", &self.dash_api)
             .field("effective_dash_api", &self.effective_dash_api)
-            .field("token", &"<redacted>")
-            .field("has_token", &self.has_token)
+            .field("node_key", &"<redacted>")
+            .field("has_node_key", &self.has_node_key)
+            .field("access_token", &"<redacted>")
+            .field("has_access_token", &self.has_access_token)
             .field("online", &self.online)
             .field("last_handshake_at", &self.last_handshake_at)
             .field("last_error", &self.last_error)

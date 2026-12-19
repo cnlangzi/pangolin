@@ -164,14 +164,11 @@ name = "api"
 version = "0.0.0"
 dependencies = [
  "admin",
- "base64 0.23.1",
  "chrono",
  "hex",
- "hmac",
  "http",
  "log",
  "pangolin-core",
- "parking_lot",
  "ring",
  "rusqlite",
  "serde",

@@ -12,11 +12,12 @@ nodes without anybody logging into the node's browser interface.
 - **namespace** — `/api/v1/`. A command outside the namespace is a
   `404`; the admin UI's routes are not reachable through the channel.
 - **authentication** — its own, and in **both** directions: the node
-  signs every request it sends with an HMAC-SHA256 under the shared
-  token, and the dashboard signs every response with its Ed25519 key.
-- **transport** — HTTPS for both directions. The node verifies the
-  dashboard's certificate against the system's own certificate store;
-  there is no "skip verification" path.
+  presents its **node key** as the bearer credential, and the
+  dashboard signs every response with its Ed25519 key.
+- **transport** — the node verifies the dashboard's certificate
+  against the system's own certificate store; there is no "skip
+  verification" path. The **address** may be plain `http` — see
+  [the channel](#the-channel).
 
 This document is the **specification**: it is what the dashboard side
 implements against. The reference implementation lives in
@@ -24,6 +25,12 @@ implements against. The reference implementation lives in
 dashboard side mirrors — and the end-to-end suite
 (`tests/src/api_e2e.rs`) pins the behaviour described here against a
 mock dashboard.
+
+**The protocol version is v4.** The v4 protocol is a **breaking
+change**: the endpoints were renamed, the node's requests carry no
+signature any more, and the node enrols itself with an access token.
+A v3 dashboard and a v4 node do not interoperate — see
+[the versions](#the-versions).
 
 [The onboarding guide](#the-onboarding-guide) at the end is the
 companion: how to bring a node onto the channel, how to sign what you
@@ -37,7 +44,7 @@ lives in its own document: [admin.md](admin.md).
 
 - [The channel](#the-channel)
 - [The canonical string](#the-canonical-string)
-- [The signatures](#the-signatures)
+- [The credentials](#the-credentials)
 - [The handshake](#the-handshake)
 - [The commands and the results](#the-commands-and-the-results)
 - [The error envelope](#the-error-envelope)
@@ -58,64 +65,68 @@ base address, `https://dash.kynocdn.com/api/v1/` by default:
 
 | endpoint | direction | what |
 | --- | --- | --- |
-| `GET {dash_api}join` | node → dashboard | the **subscription**: an SSE stream of commands |
-| `POST {dash_api}report` | node → dashboard | the **result** of one command |
+| `GET {dash_api}connect` | node → dashboard | the **subscription**: an SSE stream of commands |
+| `POST {dash_api}result` | node → dashboard | the **result** of one command |
 
 The base address ends with a slash; a base without one is normalised
-(`{base}/join`, not `{base}join` replacing the last segment).
+(`{base}/connect`, not `{base}connect` replacing the last segment).
 
-It must be an `https` address — or a plain `http` one on the
-loopback interface. The channel carries the token in every request,
-so a plain-HTTP address that leaves the machine would put the
-credential on the wire in clear text. The settings page refuses such
-an address, and the client refuses it again before it dials.
+The address must be an absolute `http` or `https` URL. The protocol
+does **not** insist on TLS: the address is the operator's to fill in,
+and a self-hosted deployment — or a test environment — often has no
+certificate at all. A scheme that is neither is a typo, and a typo is
+refused at the door.
+
+**The cost of a plain-HTTP address**: the node key and the access
+token travel in clear text on such a link, so a third party on the
+path can read them and impersonate the node. Production deployments
+should use HTTPS, or terminate TLS in a reverse proxy in front of the
+dashboard.
 
 There is **nothing else**: the gateway binds no port for the dashboard,
 and the command channel shares nothing with the admin UI — no cookie,
 no session, no CSRF.
 
-### The join request
+### The connect request
 
 ```http
-GET /api/v1/join HTTP/1.1
-Authorization: Bearer <token>
+GET /api/v1/connect HTTP/1.1
+Authorization: Bearer <node key>
 X-Pangolin-Node-Ts: <unix seconds>
 X-Pangolin-Node-Nonce: <32 hex characters>
-X-Pangolin-Node-Sig: <base64url(hmac-sha256(token, canonical))>
+X-Pangolin-Access-Token: <the organisation's access token>
+X-Pangolin-Node-Hostname: <the node's hostname>
 Accept: text/event-stream
 ```
 
 | header | value |
 | --- | --- |
-| `Authorization` | `Bearer` followed by the node's token. The scheme is case-insensitive; the token must not be empty and must be visible ASCII — it travels in this header, inside the TLS session. |
+| `Authorization` | `Bearer` followed by the node's **node key**. The scheme is case-insensitive; the key must not be empty and must be visible ASCII — it travels in this header. |
 | `X-Pangolin-Node-Ts` | The request's Unix timestamp in seconds, decimal. |
 | `X-Pangolin-Node-Nonce` | 32 hex characters (16 random bytes). A nonce is used **once**. |
-| `X-Pangolin-Node-Sig` | The base64url (no padding) HMAC-SHA256 signature of the canonical string, keyed with the token. |
+| `X-Pangolin-Access-Token` | The organisation's **access token** — the enrolment token. **Optional**: the header is present only when the node has an access token configured. |
+| `X-Pangolin-Node-Hostname` | The node's hostname — readable information only. It takes part in no check. |
 | `Accept` | `text/event-stream`. |
 
-The **path** is signed **as it is sent** — the query string included,
-and without percent-decoding. The node signs the exact bytes it puts
-on the wire.
+The node signs **nothing**: there is no signature header any more. The
+node key travels in clear inside the bearer credential, so a signature
+under the same key would say nothing the bearer does not.
 
-The request body is signed as well: the SHA-256 digest of the raw
-body bytes. The join request has no body, so it hashes the empty
-string.
-
-### The report request
+### The result request
 
 ```http
-POST /api/v1/report HTTP/1.1
-Authorization: Bearer <token>
+POST /api/v1/result HTTP/1.1
+Authorization: Bearer <node key>
 X-Pangolin-Node-Ts: <unix seconds>
 X-Pangolin-Node-Nonce: <32 hex characters>
-X-Pangolin-Node-Sig: <base64url(hmac-sha256(token, canonical))>
 Content-Type: application/json
 
 {"id":"c-42","status":200,"headers":{"content-type":"application/json"},"body":"eyJ…"}
 ```
 
-The four credentials are the same, and the canonical string covers the
-report's **own** method, path and body — not the command's.
+The three credentials are the same. The access token and the hostname
+are **not** on the result request: the access token belongs to the
+connect request, and the hostname is not a credential at all.
 
 The dashboard answers `200` when it has taken the result, and a
 non-`2xx` status when it has not. A result the dashboard refused stays
@@ -123,18 +134,18 @@ in the node's queue and is reported again after a backoff.
 
 ## The canonical string
 
-The canonical string is the byte-level contract. Every line is
-terminated by a `\n` — **the last one included** — so no field can
-contain a newline and no two different requests share a canonical
-string.
+The canonical string is the byte-level contract of the **dashboard's**
+signature. Every line is terminated by a `\n` — **the last one
+included** — so no field can contain a newline and no two different
+requests share a canonical string.
 
 ```text
-PANGOLIN-API-V3\n
+PANGOLIN-API-V4\n
 {METHOD}\n
 {PATH}\n
 {TS}\n
 {NONCE}\n
-{sha256_hex(token)}\n
+{sha256_hex(bearer)}\n
 {sha256_hex(body)}\n
 ```
 
@@ -144,47 +155,56 @@ PANGOLIN-API-V3\n
 | `PATH` | The request target as sent — path **and** query string. Not percent-decoded. |
 | `TS` | The timestamp, decimal Unix seconds. |
 | `NONCE` | The nonce, verbatim. |
-| `sha256_hex(token)` | The SHA-256 hex digest of the bearer token, lower-case. |
+| `sha256_hex(bearer)` | The SHA-256 hex digest of the bearer credential — the node key — lower-case. |
 | `sha256_hex(body)` | The SHA-256 hex digest of the raw request body, lower-case. |
 
-A worked example — `GET /api/v1/join` with the token `secret` and an
-empty body:
+A worked example — `GET /api/v1/connect` with the node key `secret`
+and an empty body:
 
 ```text
-PANGOLIN-API-V3\n
+PANGOLIN-API-V4\n
 GET\n
-/api/v1/join\n
+/api/v1/connect\n
 1700000000\n
 0123456789abcdef0123456789abcdef\n
 2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b\n
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n
 ```
 
-(The three lines above are one line each; the example is wrapped for
+(The seven lines above are one line each; the example is wrapped for
 readability.)
 
-**Both sides sign the same string.** The node signs its own requests;
-the dashboard signs its answers with the very same shape — the method
+**The dashboard signs its answers over the same string** — the method
 and path of the request it is answering, its own timestamp, and the
-node's nonce echoed back.
+node's nonce echoed back. The node verifies it.
 
-## The signatures
+## The credentials
 
-The two directions use **different** key material, because the two
-sides hold different secrets:
+There are **two** credentials on the node's side, and they have
+different jobs:
 
-| direction | algorithm | key |
+| credential | who makes it | what it is |
 | --- | --- | --- |
-| node → dashboard | HMAC-SHA256 | the shared token |
-| dashboard → node | Ed25519 | the dashboard's private key |
+| **node key** | the **node** | the node's identity on the channel and its credential: 32 bytes of cryptographic randomness, base64url without padding (43 characters). It travels in the `Authorization` header of every request. The dashboard only **records** it — it never generates it and never hands it down. |
+| **access token** | the **dashboard** | the organisation's enrolment token. The node presents it on the connect request; the dashboard registers the node key it finds in the `Authorization` header. |
 
-The token is the node's credential: it is stored in the database (the
-node has to compute the HMAC, so a digest would not do). The
-canonical string carries `sha256_hex(token)` rather than the token,
-and the HMAC binds the timestamp, the nonce and the body — so a
-captured request cannot be replayed at the dashboard or edited on the
-way. The token itself travels as the bearer credential of the
-`Authorization` header, inside the TLS session.
+The **enrolment** works like this:
+
+```
+the node's connect request
+├─ Bearer is a node key the dashboard knows ──► an existing node: let it through
+└─ Bearer is unknown
+   ├─ X-Pangolin-Access-Token present and equal to the organisation's token
+   │  ──► register the Bearer as a new node key, let it through
+   ├─ X-Pangolin-Access-Token present but not equal ──► 401 invalid_access_token
+   └─ no X-Pangolin-Access-Token ──► 401 invalid_token
+```
+
+The node sends **both** on every connect request and keeps **no state**
+about whether it is enrolled: the dashboard decides. An already-enrolled
+node does not depend on the access token any more — the organisation's
+token may be rotated or revoked without affecting the nodes that are
+already known.
 
 The dashboard's key is **compiled into the binary**
 (`crates/api/src/dashboard.pub`). There is no runtime path that reads
@@ -194,22 +214,31 @@ fingerprint (the SHA-256 hex digest of the raw public key) in
 `GET /api/v1/instance`, so an operator can see which key the node
 trusts.
 
-The dashboard verifies the node's request with the same four checks
-the inbound API used to run, cheapest first:
+The dashboard checks the node's request with four checks, cheapest
+first:
 
 | # | check | failure |
 | --- | --- | --- |
-| 1 | the four headers are present and well-formed | `400 malformed_request` |
+| 1 | the three headers are present and well-formed | `400 malformed_request` |
 | 2 | `\|now - ts\| ≤ 300` | `401 timestamp_out_of_window` |
-| 3 | the bearer token matches | `401 invalid_token` |
-| 4 | the signature verifies | `401 invalid_signature` |
+| 3 | the node key is known — or the access token enrols it | `401 invalid_token` / `401 invalid_access_token` |
+| 4 | the nonce was not used inside the window | `401 replayed_nonce` |
 
-The reference implementation of the dashboard's side is
-`api::client::verify_node_request`.
+The node's own view of a refusal is written down in the node's log and
+on the settings page in the **node's own words** — the dashboard's
+`message` is never echoed back, because it is third-party text and a
+credential must not reach the log:
+
+| `error.code` | what the node writes down |
+| --- | --- |
+| `invalid_access_token` | the dashboard refused the access token — it was rotated, revoked or never valid; update it on the settings page |
+| `invalid_token` | the dashboard does not know this node key — the node was never enrolled, or its record was deleted |
+| `timestamp_out_of_window` | the dashboard refused the request: this machine's clock is more than five minutes off |
+| anything else | the dashboard refused the connect request: `{status} ({code})` |
 
 ## The handshake
 
-The dashboard answers the `join` request with the three headers that
+The dashboard answers the `connect` request with the three headers that
 prove it holds the dashboard's private key:
 
 ```http
@@ -227,16 +256,16 @@ hold:
 2. the timestamp is inside the ±300 s window;
 3. the signature verifies against the compiled-in key.
 
-The signature covers the canonical string of the **join request**,
+The signature covers the canonical string of the **connect request**,
 with the dashboard's own timestamp and the echoed nonce:
 
 ```text
-PANGOLIN-API-V3\n
+PANGOLIN-API-V4\n
 GET\n
-/api/v1/join\n
+/api/v1/connect\n
 {dashboard's ts}\n
 {node's nonce}\n
-{sha256_hex(token)}\n
+{sha256_hex(node key)}\n
 {sha256_hex("")}\n
 ```
 
@@ -271,7 +300,7 @@ whose path is not inside `/api/v1/` is answered with the namespace's
 `404`, and a command that fails is answered with its error envelope.
 Neither ends the subscription.
 
-The node reports the result with `POST {dash_api}report`:
+The node reports the result with `POST {dash_api}result`:
 
 ```json
 { "id": "c-42", "status": 200, "headers": { "content-type": "application/json" }, "body": "eyJ…" }
@@ -309,9 +338,9 @@ Every failure answers with the same shape:
 | `malformed_request` | 400 | a header is missing or malformed, or the body is not valid JSON |
 | `unauthorized` | 401 | the catch-all for an authentication failure |
 | `timestamp_out_of_window` | 401 | the timestamp is outside the ±300 s window |
-| `invalid_token` | 401 | the token does not match |
+| `invalid_token` | 401 | the node key is not known |
+| `invalid_access_token` | 401 | the access token is not known, or was rotated or revoked |
 | `replayed_nonce` | 401 | the nonce was already used inside the window |
-| `invalid_signature` | 401 | the signature does not verify |
 | `not_found` | 404 | no such endpoint |
 | `<resource>_not_found` | 404 | no such resource (e.g. `site_not_found`) |
 | `<resource>_exists` | 409 | the resource already exists (e.g. `site_exists`) |
@@ -945,32 +974,51 @@ The channel's settings live in the `api_config` table, not in
 | column | meaning |
 | --- | --- |
 | `id` | Always 1 — the table is a singleton. |
-| `token` | The bearer token, **in cleartext** — the node signs its requests with it. Empty means "not configured". |
+| `node_key` | The node's own key, **in cleartext**. Empty means "the node has no key yet". |
+| `access_token` | The organisation's enrolment token, **in cleartext**. Empty means "not configured". |
 | `dash_api` | The dashboard's API base address. Empty means "the built-in default". |
 | `updated_at` | RFC-3339 timestamp of the last change. |
 
 The id this node is known by is **not** a column: since issue #364 it
 is the machine's hostname, read at runtime.
 
-The operator sets the token and the dash API on the node's `/settings`
-page (the "Dashboard" tab). The token is shown **in cleartext** — the
-operator has to be able to read the credential the dashboard handed
-them — and an empty field **clears** it; a form that does not carry
-the field at all keeps the stored one. The page is served with
-`Cache-Control: no-store`. The card also shows the node id and the
-state of the connection (online or offline, the last handshake, the
-last error).
+The operator sets the credentials and the dash API on the node's
+`/settings` page (the "Dashboard" tab). Both credentials are shown
+**in cleartext** — the operator has to be able to read the node key
+the gateway generated and the token the dashboard handed them. The
+page is served with `Cache-Control: no-store`. The card also shows
+the node id and the state of the connection (online or offline, the
+last handshake, the last error).
 
-**The token's entropy is the dashboard's responsibility.** It must be
-at least 128 bits of random data, generated by the dashboard and handed
-to the operator. The node stores it as it is — it has to compute the
-HMAC with it — and it travels in the `Authorization` header of every
-request, inside the TLS session. A database dump therefore carries a
-live credential.
+The two fields do not behave the same way:
 
-There is **no switch**: the API is always on. A node without a token
-simply does not dial the dashboard, and the gateway serves the traffic
-as usual.
+| field | empty field | absent field |
+| --- | --- | --- |
+| the access token | **clears** the stored token | keeps it |
+| the node key | **keeps** the stored key | keeps it |
+
+The node key is the node's **identity** on the channel: clearing it
+would enrol a second node under the same hostname. To change the
+identity, the operator fills in a different key.
+
+**The node key's entropy is the node's own business.** The gateway
+generates it the first time the channel needs it — 32 bytes of
+cryptographic randomness, base64url without padding — and keeps it. The
+operator may paste a key of their own instead, which is how a node
+that was issued a key by an older dashboard keeps it.
+
+**The access token's entropy is the dashboard's responsibility.** It
+must be at least 128 bits of random data, generated by the dashboard
+for the organisation and handed to the operator.
+
+Both are stored in cleartext because the node has to present them, and
+they travel in request headers — so a database dump carries live
+credentials.
+
+There is **no switch**: the API is always on. The channel dials when
+there is an access token **or** a node key; a node with neither simply
+does not dial the dashboard, and the gateway serves the traffic as
+usual.
 
 ## The versions
 
@@ -1094,6 +1142,40 @@ A **local** write — the operator saving the settings form — moves
 both numbers and says that the dashboard's next sync will overwrite the
 local change, so the operator is not surprised by it.
 
+### v4 — the node enrols itself (issue #366)
+
+The dashboard changed its protocol: the node now holds **its own**
+identity on the channel and enrols itself with an organisation's
+access token. The node's requests are no longer signed, and the
+endpoints were renamed.
+
+| | v3 | v4 |
+| --- | --- | --- |
+| endpoints | `GET {dash_api}join`, `POST {dash_api}report` | `GET {dash_api}connect`, `POST {dash_api}result` |
+| canonical prefix | `PANGOLIN-API-V3` | `PANGOLIN-API-V4` |
+| the node's credential | a shared token, signed with HMAC-SHA256 | the **node key**, presented as the bearer credential |
+| the node's signature | `X-Pangolin-Node-Sig` | — gone |
+| enrolment | the operator pasted the dashboard's token into the card | the node presents the organisation's **access token** and the dashboard registers the node key |
+| the dashboard's signature | Ed25519 | Ed25519 |
+| the dial address | `https`, or `http` on the loopback | `http` or `https`, any host |
+
+What did **not** change: the resource shapes, the error envelope, the
+write semantics, the validators, the command frames and the result
+frames. A dashboard that knows the v3 resources knows the v4 ones.
+
+**A dashboard written against v3 must not be used against a v4 node.**
+The prefix is what makes the mismatch visible instead of silent: the
+dashboard signs its answers with the v3 prefix and the node verifies
+them against the v4 one, so the handshake fails at the signature
+instead of the two sides talking past each other. The endpoints were
+renamed as well, so a v3 dashboard does not even find the v4 ones.
+
+The node's **enrolment** is a state the dashboard owns and the node
+does not: the node sends its node key and its access token on every
+connect request, and the dashboard decides whether the key is known.
+The node keeps no state of its own about it — see
+[the credentials](#the-credentials).
+
 ### The upgrades
 
 #### A breaking shape change that did not move the version (issue #364)
@@ -1128,6 +1210,28 @@ No existing key changed type or meaning and nothing in the signing
 protocol changed, so the version stays at **v3**: a dashboard that
 ignores the four keys keeps working, and one that reads them needs no
 new signature. The `V18` migration adds the columns behind them.
+
+#### To v4 (issue #366)
+
+The `V20` migration renames `api_config.token` to `api_config.node_key`
+and adds `api_config.access_token`.
+
+**The rename is the point**: the credential the old gateway held is
+exactly what the new protocol calls the node key, so the value survives
+the migration byte for byte. An upgraded node re-connects to the
+upgraded dashboard **without a single manual step** — the dashboard
+recognises the key it already knows, and the access token is ignored
+for it.
+
+Nothing else has to be done on the node: the operator only has to fill
+in the access token when they want the node to enrol **itself** (a
+new node, or a node whose record was deleted). The node key of a node
+that has none is generated locally the first time the channel needs
+it.
+
+**There is no downgrade path**: the previous release selects `token`,
+which no longer exists. A rollback has to restore the database from a
+backup.
 
 #### To v3 (issue #273)
 
@@ -1175,8 +1279,9 @@ fills in the "Dashboard" tab:
 
 | field | editable | what it is |
 | --- | --- | --- |
-| the dashboard's API base address | yes | where the node dials. `https` — or plain `http` on the loopback interface. An empty value means the built-in default is in force. |
-| the token | yes | the bearer credential. Shown in cleartext: an empty field **clears** the stored token, a form that does not carry the field keeps it. |
+| the dashboard's API base address | yes | where the node dials. `http` or `https`, any host. An empty value means the built-in default is in force. |
+| the **access token** | yes | the organisation's enrolment token. Shown in cleartext: an empty field **clears** the stored token, a form that does not carry the field keeps it. |
+| the **node key** | yes | the node's own identity on the channel. Shown in cleartext: an empty field **keeps** the stored key, a form that does not carry the field keeps it. Fill in a different one to change the node's identity. |
 | the node id | no | the id the node is known by in the dashboard: the machine's hostname, read at runtime. |
 
 The card also shows whether the channel is up (the last handshake, the
@@ -1186,56 +1291,59 @@ has to be restarted.
 
 One exception: the row itself is seeded on the **first boot** of the
 gateway. A node whose database predates the channel has no row yet,
-and its card says so instead of accepting the token; the operator has
-to restart the gateway once, and the row appears.
+and its card says so instead of accepting the credentials; the operator
+has to restart the gateway once, and the row appears.
 
 **On the dashboard**, three things have to exist before a node can
-join:
+connect:
 
 | thing | who makes it |
 | --- | --- |
-| the **token** | the dashboard generates it — at least 128 bits of random data — and hands it to the operator, who pastes it into the card. It must be visible ASCII without spaces: it travels in a header, on every request. |
-| the **node id** | the node's hostname; the operator reads it off the card and registers the node under it. The node reports it in `GET /api/v1/instance` too. |
+| the **access token** | the dashboard generates it for the organisation — at least 128 bits of random data — and hands it to the operator, who pastes it into the card. It must be visible ASCII without spaces: it travels in a header. |
+| the **node key** | the **node** makes it: 32 bytes of cryptographic randomness, base64url without padding. The dashboard only records it. An operator may paste a key of their own instead — that is how a node that was issued a key by an older dashboard keeps it. |
 | the **Ed25519 seed** | the dashboard's own private key — 32 bytes. The node never has it: the node trusts the **public** key compiled into the binary (`crates/api/src/dashboard.pub`). |
 
 The last one is the trap worth knowing before the first handshake: the
 node's trust anchor is **compiled in**. A dashboard whose key does not
 match the shipped `crates/api/src/dashboard.pub` cannot talk to the
-node at all — every handshake fails with `invalid_signature`. Changing
-that key means a new release of the node.
+node at all — every handshake fails. Changing that key means a new
+release of the node.
 
-The token's entropy is the dashboard's responsibility. The node stores
-it as it is — it has to compute the HMAC with it — and it travels in
-the `Authorization` header of every request, inside the TLS session.
-A database dump of a node therefore carries a live credential.
+**What the operator has to fill in is one value**: the access token.
+Everything else the node does by itself — it makes its node key the
+first time the channel needs it, and it presents both on every connect
+request. A node that is already known to the dashboard (it carries a
+node key the dashboard has seen) is let through without the access
+token being looked at.
+
+The access token's entropy is the dashboard's responsibility. The node
+stores it as it is — it has to present it — and it travels in a request
+header, inside the TLS session. A database dump of a node therefore
+carries a live credential.
 
 ### Signing a request
 
-Two signatures, one per direction. Both cover the same canonical
-string; they differ in the key and in the algorithm.
+**Only the dashboard signs.** The node's requests carry no signature:
+the node key travels in clear in the `Authorization` header, so a
+signature under the same key would say nothing the bearer does not.
 
-The canonical string is built the same way on both sides:
+The dashboard signs its answers over the canonical string of the
+request it is answering:
 
 ```text
-canonical(method, path, ts, nonce, token, body) =
-    "PANGOLIN-API-V3\n"
+canonical(method, path, ts, nonce, bearer, body) =
+    "PANGOLIN-API-V4\n"
   + upper(method) + "\n"
   + path + "\n"
   + ts + "\n"
   + nonce + "\n"
-  + lower_hex(sha256(token)) + "\n"
+  + lower_hex(sha256(bearer)) + "\n"
   + lower_hex(sha256(body)) + "\n"
 ```
 
 Every line ends with `\n` — **the last one included**. `path` is the
 request target as it goes on the wire: query string included, not
-percent-decoded.
-
-The **node** signs its requests with the shared token:
-
-```text
-signature = base64url_no_pad(hmac_sha256(key = token, message = canonical))
-```
+percent-decoded. `bearer` is the node key the request presented.
 
 The **dashboard** signs its answers with its own key:
 
@@ -1274,18 +1382,30 @@ drives it, so the two cannot drift apart silently.
 
 | symbol | what it is |
 | --- | --- |
-| `NodeClient::new(token)` | the node's client. It refuses a token an `Authorization` header could not carry, so a bad token fails at construction instead of on the first request. |
+| `NodeClient::new(node_key)` | the node's client. It refuses a node key an `Authorization` header could not carry, so a bad key fails at construction instead of on the first request. |
+| `NodeClient::node_key()` | the key the client authenticates with. |
 | `NodeClient::nonce()` | a fresh nonce: 16 random bytes as 32 lower-case hex characters. |
-| `NodeClient::get(path)` | a signed `GET` — a `SignedRequest`. |
-| `NodeClient::post(path, body)` | a signed `POST` — a `SignedRequest`. |
-| `NodeClient::signed_request(method, path, body, ts, nonce)` | a signed request with **any** method and a pinned timestamp and nonce — this is the one for `PUT` and `DELETE`. |
-| `verify_node_request(headers, method, path, body, token, now)` | the dashboard's four checks, without the replay check. |
-| `NodeAuthenticator::new(token)` + `authenticate(...)` | the dashboard's side in full: the four checks **plus** the replay check. |
+| `NodeClient::get(path)` | a `GET` — a `NodeRequest`. |
+| `NodeClient::post(path, body)` | a `POST` — a `NodeRequest`. |
+| `NodeClient::request(method, path, body, ts, nonce)` | a request with **any** method and a pinned timestamp and nonce. |
+
+The request carries exactly three headers: `Authorization`, the
+timestamp and the nonce. The two enrolment headers — the access token
+and the hostname — are added by the caller, because they belong to the
+**connect** request alone.
 
 The client does not open a socket: it hands the caller a
-`SignedRequest` — the method, the target, the headers and the body —
+`NodeRequest` — the method, the target, the headers and the body —
 and the transport is the caller's business. That is why the crate
 carries no HTTP client dependency.
+
+**The dashboard's side is no longer in this repository.** The checks
+the dashboard runs — the headers, the timestamp window, the identity
+and the replay check — belong to the dashboard product, and a second
+copy of them here would be a second source of truth that drifts from
+the real one. The end-to-end suite's mock dashboard
+(`tests/src/mock_dashboard.rs`) is the executable copy the node is
+tested against.
 
 The Ed25519 half lives in `crates/api/src/protocol/signature.rs`:
 `sign_with_seed(&[u8; 32], message)` and `public_key_from_seed(&[u8; 32])`.
@@ -1306,12 +1426,13 @@ The whole loop, from the dashboard's side.
 **1 — the node dials out.** It opens the subscription:
 
 ```http
-GET /api/v1/join HTTP/1.1
+GET /api/v1/connect HTTP/1.1
 Host: dash.example.com
-Authorization: Bearer <token>
+Authorization: Bearer <node key>
 X-Pangolin-Node-Ts: 1700000000
 X-Pangolin-Node-Nonce: 0123456789abcdef0123456789abcdef
-X-Pangolin-Node-Sig: <base64url(hmac-sha256(token, canonical))>
+X-Pangolin-Access-Token: <the organisation's access token>
+X-Pangolin-Node-Hostname: gateway-01
 Accept: text/event-stream
 ```
 
@@ -1319,11 +1440,10 @@ Accept: text/event-stream
 
 | # | check | failure |
 | --- | --- | --- |
-| 1 | the four headers are present and well-formed | `400 malformed_request` |
+| 1 | the three headers are present and well-formed | `400 malformed_request` |
 | 2 | `\|now - ts\| ≤ 300` | `401 timestamp_out_of_window` |
-| 3 | the bearer token matches | `401 invalid_token` |
-| 4 | the signature verifies | `401 invalid_signature` |
-| 5 | the nonce was not used inside the window | `401 replayed_nonce` |
+| 3 | the node key is known — or the access token enrols it | `401 invalid_token` / `401 invalid_access_token` |
+| 4 | the nonce was not used inside the window | `401 replayed_nonce` |
 
 **3 — the dashboard answers with the handshake,** three headers that
 prove it holds the private key:
@@ -1336,16 +1456,16 @@ X-Pangolin-Dashboard-Nonce: 0123456789abcdef0123456789abcdef
 X-Pangolin-Dashboard-Sig: <base64url(ed25519 signature)>
 ```
 
-The signature covers the canonical string of the **join** request,
+The signature covers the canonical string of the **connect** request,
 with the dashboard's own timestamp and the node's nonce echoed back:
 
 ```text
-PANGOLIN-API-V3\n
+PANGOLIN-API-V4\n
 GET\n
-/api/v1/join\n
+/api/v1/connect\n
 {dashboard's ts}\n
 {node's nonce}\n
-{sha256_hex(token)}\n
+{sha256_hex(node key)}\n
 {sha256_hex("")}\n
 ```
 
@@ -1384,12 +1504,12 @@ looks like, what causes it and what to do about it.
 
 | code | symptom | cause | what to do |
 | --- | --- | --- | --- |
-| `malformed_request` | the request is refused before it is authenticated | a header is missing or malformed — the timestamp is not a number, the nonce is not 32 hex characters, the `Authorization` header is not a bearer token — or the body is not valid JSON | check the four headers against the table in "The join request"; the body has to be JSON the dashboard can parse |
-| `unauthorized` | the request is refused and no other code explains why | the catch-all for an authentication failure | check the token and the signature; one of the codes below says more |
+| `malformed_request` | the request is refused before it is authenticated | a header is missing or malformed — the timestamp is not a number, the nonce is not 32 hex characters, the `Authorization` header is not a bearer token — or the body is not valid JSON | check the three headers against the table in "The connect request"; the body has to be JSON the dashboard can parse |
+| `unauthorized` | the request is refused and no other code explains why | the catch-all for an authentication failure | check the node key; one of the codes below says more |
 | `timestamp_out_of_window` | every request is refused, a fresh one too | the node's clock is more than 300 s away from the dashboard's | sync the node's clock (NTP); the window is ±300 s |
-| `invalid_token` | the request is refused although the timestamp is fine | the bearer token does not match the one the dashboard holds for this node | the token is **write-only** on the node: hand the operator a fresh one and paste it into the "Dashboard" card |
+| `invalid_token` | the request is refused although the timestamp is fine | the node key is not known to the dashboard, and no access token came with the request | the node was never enrolled, or its record was deleted: hand the operator the organisation's access token and paste it into the "Dashboard" card, or paste a node key the dashboard knows |
+| `invalid_access_token` | the request is refused although the timestamp is fine | the access token is not the organisation's — it was rotated, revoked, or never valid | hand the operator a fresh access token and paste it into the "Dashboard" card |
 | `replayed_nonce` | a retry is refused while a fresh request passes | the nonce was already used inside the window | a fresh nonce per request — 16 random bytes as 32 hex characters — and never reuse one |
-| `invalid_signature` | the request is refused although the token is right | the signature does not verify: the canonical string does not match the bytes that arrived | compare the canonical string field by field — the method upper-cased, the target **as sent**, the timestamp, the nonce, `sha256_hex(token)`, `sha256_hex(body)` — and remember that the trailing `\n` on the last line is part of the contract |
 | `not_found` | the command is answered with a `404` | no such endpoint; a target outside `/api/v1/` is refused here too | check the namespace — the admin UI's own routes are not reachable through the channel |
 | `<resource>_not_found` | the command is answered with a `404` and a specific code | the resource does not exist — e.g. `site_not_found` | read the node's state first; a `PUT` of a per-site sub-resource for a site that does not exist is this error too |
 | `<resource>_exists` | a `POST` is answered with a `409` | the resource already exists — e.g. `site_exists` | a retried command lands here: treat the conflict as "the write happened" |
@@ -1398,7 +1518,7 @@ looks like, what causes it and what to do about it.
 
 ### Integration notes
 
-Eight things that are easy to get wrong when a dashboard drives a
+Nine things that are easy to get wrong when a dashboard drives a
 node for the first time.
 
 1. **`DELETE` is idempotent.** `DELETE /api/v1/sites/{name}` on a site
@@ -1412,7 +1532,7 @@ node for the first time.
    site's sub-objects — keep the stored value; see
    [The write semantics](#the-write-semantics).
 
-3. **The report is capped at 1 MiB.** The result the node sends back
+3. **The result is capped at 1 MiB.** The result the node sends back
    may not be bigger than that. A command whose *answer* does not fit
    — the raw log of a busy day, say — comes back as an **error**:
    `413 result_too_large`. The dashboard learns that the command
@@ -1443,7 +1563,16 @@ node for the first time.
 8. **A nonce is used once.** 32 hex characters — 16 random bytes —
    and a fresh one per request. The dashboard remembers the nonces it
    has answered for **twice** the window (600 s), so a reused nonce is
-   refused for longer than the window it was signed in.
+   refused for longer than the window it was sent in.
+
+9. **The node key is the identity; the access token is the door.**
+   A node the dashboard already knows is let through on its node key
+   alone — the access token is not even looked at. A node it does not
+   know is enrolled by the access token, and the key it presented
+   becomes its identity from then on. Deleting a node's record in the
+   dashboard is what makes it a new node again: the next connect
+   enrols it afresh, under a new key, and the old record stays in the
+   dashboard's list until an operator removes it.
 
 ### Versioning
 
