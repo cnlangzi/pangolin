@@ -14,6 +14,7 @@
 //!
 //! See `docs/design/reverse-proxy.md` for the full v8 design.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use crate::types::HostMode;
@@ -94,12 +95,18 @@ pub enum Scheme {
 ///
 /// `original_host` is preserved across the whole pipeline so that
 /// `X-Forwarded-Host` can echo it back to the backend.
+///
+/// Every string the context carries is **borrowed**: the request path
+/// already holds the values, and copying them per request was one
+/// allocation each (issue #338). The context therefore borrows for as
+/// long as the caller needs it — the request state it is built from
+/// outlives the rewrite.
 #[derive(Debug, Clone, Default)]
-pub struct ProxyCtx {
-    pub original_host: String,
+pub struct ProxyCtx<'a> {
+    pub original_host: &'a str,
     pub original_scheme: Scheme,
     pub host_mode: HostMode,
-    pub host_custom: Option<String>,
+    pub host_custom: Option<&'a str>,
     /// The TCP peer address (e.g. `203.0.113.42`) — the host
     /// pangolin accepted the connection from. When set, the
     /// proxy policy appends it to `X-Forwarded-For` (or starts
@@ -112,7 +119,7 @@ pub struct ProxyCtx {
     /// `session.client_addr()` on the ngx side; the tunnel
     /// path also ships it inside the tunnel request so the
     /// tun's `apply_proxy_policy` call sees it.
-    pub peer_ip: Option<String>,
+    pub peer_ip: Option<&'a str>,
 }
 
 // ── BackendTarget ──────────────────────────────────────────────
@@ -199,16 +206,22 @@ pub fn authority_of(host: &str, port: u16) -> String {
 /// the named tun".
 pub fn parse_backend_to_target(backend: &str) -> Result<(String, BackendTarget), ParseError> {
     let (tun_name, url) = parse_backend(backend)?;
+    Ok((tun_name, parse_backend_url(&url)?))
+}
 
+/// The target of an already-split backend URL.
+///
+/// [`parse_backend_to_target`] splits the backend and calls this; the
+/// routing revision needs the two halves separately — the tunnel name
+/// says which tun serves the site's domains, the URL says what the
+/// backend is — so the split is exposed (issue #338).
+pub fn parse_backend_url(url: &str) -> Result<BackendTarget, ParseError> {
     if let Some(stripped) = url.strip_prefix("file://") {
         // `parse_backend` already validated the scheme; just turn
         // the URL into a PathBuf.
-        return Ok((
-            tun_name,
-            BackendTarget::File {
-                doc_root: PathBuf::from(stripped),
-            },
-        ));
+        return Ok(BackendTarget::File {
+            doc_root: PathBuf::from(stripped),
+        });
     }
 
     let (scheme_sep, rest) = if let Some(pos) = url.find("://") {
@@ -239,7 +252,7 @@ pub fn parse_backend_to_target(backend: &str) -> Result<(String, BackendTarget),
         },
         _ => return Err(ParseError::UnsupportedScheme(url.to_string())),
     };
-    Ok((tun_name, target))
+    Ok(target)
 }
 
 fn parse_authority(s: &str) -> Option<(&str, u16)> {
@@ -294,7 +307,7 @@ fn parse_authority(s: &str) -> Option<(&str, u16)> {
 /// Caller is responsible for constructing `request.target` (the
 /// path-prefix concat happens before this is called) and for
 /// attaching the right `BackendTarget` to the chosen transport.
-pub fn apply_proxy_policy(request: &mut HttpRequest, ctx: &ProxyCtx) {
+pub fn apply_proxy_policy(request: &mut HttpRequest, ctx: &ProxyCtx<'_>) {
     // 1. Hop-by-hop
     strip_hop_by_hop_headers(&mut request.headers);
 
@@ -311,20 +324,28 @@ pub fn apply_proxy_policy(request: &mut HttpRequest, ctx: &ProxyCtx) {
 /// per request (issue #253). A policy value plus the caller's own
 /// header map keeps one home for the rules and no per-request copy.
 ///
+/// The values are **borrowed** from the request wherever the policy
+/// does not have to build a new one: the `Host` of a `Backend` mode
+/// request is the backend's authority, the `X-Forwarded-Host` is the
+/// host the client sent and the `X-Forwarded-For` of a request
+/// without a chain is the peer address — all three are values the
+/// request path already holds (issue #338). Only the chain that has
+/// to be extended is built.
+///
 /// A `None` field means "leave the header alone".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HeaderPolicy {
+pub struct HeaderPolicy<'a> {
     /// The `Host` value the policy wants.
-    pub host: Option<String>,
+    pub host: Option<Cow<'a, str>>,
     /// The `X-Forwarded-For` value the policy wants.
-    pub forwarded_for: Option<String>,
+    pub forwarded_for: Option<Cow<'a, str>>,
     /// The `X-Forwarded-Host` value the policy wants.
-    pub forwarded_host: Option<String>,
+    pub forwarded_host: Option<Cow<'a, str>>,
     /// The `X-Forwarded-Proto` value the policy wants.
-    pub forwarded_proto: Option<String>,
+    pub forwarded_proto: Option<&'static str>,
 }
 
-impl HeaderPolicy {
+impl<'a> HeaderPolicy<'a> {
     /// The policy for one request.
     ///
     /// `backend_authority` is the backend's authority (`host:port`) —
@@ -338,8 +359,8 @@ impl HeaderPolicy {
     /// chain is left alone when it already ends with the hop — the
     /// policy never adds the same address twice.
     pub fn for_request(
-        ctx: &ProxyCtx,
-        backend_authority: Option<&str>,
+        ctx: &ProxyCtx<'a>,
+        backend_authority: Option<&'a str>,
         current_forwarded_for: Option<&str>,
     ) -> Self {
         // 1. Host rewrite per host_mode. `Passthrough` is a no-op for
@@ -353,14 +374,12 @@ impl HeaderPolicy {
         // the executor copies the value the policy just set.
         let host = match ctx.host_mode {
             HostMode::Passthrough => None,
-            HostMode::Backend => backend_authority.map(str::to_string),
-            HostMode::Custom => Some(
+            HostMode::Backend => backend_authority.map(Cow::Borrowed),
+            HostMode::Custom => Some(Cow::Borrowed(
                 ctx.host_custom
-                    .as_ref()
                     .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| ctx.original_host.clone()),
-            ),
+                    .unwrap_or(ctx.original_host),
+            )),
         };
 
         // 2. X-Forwarded-* — apply on EVERY host_mode (including
@@ -376,7 +395,7 @@ impl HeaderPolicy {
         // travels in the `P-Client-Ip` header, never here. Two
         // headers claiming to be the client IP is exactly the
         // inconsistency the gateway-header contract removes.
-        let forwarded_for = match ctx.peer_ip.as_deref().filter(|s| !s.is_empty()) {
+        let forwarded_for = match ctx.peer_ip.filter(|s| !s.is_empty()) {
             Some(ip) => match current_forwarded_for {
                 Some(existing) => {
                     // Append only if the chain doesn't already end
@@ -386,10 +405,19 @@ impl HeaderPolicy {
                     if last == ip {
                         None
                     } else {
-                        Some(format!("{}, {}", existing, ip))
+                        // The chain is **built**: the buffer is sized
+                        // for the result, so the extension costs one
+                        // allocation (issue #338).
+                        let mut chain = String::with_capacity(existing.len() + ip.len() + 2);
+                        chain.push_str(existing);
+                        chain.push_str(", ");
+                        chain.push_str(ip);
+                        Some(Cow::Owned(chain))
                     }
                 }
-                None => Some(ip.to_string()),
+                // No chain: the hop is the whole value, and the peer
+                // address is a value the request path already holds.
+                None => Some(Cow::Borrowed(ip)),
             },
             None => None,
         };
@@ -397,15 +425,12 @@ impl HeaderPolicy {
         let forwarded_host = if ctx.original_host.is_empty() {
             None
         } else {
-            Some(ctx.original_host.clone())
+            Some(Cow::Borrowed(ctx.original_host))
         };
-        let forwarded_proto = Some(
-            match ctx.original_scheme {
-                Scheme::Http => "http",
-                Scheme::Https => "https",
-            }
-            .to_string(),
-        );
+        let forwarded_proto = Some(match ctx.original_scheme {
+            Scheme::Http => "http",
+            Scheme::Https => "https",
+        });
 
         Self {
             host,
@@ -416,7 +441,7 @@ impl HeaderPolicy {
     }
 }
 
-fn apply_host_and_forwarded_headers(request: &mut HttpRequest, ctx: &ProxyCtx) {
+fn apply_host_and_forwarded_headers(request: &mut HttpRequest, ctx: &ProxyCtx<'_>) {
     // The current `X-Forwarded-For` chain, if the client sent one.
     let current_xff = request
         .headers

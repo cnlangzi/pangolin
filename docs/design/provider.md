@@ -134,6 +134,18 @@ provider refreshed and another still on its previous set. A reader
 now sees either every provider's previous set or every provider's new
 one.
 
+### The rejection counter
+
+A rejected request never reaches the access log, so the counter is
+the only place the operator sees a bypass attempt. It counts one
+rejection per provider and doubles as the log rate-limit: the first
+rejection of a provider is logged, then every thousandth.
+
+The counters are **atomics**, one slot per provider (issue #338): they
+used to be a `Mutex<HashMap>`, and a lock on the request path for a
+counter that only ever grows. The snapshot still lists only the
+providers that saw a rejection — a zero is not an attempt.
+
 ### Failure modes
 
 | Situation | Behaviour |
@@ -285,6 +297,11 @@ The model mirrors the custom `429` page:
 * a blank or whitespace-only override falls back to the default page;
 * the maximum size is 64 KiB — the same limit the custom `429` page
   has.
+
+The page is **pre-built** with the site's configuration and served as
+bytes (issue #338): a rejected request used to copy the page twice —
+once out of the policy's `String`, once into the response. See
+[`rate-limit.md` → The 429 page](rate-limit.md#the-429-page).
 
 The wording of the default page is deliberately generic: it must not
 tell the client that the site sits behind a CDN or that its address

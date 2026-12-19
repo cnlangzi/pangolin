@@ -395,6 +395,20 @@ The custom page belongs to the site's *policy*, so it is swapped
 atomically with the limits and the rules on a reload — a request never
 sees the limits of one revision and the page of another.
 
+**The pages are pre-built** (issue #338). The site's configuration
+carries the pages as **bytes** (`SiteLimitConfig::pages` →
+`ErrorPages`), built in the same pass as the limits and swapped with
+them. A rejection serves those bytes as they are: the page used to be
+copied twice per rejection — once out of the policy's `String`, once
+into the response — and a site under attack paid that on every
+request. The built-in `403` page is a constant (`Bytes::from_static`,
+no allocation at all); the built-in `429` page carries the retry delay
+and is built once per rejection (one allocation).
+
+The **raw** policy keeps its own copy of the operator's HTML: the
+statistics report whether a site has a custom page, and that answer
+must not change when the page is pre-built.
+
 ### Known-bot verdict
 
 The gateway already computes a known-bot identity for every request in

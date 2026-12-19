@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::tunnel::connector::CONNECT_TIMEOUT;
+use pangolin_core::parse_backend_to_target;
 
 /// An upgrade outranks the streaming marker (issue #91): a client
 /// that sends `Upgrade: websocket` **and** `Accept:
@@ -220,17 +221,17 @@ fn an_illegal_header_value_still_yields_a_present_header() {
 }
 
 /// The proxy context the policy rules read.
-fn policy_ctx(
+fn policy_ctx<'a>(
     host_mode: pangolin_core::types::HostMode,
-    host_custom: Option<&str>,
-    peer_ip: Option<&str>,
-) -> ProxyCtx {
+    host_custom: Option<&'a str>,
+    peer_ip: Option<&'a str>,
+) -> ProxyCtx<'a> {
     ProxyCtx {
-        original_host: "public.example.com".to_string(),
+        original_host: "public.example.com",
         original_scheme: Scheme::Http,
         host_mode,
-        host_custom: host_custom.map(String::from),
-        peer_ip: peer_ip.map(String::from),
+        host_custom,
+        peer_ip,
     }
 }
 
@@ -525,7 +526,7 @@ async fn the_upstream_peer_uses_the_targets_routing_revision() {
         .expect("the site is in the revision");
     let (tun_name, target) = parse_backend_to_target(&site.backend).expect("the backend parses");
     let mut ctx = RequestState {
-        tun_name,
+        tun_name: Arc::from(tun_name),
         target: Some(Arc::new(target)),
         ..Default::default()
     };
@@ -568,7 +569,7 @@ async fn an_ipv6_backend_gets_an_ipv6_peer() {
         .expect("the site is in the revision");
     let (tun_name, target) = parse_backend_to_target(&site.backend).expect("the backend parses");
     let mut ctx = RequestState {
-        tun_name,
+        tun_name: Arc::from(tun_name),
         target: Some(Arc::new(target)),
         ..Default::default()
     };
@@ -595,7 +596,7 @@ async fn a_backend_that_does_not_resolve_is_an_error() {
         .expect("the site is in the revision");
     let (tun_name, target) = parse_backend_to_target(&site.backend).expect("the backend parses");
     let mut ctx = RequestState {
-        tun_name,
+        tun_name: Arc::from(tun_name),
         target: Some(Arc::new(target)),
         ..Default::default()
     };
@@ -626,8 +627,8 @@ async fn the_access_log_entry_takes_ownership_of_the_request_strings() {
         method: "GET".to_string(),
         path: "/api".to_string(),
         host: "site.example.com".to_string(),
-        backend: "direct:127.0.0.1:8080".to_string(),
-        log_client_ip: "203.0.113.7".to_string(),
+        backend: Arc::from("direct:127.0.0.1:8080"),
+        log_client_ip: Some("203.0.113.7".to_string()),
         ..Default::default()
     };
     record_access_log(&app, &mut ctx, 200, Some("curl/8.0"));
@@ -636,8 +637,11 @@ async fn the_access_log_entry_takes_ownership_of_the_request_strings() {
     assert!(ctx.method.is_empty(), "the method was moved");
     assert!(ctx.path.is_empty(), "the path was moved");
     assert!(ctx.host.is_empty(), "the host was moved");
-    assert!(ctx.backend.is_empty(), "the backend was moved");
-    assert!(ctx.log_client_ip.is_empty(), "the client IP was moved");
+    assert!(ctx.log_client_ip.is_none(), "the client IP was moved");
+    // … except the backend, which is a **shared** handle: the label
+    // was computed with the routing revision, and the entry copies
+    // it (issue #338).
+    assert_eq!(&*ctx.backend, "direct:127.0.0.1:8080");
 
     // … and the entry carries them unchanged.
     let entry = ctx.entry.expect("the entry is kept for the traffic sample");
@@ -693,7 +697,7 @@ fn tun_request_state() -> RequestState {
         path: "/api/widgets".into(),
         host: "widgets.example.com".into(),
         backend: "tun:office".into(),
-        log_client_ip: "203.0.113.42".into(),
+        log_client_ip: Some("203.0.113.42".into()),
         tun_name: "office".into(),
         target: Some(Arc::new(BackendTarget::Http {
             host: "10.0.0.7".into(),

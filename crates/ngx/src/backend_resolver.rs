@@ -28,6 +28,7 @@
 //! the gateway runs is therefore not resolved until the gateway
 //! restarts — the old `getaddrinfo` path re-read the file per lookup.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -52,15 +53,6 @@ const MIN_TTL: Duration = Duration::from_secs(5);
 /// The first failure is logged, then every n-th — a broken
 /// nameserver must not flood the log.
 const REFRESH_LOG_EVERY: u64 = 100;
-
-/// The key a backend's addresses are cached under.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct BackendKey {
-    /// The host name, lower-cased — DNS names are case-insensitive.
-    pub host: String,
-    /// The port the backend listens on.
-    pub port: u16,
-}
 
 /// The addresses one backend host resolved to.
 #[derive(Debug, Clone)]
@@ -199,6 +191,14 @@ impl BackendLookup for UnavailableLookup {
 /// waiter pay the resolver's timeout in turn (issue #253).
 type AttemptResult = Result<Arc<ResolvedBackend>, ResolveError>;
 
+/// The cached addresses of every backend: host → port → addresses.
+type ResolvedCache = HashMap<String, HashMap<u16, Arc<ResolvedBackend>>>;
+
+/// The resolution attempts in flight: host → port → the sender every
+/// waiter subscribes to.
+type InflightAttempts =
+    HashMap<String, HashMap<u16, tokio::sync::watch::Sender<Option<AttemptResult>>>>;
+
 /// Resolves backend host names to the socket addresses the gateway
 /// dials.
 ///
@@ -209,9 +209,14 @@ type AttemptResult = Result<Arc<ResolvedBackend>, ResolveError>;
 /// it is refreshed in the background.
 pub struct BackendResolver {
     lookup: Arc<dyn BackendLookup>,
-    /// The cached addresses, per backend.
-    cache: std::sync::RwLock<HashMap<BackendKey, Arc<ResolvedBackend>>>,
-    /// The resolution attempt in flight per host — the single-flight
+    /// The cached addresses, per backend: host → port → addresses.
+    ///
+    /// The cache is **nested** so that a lookup names the host with a
+    /// borrowed `&str` and the port as a number: the composite key
+    /// the resolver used to build per request was an allocation per
+    /// request (issue #338).
+    cache: std::sync::RwLock<ResolvedCache>,
+    /// The resolution attempt in flight per backend — the single-flight
     /// seam.
     ///
     /// The **sender** is held here so that a request that arrives
@@ -219,11 +224,12 @@ pub struct BackendResolver {
     /// its own: one resolution, one answer, one failure — shared by
     /// everyone who waited for it.
     ///
+    /// Nested like the cache, for the same reason (issue #338).
+    ///
     /// One entry per host that is being resolved; the map is bounded
     /// by the number of distinct backends, which is bounded by the
     /// number of sites.
-    inflight:
-        std::sync::Mutex<HashMap<BackendKey, tokio::sync::watch::Sender<Option<AttemptResult>>>>,
+    inflight: std::sync::Mutex<InflightAttempts>,
     /// How many background refreshes failed — the counter that keeps
     /// the warning at a bounded rate.
     refresh_failures: std::sync::Mutex<u64>,
@@ -267,11 +273,12 @@ impl BackendResolver {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(SocketAddr::new(ip, port));
         }
-        let key = BackendKey {
-            host: host.to_ascii_lowercase(),
-            port,
-        };
-        let resolved = self.resolve(&key).await?;
+        // The name is lower-cased once: DNS names are case-insensitive
+        // and the cache is keyed by the lower-cased name. A name that
+        // is already lower-case — the common case — costs no
+        // allocation (issue #338).
+        let host = lowercase_host(host);
+        let resolved = self.resolve(&host, port).await?;
         let index = attempt % resolved.addrs.len();
         Ok(resolved.addrs[index])
     }
@@ -286,13 +293,14 @@ impl BackendResolver {
     /// resolved makes a request wait for the resolver.
     async fn resolve(
         self: &Arc<Self>,
-        key: &BackendKey,
+        host: &str,
+        port: u16,
     ) -> Result<Arc<ResolvedBackend>, ResolveError> {
-        if let Some(fresh) = self.fresh(key) {
+        if let Some(fresh) = self.fresh(host, port) {
             return Ok(fresh);
         }
-        if let Some(stale) = self.stale(key) {
-            self.refresh_in_background(key);
+        if let Some(stale) = self.stale(host, port) {
+            self.refresh_in_background(host, port);
             return Ok(stale);
         }
         // Single-flight: the first request for a host resolves it and
@@ -300,7 +308,7 @@ impl BackendResolver {
         // answer. A failure is shared too: a backend that does not
         // resolve must not make every waiter pay the resolver's
         // timeout in turn.
-        let (leader, sender, mut receiver) = self.join_attempt(key);
+        let (leader, sender, mut receiver) = self.join_attempt(host, port);
         if !leader {
             // Wait for the attempt's result.
             let _ = receiver.wait_for(|result| result.is_some()).await;
@@ -310,7 +318,7 @@ impl BackendResolver {
                 // panic in the lookup. The waiter answers with an
                 // error rather than panicking itself.
                 None => Err(ResolveError::Failed {
-                    host: key.host.clone(),
+                    host: host.to_string(),
                     reason: "the resolution attempt did not complete".to_string(),
                 }),
             };
@@ -319,11 +327,11 @@ impl BackendResolver {
         // and retires the attempt: the next request starts a fresh
         // one, so a name that starts resolving is picked up without a
         // restart.
-        let result = self.resolve_now(key).await;
+        let result = self.resolve_now(host, port).await;
         let _ = sender.send(Some(result.clone()));
-        self.retire_attempt(key);
+        self.retire_attempt(host, port);
         if let Ok(resolved) = &result {
-            self.store(key, resolved.clone());
+            self.store(host, port, resolved.clone());
         }
         result
     }
@@ -335,7 +343,8 @@ impl BackendResolver {
     /// and publishes, the others wait for what it publishes.
     fn join_attempt(
         &self,
-        key: &BackendKey,
+        host: &str,
+        port: u16,
     ) -> (
         bool,
         tokio::sync::watch::Sender<Option<AttemptResult>>,
@@ -347,11 +356,16 @@ impl BackendResolver {
             // is a registry of attempts, and a fresh one does the job.
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(sender) = inflight.get(key) {
+        if let Some(per_host) = inflight.get(host)
+            && let Some(sender) = per_host.get(&port)
+        {
             return (false, sender.clone(), sender.subscribe());
         }
         let (sender, receiver) = tokio::sync::watch::channel(None);
-        inflight.insert(key.clone(), sender.clone());
+        inflight
+            .entry(host.to_string())
+            .or_default()
+            .insert(port, sender.clone());
         (true, sender, receiver)
     }
 
@@ -359,33 +373,49 @@ impl BackendResolver {
     ///
     /// The attempt is retired once it published its result: the next
     /// request starts a fresh one.
-    fn retire_attempt(&self, key: &BackendKey) {
+    fn retire_attempt(&self, host: &str, port: u16) {
         let mut inflight = match self.inflight.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        inflight.remove(key);
+        // The host's entry goes with its last attempt: the registry
+        // holds the **live** attempts, not a trace of every host that
+        // was ever resolved (issue #338).
+        let empty = match inflight.get_mut(host) {
+            Some(per_host) => {
+                per_host.remove(&port);
+                per_host.is_empty()
+            }
+            None => return,
+        };
+        if empty {
+            inflight.remove(host);
+        }
     }
 
     /// Resolve a backend now.
-    async fn resolve_now(&self, key: &BackendKey) -> Result<Arc<ResolvedBackend>, ResolveError> {
+    async fn resolve_now(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Arc<ResolvedBackend>, ResolveError> {
         let (addrs, ttl) =
             self.lookup
-                .lookup(&key.host)
+                .lookup(host)
                 .await
                 .map_err(|reason| ResolveError::Failed {
-                    host: key.host.clone(),
+                    host: host.to_string(),
                     reason,
                 })?;
         if addrs.is_empty() {
             return Err(ResolveError::NoAddress {
-                host: key.host.clone(),
+                host: host.to_string(),
             });
         }
         Ok(Arc::new(ResolvedBackend {
             addrs: addrs
                 .into_iter()
-                .map(|ip| SocketAddr::new(ip, key.port))
+                .map(|ip| SocketAddr::new(ip, port))
                 .collect(),
             valid_until: Instant::now() + ttl,
         }))
@@ -398,36 +428,58 @@ impl BackendResolver {
     /// one line for the first failure and then every
     /// [`REFRESH_LOG_EVERY`]th, so a broken nameserver cannot flood
     /// the log.
-    fn refresh_in_background(self: &Arc<Self>, key: &BackendKey) {
+    fn refresh_in_background(self: &Arc<Self>, host: &str, port: u16) {
+        // The runtime handle comes **first**: without one there is
+        // nothing to spawn, and an attempt that was enqueued but never
+        // ran would block every later request for the same backend.
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             // No runtime to run the refresh on — the stale entry stays
             // and the next request refreshes it in the foreground.
             return;
         };
+        // An attempt is already running: it publishes the new
+        // addresses when it finishes, so there is nothing to spawn.
+        // The check is **before** the spawn — every request that hit a
+        // stale entry used to spawn a task that then joined the
+        // running attempt (issue #338).
+        if self.attempt_in_flight(host, port) {
+            return;
+        }
         let this = self.clone();
-        let key = key.clone();
+        let host = host.to_string();
         handle.spawn(async move {
             // Join the attempt in flight: a refresh that is already
             // running answers this one.
-            let (leader, sender, mut receiver) = this.join_attempt(&key);
+            let (leader, sender, mut receiver) = this.join_attempt(&host, port);
             if !leader {
                 let _ = receiver.wait_for(|result| result.is_some()).await;
                 return;
             }
-            let result = this.resolve_now(&key).await;
+            let result = this.resolve_now(&host, port).await;
             let _ = sender.send(Some(result.clone()));
-            this.retire_attempt(&key);
+            this.retire_attempt(&host, port);
             match result {
-                Ok(resolved) => this.store(&key, resolved),
+                Ok(resolved) => this.store(&host, port, resolved),
                 Err(e) => {
                     // The stale addresses stay in force; the failure
                     // is logged at a bounded rate.
                     if this.record_refresh_failure() {
-                        log::warn!("backend resolver: {} could not be refreshed: {e}", key.host);
+                        log::warn!("backend resolver: {} could not be refreshed: {e}", host);
                     }
                 }
             }
         });
+    }
+
+    /// Whether a resolution attempt for the backend is running.
+    fn attempt_in_flight(&self, host: &str, port: u16) -> bool {
+        let inflight = match self.inflight.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        inflight
+            .get(host)
+            .is_some_and(|per_host| per_host.contains_key(&port))
     }
 
     /// Count one refresh failure; `true` when it should be logged.
@@ -442,9 +494,9 @@ impl BackendResolver {
     }
 
     /// The cached addresses of a backend, when they are still valid.
-    fn fresh(&self, key: &BackendKey) -> Option<Arc<ResolvedBackend>> {
+    fn fresh(&self, host: &str, port: u16) -> Option<Arc<ResolvedBackend>> {
         let cache = self.cache.read().ok()?;
-        let entry = cache.get(key)?;
+        let entry = cache.get(host)?.get(&port)?;
         if entry.valid_until > Instant::now() {
             return Some(entry.clone());
         }
@@ -453,16 +505,34 @@ impl BackendResolver {
 
     /// The cached addresses of a backend, whether they are still valid
     /// or not.
-    fn stale(&self, key: &BackendKey) -> Option<Arc<ResolvedBackend>> {
+    fn stale(&self, host: &str, port: u16) -> Option<Arc<ResolvedBackend>> {
         let cache = self.cache.read().ok()?;
-        cache.get(key).cloned()
+        cache.get(host)?.get(&port).cloned()
     }
 
     /// Publish the addresses of a backend.
-    fn store(&self, key: &BackendKey, resolved: Arc<ResolvedBackend>) {
+    fn store(&self, host: &str, port: u16, resolved: Arc<ResolvedBackend>) {
         if let Ok(mut cache) = self.cache.write() {
-            cache.insert(key.clone(), resolved);
+            cache
+                .entry(host.to_string())
+                .or_default()
+                .insert(port, resolved);
         }
+    }
+}
+
+/// The lower-cased form of a host name, borrowed when it already is
+/// one.
+///
+/// DNS names are case-insensitive, so the cache is keyed by the
+/// lower-cased name. A name that carries an upper-case letter costs
+/// one copy; a name that does not — the common case — costs none
+/// (issue #338).
+fn lowercase_host(host: &str) -> Cow<'_, str> {
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
     }
 }
 

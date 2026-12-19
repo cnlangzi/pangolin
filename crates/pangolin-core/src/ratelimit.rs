@@ -69,6 +69,8 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::Serialize;
 
+use bytes::{Bytes, BytesMut};
+
 /// Number of registers in the per-client distinct-page sketch.
 ///
 /// 64 registers ≈ 13 % relative error at large cardinalities. The
@@ -234,38 +236,81 @@ pub const MAX_CUSTOM_PAGE_BYTES: usize = 64 * 1024;
 ///
 /// `retry_after` is the number of seconds the client should wait
 /// before retrying; it is also sent in the `Retry-After` header.
+///
+/// The template is split in two around the number: the page is built
+/// **once** per rejection, and the parts that never change are
+/// constants (issue #338).
 pub fn default_429_page(retry_after: u64) -> String {
-    format!(
-        r#"<!DOCTYPE html>
+    use std::fmt::Write;
+    let mut page = String::with_capacity(
+        DEFAULT_429_PREFIX.len() + decimal_digits(retry_after) + DEFAULT_429_SUFFIX.len(),
+    );
+    page.push_str(DEFAULT_429_PREFIX);
+    let _ = write!(page, "{retry_after}");
+    page.push_str(DEFAULT_429_SUFFIX);
+    page
+}
+
+/// The default `429` page as bytes.
+///
+/// The one allocation the built-in page costs: the two constant parts
+/// and the number are joined into a single buffer, and the buffer is
+/// handed to the response as it is (issue #338).
+pub fn default_429_page_bytes(retry_after: u64) -> Bytes {
+    use std::fmt::Write;
+    // The buffer is sized **exactly**: a buffer with room to spare
+    // cannot be handed over as it is, and the copy that follows would
+    // cost an allocation the page does not need.
+    let mut page = BytesMut::with_capacity(
+        DEFAULT_429_PREFIX.len() + decimal_digits(retry_after) + DEFAULT_429_SUFFIX.len(),
+    );
+    page.extend_from_slice(DEFAULT_429_PREFIX.as_bytes());
+    let _ = write!(page, "{retry_after}");
+    page.extend_from_slice(DEFAULT_429_SUFFIX.as_bytes());
+    page.freeze()
+}
+
+/// The number of decimal digits of `value`.
+///
+/// The page's buffer is sized with it, so the number never makes the
+/// buffer grow.
+fn decimal_digits(value: u64) -> usize {
+    value
+        .checked_ilog10()
+        .map_or(1, |exponent| exponent as usize + 1)
+}
+
+/// The part of the default `429` page before the retry delay.
+const DEFAULT_429_PREFIX: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>429 Too Many Requests</title>
 <style>
-  :root {{ color-scheme: light dark; }}
-  body {{
+  :root { color-scheme: light dark; }
+  body {
     margin: 0; min-height: 100vh; display: flex; align-items: center;
     justify-content: center; padding: 2rem;
     font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI",
                  Roboto, "Helvetica Neue", Arial, "PingFang SC",
                  "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     background: #f8fafc; color: #0f172a;
-  }}
-  @media (prefers-color-scheme: dark) {{
-    body {{ background: #0f172a; color: #e2e8f0; }}
-    .card {{ background: #1e293b !important; border-color: #334155 !important; }}
-    .muted {{ color: #94a3b8; }}
-  }}
-  .card {{
+  }
+  @media (prefers-color-scheme: dark) {
+    body { background: #0f172a; color: #e2e8f0; }
+    .card { background: #1e293b !important; border-color: #334155 !important; }
+    .muted { color: #94a3b8; }
+  }
+  .card {
     max-width: 34rem; width: 100%; background: #fff; border: 1px solid #e2e8f0;
     border-radius: 1rem; padding: 2.5rem; box-shadow: 0 10px 30px rgba(15,23,42,.08);
-  }}
-  .code {{ font-size: 3rem; font-weight: 700; letter-spacing: -.02em; margin: 0; }}
-  h1 {{ font-size: 1.25rem; margin: .5rem 0 1rem; }}
-  p {{ line-height: 1.6; margin: .75rem 0; }}
-  .muted {{ color: #64748b; font-size: .875rem; }}
-  strong {{ font-variant-numeric: tabular-nums; }}
+  }
+  .code { font-size: 3rem; font-weight: 700; letter-spacing: -.02em; margin: 0; }
+  h1 { font-size: 1.25rem; margin: .5rem 0 1rem; }
+  p { line-height: 1.6; margin: .75rem 0; }
+  .muted { color: #64748b; font-size: .875rem; }
+  strong { font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -274,13 +319,14 @@ pub fn default_429_page(retry_after: u64) -> String {
     <h1>Too Many Requests</h1>
     <p>Your client sent too many requests to this site in a short period of time,
        so the request was rejected before it reached the origin server.</p>
-    <p class="muted">Please wait <strong>{retry_after}</strong> second(s) and try again.</p>
+    <p class="muted">Please wait <strong>"#;
+
+/// The part of the default `429` page after the retry delay.
+const DEFAULT_429_SUFFIX: &str = r#"</strong> second(s) and try again.</p>
   </main>
 </body>
 </html>
-"#
-    )
-}
+"#;
 
 /// The default `403` page — a self-contained HTML document (no
 /// external assets, no JavaScript) served when a site has no custom
@@ -290,7 +336,17 @@ pub fn default_429_page(retry_after: u64) -> String {
 /// that the site sits behind a CDN or that its address was rejected,
 /// because that leaks the deployment's topology to a scanner.
 pub fn default_403_page() -> String {
-    r#"<!DOCTYPE html>
+    DEFAULT_403_PAGE.to_string()
+}
+
+/// The default `403` page as bytes.
+///
+/// The page is a constant: it is built at compile time and served
+/// without an allocation (issue #338).
+pub static DEFAULT_403_PAGE_BYTES: Bytes = Bytes::from_static(DEFAULT_403_PAGE.as_bytes());
+
+/// The default `403` page.
+const DEFAULT_403_PAGE: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -330,9 +386,7 @@ pub fn default_403_page() -> String {
   </main>
 </body>
 </html>
-"#
-    .to_string()
-}
+"#;
 
 /// Whether an IP rule lets traffic through or blocks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -394,6 +448,49 @@ pub struct IpRule {
 /// see [`crate::cidr::CidrSet`].
 pub use crate::cidr::CidrSet as IpRules;
 
+/// The error pages of one site, built once with the routing revision.
+///
+/// The pages are **bytes**, not strings: a rejected request is served
+/// the page as it is, and copying it per rejection was two copies of
+/// up to 64 KiB (issue #338).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ErrorPages {
+    /// The site's own `403` page.
+    ///
+    /// `None` when the site has none — the built-in default page
+    /// answers then. An **empty** page is a page: the operator wrote
+    /// it, and it is served verbatim.
+    pub custom_403: Option<Bytes>,
+    /// The site's own `429` page.
+    ///
+    /// `None` when the site has none, or when the body it has is
+    /// blank: a blank body is not a page, and the built-in default
+    /// answers then.
+    pub custom_429: Option<Bytes>,
+}
+
+impl ErrorPages {
+    /// The pages of a site, built from its policy.
+    ///
+    /// The **raw** policy keeps its own copy of the operator's HTML:
+    /// the statistics report whether a site has a custom page, and
+    /// that answer must not change when the page is pre-built
+    /// (issue #338).
+    pub fn build(policy: &RateLimitPolicy) -> Self {
+        Self {
+            custom_403: policy
+                .custom_403_body
+                .as_deref()
+                .map(|body| Bytes::copy_from_slice(body.as_bytes())),
+            custom_429: policy
+                .custom_429_body
+                .as_deref()
+                .filter(|body| !body.trim().is_empty())
+                .map(|body| Bytes::copy_from_slice(body.as_bytes())),
+        }
+    }
+}
+
 /// The effective rate-limit configuration of one site: its policy
 /// plus the rules that apply to it.
 ///
@@ -403,6 +500,11 @@ pub use crate::cidr::CidrSet as IpRules;
 #[derive(Clone, Default)]
 pub struct SiteLimitConfig {
     pub policy: RateLimitPolicy,
+    /// The site's error pages, built with the configuration.
+    ///
+    /// The pages are pre-built: a rejected request is served the
+    /// bytes as they are, without a copy per rejection (issue #338).
+    pub pages: ErrorPages,
     /// Clients that are exempt from every count and every limit.
     pub whitelist: IpRules,
     /// Clients that are rejected with 403.
@@ -512,12 +614,14 @@ pub fn build_limit_configs(
         .iter()
         .map(|name| {
             let policy = policies.get(name).cloned().unwrap_or_default();
+            let pages = ErrorPages::build(&policy);
             let bot_limited = bot_limits.get(name).cloned().unwrap_or_default();
             (
                 name.clone(),
                 SiteLimitConfig {
                     policy,
                     bot_limited,
+                    pages,
                     ..Default::default()
                 },
             )

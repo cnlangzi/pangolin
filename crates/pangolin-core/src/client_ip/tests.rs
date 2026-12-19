@@ -22,13 +22,8 @@ fn no_peer() -> Option<SocketAddr> {
     None
 }
 
-fn headers(pairs: Vec<(&'static str, &'static str)>) -> impl Fn(&str) -> Option<String> {
-    move |name: &str| {
-        pairs
-            .iter()
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| (*v).to_string())
-    }
+fn headers(pairs: Vec<(&'static str, &'static str)>) -> impl Fn(&str) -> Option<&'static str> {
+    move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
 }
 
 // ── normalize_ip ────────────────────────────────────────────

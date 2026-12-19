@@ -171,18 +171,27 @@ instruction (see §4.5).
 // crates/pangolin-core/src/proxy.rs
 pub enum Scheme { Http, Https }
 
-pub struct ProxyCtx {
-    pub original_host:   String,   // host the client used
-    pub original_scheme: Scheme,   // scheme the client used
-    pub host_mode:       HostMode, // per-site
-    pub host_custom:     Option<String>, // when host_mode=Custom
-    pub peer_ip:         Option<String>, // the TCP peer (appended to X-Forwarded-For)
+pub struct ProxyCtx<'a> {
+    pub original_host:   &'a str,         // host the client used
+    pub original_scheme: Scheme,           // scheme the client used
+    pub host_mode:       HostMode,         // per-site
+    pub host_custom:     Option<&'a str>,  // when host_mode=Custom
+    pub peer_ip:         Option<&'a str>,  // the TCP peer (appended to X-Forwarded-For)
 }
 ```
 
 Carries the inputs needed to apply the proxy policy. The
 `original_host` is preserved through the entire request lifecycle so
 that `X-Forwarded-Host` can echo it back.
+
+Every string the context carries is **borrowed** (issue #338): the
+request path already holds the host, the site's custom host name and
+the peer address, and copying them per request was an allocation each.
+The same holds for the policy the context produces — `HeaderPolicy`
+carries `Cow`s, so the `Host`, the `X-Forwarded-Host` and the
+`X-Forwarded-For` of a request without a chain are the borrowed
+values themselves. Only the chain that has to be **extended** is
+built.
 
 `peer_ip` is the address of the host we accepted the connection
 from — the **hop path**, not the visitor. It is the only value
@@ -301,6 +310,17 @@ the name instead:
   502 and the log names the host. It is never a panic;
 - an IP literal is parsed, never resolved and never cached.
 
+The cache is keyed by the **lower-cased** name (DNS names are
+case-insensitive), and the key is built without an allocation: the
+cache is nested — the name is looked up with a borrowed `&str`, the
+port with a number — and a name that is already lower-case is
+borrowed rather than copied (issue #338).
+
+The background refresh of an expired entry checks the single-flight
+registry **before** it spawns: every request that hit an expired
+entry used to spawn a task that then joined the attempt that was
+already running (issue #338).
+
 The gateway's request path therefore does **no** name resolution at
 all.
 
@@ -396,7 +416,7 @@ pingora: workers=4, listener_tasks_per_fd=4, upstream_keepalive_pool=1024 (256 p
 ```rust
 // pangolin-tun (the published crate, issue #159)
 /// Wire-format version of the tunnel protocol.
-pub const TUNNEL_PROTOCOL_VERSION: u32 = 2;
+pub const TUNNEL_PROTOCOL_VERSION: u32 = 3;
 
 /// The instruction the gateway writes at the start of a stream.
 pub fn encode_connect(host: &str, port: u16) -> Vec<u8>;
@@ -473,7 +493,7 @@ change without any tun-side state to invalidate.
                served here          site lookup
                                          │
                                          ▼
-                              parse_backend_to_target
+                       the revision's parsed backend
                                          │
               ┌──────────────────────────┴──────────────────────────┐
               │                                                     │
@@ -517,12 +537,18 @@ point, so that is where the `Host` rewrite and the `X-Forwarded-*`
 family belong.
 
 The routing decision is made **once**: `request_filter` resolves the
-site and parses the backend, and both travel with the request (in the
-per-request state) to `upstream_peer` and `upstream_request_filter`.
-Neither of them reads the routing index again — a second read could
-see a **newer** revision, so a request could be routed by one
-revision and sent to another (issue #253). See
+site and reads the revision's **pre-parsed** backend, and both travel
+with the request (in the per-request state) to `upstream_peer` and
+`upstream_request_filter`. Neither of them reads the routing index
+again — a second read could see a **newer** revision, so a request
+could be routed by one revision and sent to another (issue #253). See
 [routing-and-index.md](routing-and-index.md).
+
+The parse itself belongs to the revision (issue #338): the request
+path used to parse the site's backend on **every** request and format
+the access-log label and the backend's authority per request. The
+revision carries all four values — the target, the tunnel, the label
+and the authority — and the request path only reads them.
 
 The streaming detection (`is_streaming_header`) is **not** part of
 the routing. It runs in `request_filter`, but all it decides is the

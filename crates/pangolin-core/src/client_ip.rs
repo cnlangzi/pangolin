@@ -83,13 +83,13 @@ const PSEUDO_IPV4_FIRST_OCTET: u8 = 240;
 /// bot verification) and therefore calls the two functions directly
 /// so the client IP is resolved exactly once per request. Use this
 /// entry point when only the log value is wanted.
-pub fn resolve<F>(
+pub fn resolve<'a, F>(
     provider_cfg: &SiteProviderConfig,
     peer: Option<SocketAddr>,
     get_header: F,
 ) -> String
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<&'a str>,
 {
     log_value(resolve_authoritative(provider_cfg, peer, &get_header), peer)
 }
@@ -115,13 +115,13 @@ pub fn log_value(authoritative: Option<IpAddr>, peer: Option<SocketAddr>) -> Str
 /// hop, and putting it in `P-Client-Ip` would be wrong. The access
 /// log still falls back to the peer (see [`resolve`]) so operators
 /// can correlate with CDN logs.
-pub fn resolve_authoritative<F>(
+pub fn resolve_authoritative<'a, F>(
     provider_cfg: &SiteProviderConfig,
     peer: Option<SocketAddr>,
     get_header: F,
 ) -> Option<IpAddr>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<&'a str>,
 {
     match provider_cfg.provider {
         // The TCP peer *is* the visitor in direct mode.
@@ -131,7 +131,7 @@ where
             cloudflare_client_ip(&get_header, headers.client_ip, headers.client_ipv6)
         }
         ProviderKey::CustomLb => match provider_cfg.client_ip_header.as_deref() {
-            Some(name) => get_header(name).and_then(|v| normalize_ip(&v)),
+            Some(name) => get_header(name).and_then(normalize_ip),
             None => None,
         },
     }
@@ -217,13 +217,13 @@ fn peer_ip_string(peer: Option<SocketAddr>) -> String {
 ///
 /// The two header names come from the registry (see
 /// [`crate::provider::spec`]) — they are not hard-coded here.
-fn cloudflare_client_ip<F>(
+fn cloudflare_client_ip<'a, F>(
     get_header: &F,
     v4_name: Option<&'static str>,
     v6_name: Option<&'static str>,
 ) -> Option<IpAddr>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<&'a str>,
 {
     // The header lookup is written out rather than chained through
     // `and_then`: the closure is generic over the header name's
@@ -232,12 +232,12 @@ where
         Some(name) => get_header(name),
         None => None,
     }
-    .and_then(|v| normalize_ip(&v));
+    .and_then(normalize_ip);
     let v6 = match v6_name {
         Some(name) => get_header(name),
         None => None,
     }
-    .and_then(|v| normalize_ip(&v));
+    .and_then(normalize_ip);
 
     if let Some(IpAddr::V4(v4_addr)) = v4 {
         if is_pseudo_ipv4(v4_addr) && v6.is_some() {

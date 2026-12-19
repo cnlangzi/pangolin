@@ -162,6 +162,8 @@ The other request-path snapshots are published the same way: the
 | `tun` | `HashMap<String, Vec<Arc<Domain>>>` | tunnel node name → the domains that route through it |
 | `limits` | `HashMap<String, Arc<SiteLimitConfig>>` | site name → the effective rate-limit policy and IP rules |
 | `providers` | `HashMap<String, Arc<SiteProviderConfig>>` | site name → the effective provider configuration and allow ranges |
+| `provider_headers` | `HashMap<String, Arc<[String]>>` | site name → the first-level header names its provider consults |
+| `backends` | `HashMap<String, Arc<SiteBackend>>` | site name → the parsed backend (target, tunnel, label, authority) |
 | `tunnel_domains` | `Arc<HashSet<String>>` | the domains of `domain` whose owning site is tunnel-backed |
 | `tunnel_hosts` | `Arc<HashMap<String, String>>` | each tunnel-backed domain → the tunnel node that serves it |
 
@@ -316,14 +318,15 @@ table from one revision next to a classification from another
 ### A request reads the revision **once** (issue #253)
 
 The request path takes the routing revision **once**, in
-`request_filter`: it resolves the site, and it parses the site's
-backend into a `BackendTarget`. Both travel with the request — in the
-per-request state — to the two upstream hooks:
+`request_filter`: it resolves the site, and it reads the site's
+**pre-parsed** backend (`Indexes::backends`) from that revision. The
+backend travels with the request — in the per-request state — to the
+two upstream hooks:
 
 | Hook | What it reads |
 |---|---|
 | `upstream_peer` | the backend target from the request state |
-| `upstream_request_filter` | the site and the backend target from the request state |
+| `upstream_request_filter` | the site, the backend target and the backend's authority from the request state |
 
 Neither of them reads the index. That matters for more than the work
 it saves: a **second** read could see a **newer** revision, so a
@@ -338,6 +341,21 @@ provider and the first-level header **names** it consults are read
 from the revision the request started with, and the names are
 precomputed into the revision (`Indexes::provider_headers`) so the
 request path never builds them.
+
+**The backend is precomputed too** (issue #338). The revision carries
+the parsed backend of every site (`Indexes::backends` → `SiteBackend`):
+the `BackendTarget`, the tunnel the backend is reached through, the
+label the access log carries (`direct:<authority>` / `tun:<name>`) and
+the backend's authority (`host:port`, the `Host` header of a
+`host_mode = Backend` request). The request path used to parse the
+site's backend on **every** request and format the label and the
+authority per request; a parse that depends only on the site's
+configuration belongs to the revision, next to the provider headers.
+
+A backend that does not parse keeps its **formatted** error in the
+revision: the request path answers it with a 502 and logs the very
+text the parse error produced, so the operator sees the same line for
+the same misconfiguration.
 
 **The window that remains is the connection's lifetime.** A connection
 that negotiated `h2` while its host was direct keeps that protocol
