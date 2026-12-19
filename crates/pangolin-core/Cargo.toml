@@ -14,7 +14,7 @@ serde_json.workspace = true
 # The pre-built error pages of a site (issue #338): the bytes of the
 # custom 403 / 429 pages are built once, with the routing revision,
 # and served without a copy per request.
-bytes = "1"
+bytes.workspace = true
 figment.workspace = true
 log.workspace = true
 thiserror.workspace = true
