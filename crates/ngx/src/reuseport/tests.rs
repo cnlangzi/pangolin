@@ -178,19 +178,18 @@ async fn bind_udp_requests_larger_socket_buffers() {
     let socket = SockRef::from(&socket);
 
     let granted = socket.recv_buffer_size().expect("read SO_RCVBUF");
-    let allowed = granted_buffer_size(UDP_SOCKET_BUFFER);
+    let (allowed_recv, allowed_send) = granted_buffers(UDP_SOCKET_BUFFER);
     assert!(
-        granted >= allowed,
+        granted >= allowed_recv,
         "the socket got {granted} bytes of receive buffer; the system grants \
-         {allowed} for the same request"
+         {allowed_recv} for the same request"
     );
 
     let granted = socket.send_buffer_size().expect("read SO_SNDBUF");
-    let allowed = granted_send_buffer_size(UDP_SOCKET_BUFFER);
     assert!(
-        granted >= allowed,
+        granted >= allowed_send,
         "the socket got {granted} bytes of send buffer; the system grants \
-         {allowed} for the same request"
+         {allowed_send} for the same request"
     );
 }
 
@@ -202,46 +201,37 @@ async fn bind_udp_requests_larger_socket_buffers() {
 /// retried. 128 was enough for a handful of tun clients and not for a
 /// fleet.
 ///
-/// The kernel caps the backlog at its own `somaxconn`, so the value
-/// the gateway asks for is the part it owns; the socket has to be
-/// **listening** for it to count at all.
-#[tokio::test]
-async fn the_listener_backlog_is_1024() {
+/// The value the gateway asks for is the part it owns, and it is the
+/// only part a test can see: the kernel caps the backlog at its own
+/// `somaxconn`, and no socket option reports the effective depth
+/// back. So the assertion on the constant is the whole pin — a
+/// listener built with a backlog of 128 would pass every other test
+/// in this file.
+#[test]
+fn the_listener_backlog_is_1024() {
     assert_eq!(
         BACKLOG, 1024,
         "the gateway's listeners ask for a backlog of 1024"
     );
-
-    // The socket is listening: it accepts a connection. The backlog
-    // only counts for a socket that is.
-    let listener = bind_tcp(loopback(0)).expect("the listener binds");
-    let addr = listener.local_addr().expect("the address");
-    let client = std::net::TcpStream::connect(addr).expect("connect");
-    let (accepted, _) = listener.accept().await.expect("the listener accepts");
-    drop(accepted);
-    drop(client);
 }
 
 /// What the system grants a socket that asks for `size` bytes of
-/// receive buffer.
+/// receive and of send buffer.
 ///
 /// A system that refuses the size outright grants `0`: the gateway's
 /// socket keeps the default then, and the warning says so.
-fn granted_buffer_size(size: usize) -> usize {
+fn granted_buffers(size: usize) -> (usize, usize) {
     let probe =
         Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).expect("a probe socket");
-    if probe.set_recv_buffer_size(size).is_err() {
-        return 0;
-    }
-    probe.recv_buffer_size().unwrap_or(0)
-}
-
-/// The same for the send buffer.
-fn granted_send_buffer_size(size: usize) -> usize {
-    let probe =
-        Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).expect("a probe socket");
-    if probe.set_send_buffer_size(size).is_err() {
-        return 0;
-    }
-    probe.send_buffer_size().unwrap_or(0)
+    let recv = if probe.set_recv_buffer_size(size).is_err() {
+        0
+    } else {
+        probe.recv_buffer_size().unwrap_or(0)
+    };
+    let send = if probe.set_send_buffer_size(size).is_err() {
+        0
+    } else {
+        probe.send_buffer_size().unwrap_or(0)
+    };
+    (recv, send)
 }

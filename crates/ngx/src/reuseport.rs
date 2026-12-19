@@ -47,8 +47,9 @@
 //! The UDP socket asks for a large receive and send buffer (issue
 //! #347): the QUIC endpoint is the tunnel's primary transport, and a
 //! socket with the system's default buffer drops packets under
-//! load. A system that refuses the size leaves the socket with what
-//! it grants — the bind still succeeds.
+//! load. A system that refuses or caps the size leaves the socket with
+//! what it grants — the bind still succeeds, and the warning says how
+//! much it got.
 //!
 //! The management API's listener lives in the `api` crate and sets
 //! the options itself — the API is deliberately independent of the
@@ -83,7 +84,7 @@ const BACKLOG: i32 = 1024;
 /// The system may refuse the size, or cap it: Linux truncates the
 /// request at `net.core.rmem_max`, which is a few hundred kilobytes
 /// on a default host. That is **not** a failure — the socket keeps
-/// what the system grants, and the gateway says so in a warning.
+/// what the system grants, and the gateway says how much it got.
 const UDP_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
 /// Bind a TCP listener to `addr` with `SO_REUSEPORT` set.
@@ -134,8 +135,12 @@ fn bind_tcp_with(addr: SocketAddr, reuseport: bool) -> std::io::Result<tokio::ne
 ///
 /// The socket asks for a large receive and send buffer (issue #347) —
 /// see [`UDP_SOCKET_BUFFER`]. A system that refuses the size, or caps
-/// it, leaves the socket with what it grants: the warning says so and
-/// the bind still succeeds.
+/// it, leaves the socket with what it grants: the bind still succeeds
+/// and the warning says how much.
+///
+/// The **cap** is the case that needs the read-back: a kernel that
+/// truncates the request at `net.core.rmem_max` reports success, so
+/// the operator would never learn that the socket kept the default.
 pub fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let socket = socket(addr, Type::DGRAM, Protocol::UDP, true)?;
     if let Err(e) = socket.set_recv_buffer_size(UDP_SOCKET_BUFFER) {
@@ -143,11 +148,27 @@ pub fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
             "the UDP socket on {addr} keeps the system's receive buffer ({e}) \
              — the QUIC endpoint may drop packets under load"
         );
+    } else if let Ok(granted) = socket.recv_buffer_size()
+        && granted < UDP_SOCKET_BUFFER
+    {
+        warn!(
+            "the UDP socket on {addr} got a {granted}-byte receive buffer \
+             (asked for {UDP_SOCKET_BUFFER}) — the system caps it, and the \
+             QUIC endpoint may drop packets under load"
+        );
     }
     if let Err(e) = socket.set_send_buffer_size(UDP_SOCKET_BUFFER) {
         warn!(
             "the UDP socket on {addr} keeps the system's send buffer ({e}) \
              — the QUIC endpoint may drop packets under load"
+        );
+    } else if let Ok(granted) = socket.send_buffer_size()
+        && granted < UDP_SOCKET_BUFFER
+    {
+        warn!(
+            "the UDP socket on {addr} got a {granted}-byte send buffer \
+             (asked for {UDP_SOCKET_BUFFER}) — the system caps it, and the \
+             QUIC endpoint may drop packets under load"
         );
     }
     socket.bind(&addr.into())?;
