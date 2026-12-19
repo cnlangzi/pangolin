@@ -23,10 +23,10 @@ fn apply_proxy_policy_never_touches_path() {
     for mode in [HostMode::Passthrough, HostMode::Backend, HostMode::Custom] {
         let mut req = mk("GET", original, &[("Host", "dev.yaitoo.cn")], &[]);
         let ctx = ProxyCtx {
-            original_host: "dev.yaitoo.cn".into(),
+            original_host: "dev.yaitoo.cn",
             original_scheme: Scheme::Http,
             host_mode: mode,
-            host_custom: Some("custom.example.com".into()),
+            host_custom: Some("custom.example.com"),
             peer_ip: None,
         };
         apply_proxy_policy(&mut req, &ctx);
@@ -43,7 +43,7 @@ fn apply_proxy_policy_backend_mode_passthrough_xfh() {
     // X-Forwarded-Proto.
     let mut req = mk("GET", "/", &[("Host", "dev.yaitoo.cn")], &[]);
     let ctx = ProxyCtx {
-        original_host: "dev.yaitoo.cn".into(),
+        original_host: "dev.yaitoo.cn",
         original_scheme: Scheme::Http,
         host_mode: HostMode::Backend,
         host_custom: None,
@@ -72,10 +72,10 @@ fn apply_proxy_policy_backend_mode_passthrough_xfh() {
 fn apply_proxy_policy_custom_mode() {
     let mut req = mk("GET", "/", &[("Host", "dev.yaitoo.cn")], &[]);
     let ctx = ProxyCtx {
-        original_host: "dev.yaitoo.cn".into(),
+        original_host: "dev.yaitoo.cn",
         original_scheme: Scheme::Https,
         host_mode: HostMode::Custom,
-        host_custom: Some("custom.example.com".into()),
+        host_custom: Some("custom.example.com"),
         peer_ip: None,
     };
     apply_proxy_policy(&mut req, &ctx);
@@ -100,7 +100,7 @@ fn apply_proxy_policy_custom_mode() {
 fn apply_proxy_policy_passthrough_leaves_host() {
     let mut req = mk("GET", "/", &[("Host", "dev.yaitoo.cn")], &[]);
     let ctx = ProxyCtx {
-        original_host: "dev.yaitoo.cn".into(),
+        original_host: "dev.yaitoo.cn",
         original_scheme: Scheme::Http,
         host_mode: HostMode::Passthrough,
         host_custom: None,
@@ -150,11 +150,11 @@ fn apply_proxy_policy_appends_peer_ip_to_xff_chain() {
     // 1. Fresh request (no XFF yet) → policy starts the chain.
     let mut req = mk("GET", "/", &[("Host", "dev.yaitoo.cn")], &[]);
     let ctx = ProxyCtx {
-        original_host: "dev.yaitoo.cn".into(),
+        original_host: "dev.yaitoo.cn",
         original_scheme: Scheme::Http,
         host_mode: HostMode::Passthrough,
         host_custom: None,
-        peer_ip: Some("203.0.113.42".into()),
+        peer_ip: Some("203.0.113.42"),
     };
     apply_proxy_policy(&mut req, &ctx);
     let xff = req
@@ -239,7 +239,7 @@ fn apply_proxy_policy_strips_hop_by_hop() {
         &[],
     );
     let ctx = ProxyCtx {
-        original_host: "dev.yaitoo.cn".into(),
+        original_host: "dev.yaitoo.cn",
         original_scheme: Scheme::Http,
         host_mode: HostMode::Passthrough,
         host_custom: None,

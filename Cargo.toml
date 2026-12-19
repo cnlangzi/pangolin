@@ -96,6 +96,13 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 serde_yaml = "0.9"
 
+# Byte buffers.
+#
+# The gateway serves the pre-built error pages and the response bodies
+# as `Bytes`, so the buffer is shared instead of copied (issue #338).
+# The crates that take it name it here, so a bump is one edit.
+bytes = "1"
+
 # Layered config (file + env override), replaces the previous
 # hand-rolled `expand_env_vars` + `serde_yaml::from_str` path.
 figment = { version = "0.10", features = ["yaml", "env", "toml"] }

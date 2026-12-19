@@ -120,7 +120,7 @@ sha2.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
 # Utilities
-bytes = "1"
+bytes.workspace = true
 httpdate = "1"
 
 # The gateway's global allocator (issue #341).  The version lives in
@@ -143,7 +143,7 @@ tempfile = "3"
 # needs the library's own builder. Dev-only: the shipped binary never
 # names the crate — it reads the instance from `App`.
 badbots.workspace = true
-bytes = "1"
+bytes.workspace = true
 http-body = "1.0"
 http-body-util = "0.1"
 hyper = { version = "1.10", features = ["http1"] }

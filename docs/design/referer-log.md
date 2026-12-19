@@ -57,9 +57,9 @@ For the corresponding config keys, see
 ```
                      proxy.rs (ngx)
   request_filter
-    ├─ capture Referer / Sec-Fetch-Dest / Accept      (one place, hot path)
+    ├─ capture Referer                              (one place, hot path)
     ├─ site lookup (published routing revision)  ──► site: Arc<Site>
-    ├─ classify_referer(ctx, &site.name, &indexes.domain)
+    ├─ classify_referer(ctx, &site.name, &indexes.domain, sec_fetch_dest, accept)
     │        └─ core::referer::parse_referer
     │        └─ core::referer::is_document_request
     │        └─ core::referer::is_external_referer ──► core::index::site_of_host
