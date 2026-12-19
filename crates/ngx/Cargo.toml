@@ -63,8 +63,8 @@ hyper = { version = "1.10", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 hyper-rustls = "0.27"
 
-# WebSocket
-fastwebsockets.workspace = true
+# The SSE response writer (`stream::unfold`) and the dashboard
+# channel's event stream (`StreamExt`).
 futures-util.workspace = true
 
 # QUIC transport for the tunnel (issue #153) — the primary transport.

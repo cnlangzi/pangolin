@@ -54,7 +54,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use fastwebsockets::{Role as WsRole, WebSocket};
 use log::{debug, error, info, warn};
 
 use pangolin_core::db::TunAuthState;
@@ -635,10 +634,10 @@ async fn handle_client(
     );
     let registration = app.register_tun_session(session, None);
 
-    // Now upgrade the connection to a WebSocket. We can't
-    // use fastwebsockets' accept_hdr_async (callback is
-    // sync; we already validated the token above so we
-    // don't need a second auth step).
+    // Now upgrade the connection to a WebSocket. The 101 response is
+    // written by hand: the token was validated above, so there is no
+    // second authentication step, and the crate takes the socket that
+    // is already past the handshake rather than the request.
     //
     // From here on the session is registered, so every early return
     // has to take it out again: a session without a transport would
@@ -655,12 +654,11 @@ async fn handle_client(
         return Err(e.into());
     }
 
-    // Wrap the TCP stream as a WebSocket and hand it to a
-    // YamuxTunnel. The TCP stream is the underlying byte
-    // pipe; the WebSocket frames yamux's bytes into
-    // permessage-deflate-compressed binary frames.
-    let ws = WebSocket::after_handshake(tcp_stream, WsRole::Server);
-    let tunnel = tunnel_over_websocket(ws, TunnelRole::Server);
+    // Hand the TCP stream to the crate: it builds the WebSocket and
+    // the yamux session on top of it (issue #339). The gateway owns
+    // the handshake and the authentication; the crate owns the
+    // transport above them.
+    let tunnel = tunnel_over_websocket(tcp_stream, TunnelRole::Server);
 
     // The waiter for the bridge's end-of-session notification.
     //

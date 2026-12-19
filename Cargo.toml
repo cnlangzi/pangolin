@@ -41,10 +41,6 @@ async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 
-# WebSocket (issue #39: fastwebsockets replaces tokio-tungstenite,
-# permessage-deflate is built-in, zero-copy frame parsing)
-fastwebsockets = { version = "0.10", features = ["upgrade"] }
-
 # QUIC transport for the tunnel (issue #153). The primary transport
 # carries the tunnel's byte streams over one connection per tun, one
 # bidirectional stream per request — and encrypts them by default.
@@ -114,13 +110,14 @@ figment = { version = "0.10", features = ["yaml", "env", "toml"] }
 #
 # The lock file still carries a `digest 0.10` alongside `digest 0.11`,
 # but every edge into it is a third-party crate we do not control:
-# `pangolin-tun 0.4` (published) and `fastwebsockets 0.10` (sha1
-# 0.10), `rust-embed-utils 8.11` (sha2 0.10) and `pingora-cache`'s
-# `blake2 0.10` (digest 0.10).  `tungstenite 0.30` — the test suite's
-# WebSocket client — sits on sha1 0.11, the copy this workspace takes,
-# so it is not one of those edges.  The two `digest` versions never
-# meet at a type boundary here — no public API of ours mentions a
-# digest type.
+# `pangolin-tun 0.4` (published — it names `sha1 0.10` and `sha2
+# 0.10`), `fastwebsockets 0.10` (sha1 0.10, reached through
+# `pangolin-tun`), `rust-embed-utils 8.11` (sha2 0.10) and
+# `pingora-cache`'s `blake2 0.10` (digest 0.10).  `tungstenite 0.30`
+# — the test suite's WebSocket client — sits on sha1 0.11, the copy
+# this workspace takes, so it is not one of those edges.  The two
+# `digest` versions never meet at a type boundary here — no public
+# API of ours mentions a digest type.
 sha2 = "0.11"
 # The keyed hashing of the dashboard channel (issue #262): the node
 # signs its requests with HMAC-SHA256 under the shared token.  It
@@ -187,10 +184,14 @@ badbots = { version = "0.1.4", features = ["full"] }
 # the client all live there, and this repository consumes them from
 # the registry the way it consumes `knownbots` and `badbots`.
 #
-# The requirement is a caret on the 0.4 line (issue #291). 0.2.0 was
-# already published under issue #211, and crates.io does not let a
-# version be published twice, so the constructor could not ship on the
-# 0.2 line: it shipped on 0.3.0.
+# The requirement is a caret on the 0.4 line (issue #291), with a
+# floor of 0.4.1 (issue #339). 0.2.0 was already published under
+# issue #211, and crates.io does not let a version be published
+# twice, so the constructor could not ship on the 0.2 line: it
+# shipped on 0.3.0.  The floor is spelled out instead of left at
+# "0.4" because 0.4.0 carries the two high-concurrency defects
+# described below: a re-resolution that fell back to it would
+# reintroduce them.
 #
 # 0.2.0 (issue #211) is the release that binds the session-end signal
 # to the streams of the WebSocket/TCP transport: a dying tunnel
@@ -217,6 +218,18 @@ badbots = { version = "0.1.4", features = ["full"] }
 # of misreading each other's handshake — the tun and the gateway ship
 # together.
 #
+# 0.4.1 (issue #339) is the release that fixes the tunnel's two
+# high-concurrency defects: the yamux fallback channel dropped streams
+# and `relay_bidirectional` deadlocked under full duplex, and the QUIC
+# transport carried quinn's default limit of 100 concurrent
+# bidirectional streams — a hundred long-lived requests were enough to
+# exhaust it. The crate owns the stream limit and the flow-control
+# windows now, and it builds the fallback transport's WebSocket
+# itself, so the gateway hands the handshake's TCP stream to
+# `tunnel_over_websocket` and no longer names `fastwebsockets`.
+# `TUNNEL_PROTOCOL_VERSION` is still 3: the wire format did not change,
+# so the gateway and the tun do not have to be released together.
+#
 # The caret admits a later 0.4.x, and a 0.4.x must **not** bump
 # `TUNNEL_PROTOCOL_VERSION`: the protocol version is the
 # compatibility contract, not the crate version. A release that
@@ -230,7 +243,7 @@ badbots = { version = "0.1.4", features = ["full"] }
 # Aligning the workspace on the crate's version would remove the
 # duplication but is a workspace-wide change that belongs in its own
 # pull request.
-pangolin-tun = { version = "0.4" }
+pangolin-tun = { version = "0.4.1" }
 
 log = "0.4"
 env_logger = "0.11"

@@ -21,12 +21,13 @@
 //! log is the tun's; the gateway's log is the gateway's.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Barrier, Mutex, Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::harness::{Gateway, NgxProcess, TunProcess, init_pangolin_db};
@@ -175,6 +176,89 @@ impl WsBackend {
     }
 }
 
+/// A backend that holds every SSE response open until the test
+/// releases it.
+///
+/// The barrier is the point of the test: a response that ended on its
+/// own would free its stream again, and the session's stream limit
+/// would never be reached — the test would pass on a session that
+/// cannot carry the burst at all. Every request has to be in flight
+/// at the same time for the limit to bite, so the **test** opens the
+/// barrier — once it has seen that every request arrived.
+struct BarrierSseBackend {
+    addr: String,
+    /// How many requests have reached the backend.
+    arrived: Arc<AtomicUsize>,
+    /// Opens the barrier: every held response is written then.
+    release: watch::Sender<bool>,
+    /// A receiver of the release channel.
+    ///
+    /// The sender's `send` fails when nobody listens, so the struct
+    /// keeps one receiver alive for as long as it lives.
+    _release_rx: watch::Receiver<bool>,
+}
+
+impl BarrierSseBackend {
+    /// Start a backend that holds every response until it is released.
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = watch::channel(false);
+        let arrived_for_task = arrived.clone();
+        let release_for_task = release_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let arrived = arrived_for_task.clone();
+                let release_tx = release_for_task.clone();
+                let mut release = release_tx.subscribe();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if stream.read(&mut buf).await.is_err() {
+                        return;
+                    }
+                    // The request is here — the response waits for
+                    // the test to open the barrier.
+                    arrived.fetch_add(1, Ordering::SeqCst);
+                    while !*release.borrow_and_update() {
+                        if release.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                                Cache-Control: no-cache\r\nConnection: close\r\n\r\n\
+                                data: event 0\n\n";
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        Self {
+            addr,
+            arrived,
+            release: release_tx,
+            _release_rx: release_rx,
+        }
+    }
+
+    fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    /// How many requests have reached the backend.
+    fn arrived(&self) -> usize {
+        self.arrived.load(Ordering::SeqCst)
+    }
+
+    /// Open the barrier: every held response is written now.
+    fn release(&self) {
+        let _ = self.release.send(true);
+    }
+}
+
 /// What the backend saw on the connection the tun opened.
 #[derive(Debug, Clone)]
 struct BackendSeen {
@@ -319,6 +403,45 @@ async fn raw_request(
     body: &[u8],
 ) -> (u16, String) {
     crate::harness::raw_request(addr, host, method, path, body).await
+}
+
+/// A raw HTTP/1.1 GET with a caller-chosen timeout.
+///
+/// The harness's own helper gives the exchange five seconds, which is
+/// tight for a burst of two hundred concurrent requests: the requests
+/// are small, but they queue behind each other on the gateway's
+/// workers, and the suite runs them next to every other end-to-end
+/// test. A timeout that fires on a slow machine would fail a test
+/// that is about the tunnel.
+async fn get_within(addr: &str, host: &str, path: &str, within: Duration) -> (u16, String) {
+    let mut stream = tokio::time::timeout(within, TcpStream::connect(addr))
+        .await
+        .unwrap_or_else(|_| panic!("connect to {addr} within {within:?}"))
+        .unwrap_or_else(|e| panic!("connect to {addr}: {e}"));
+    let request = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: {host}\r\n\
+         Connection: close\r\n\
+         User-Agent: {}\r\n\r\n",
+        crate::harness::DEFAULT_USER_AGENT
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write the request head");
+    let mut buf = Vec::new();
+    tokio::time::timeout(within, stream.read_to_end(&mut buf))
+        .await
+        .unwrap_or_else(|_| panic!("read the response within {within:?}"))
+        .expect("read the response");
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    (status, text)
 }
 
 /// Assert that a captured log contains `expected`.
@@ -1152,4 +1275,248 @@ async fn real_e2e_tunnel_a_dead_session_is_reported_as_an_error() {
     // as the end of the stream — see `copy_half` in
     // `crates/ngx/src/tunnel/connector.rs`.
     assert_log_contains(&ngx.log, "gateway", "the tunnel stream failed").await;
+}
+
+/// More concurrent long-lived responses than the tunnel session used
+/// to carry (issue #339).
+///
+/// The QUIC transport carries one bidirectional stream per request,
+/// and how many a session may hold at the same time is the **crate's**
+/// parameter. Before `pangolin-tun` 0.4.1 it was the QUIC library's
+/// default of a hundred, and a hundred long-lived requests were
+/// enough to exhaust it: the next request waited for a stream to be
+/// closed, and it failed once the connect timeout was over.
+///
+/// The backend holds every response open until **all** of them have
+/// arrived — a response that ended on its own would free its stream
+/// again, and the limit would never be reached, so the test would
+/// pass on a session that cannot carry the burst at all.
+#[tokio::test]
+async fn real_e2e_tunnel_serves_more_than_100_concurrent_sse_streams() {
+    /// How many long-lived responses the burst carries.
+    ///
+    /// The number has to be **above** the limit the tunnel used to
+    /// carry: the test is about the limit, so it has to reach past
+    /// it.
+    const STREAMS: usize = 120;
+
+    /// How long the burst has to reach the backend.
+    ///
+    /// The wait is generous because the failing case is slow: the
+    /// requests that do not get a stream sit in the connector until
+    /// its own timeout is over, and only then do they fail.
+    const ARRIVE_WITHIN: Duration = Duration::from_secs(45);
+
+    let backend = BarrierSseBackend::start().await;
+    let backend_addr = backend.addr().to_string();
+
+    let ngx = NgxProcess::start(move |db_path| {
+        init_pangolin_db(db_path);
+        let conn = Connection::open(db_path).expect("open db");
+        seed_tun(&conn, "sse", true);
+        seed_site(&conn, "sse-site", &format!("sse:http://{backend_addr}"));
+        seed_domain(&conn, "sse.test", "sse-site");
+    })
+    .await;
+
+    let tun = TunProcess::start_with_transport(&ngx, "sse", "test-token", "quic").await;
+
+    // The transport is pinned: a tun that silently fell back to the
+    // WebSocket/TCP transport would make the test pass on the wrong
+    // transport.
+    assert_log_contains(&ngx.log, "gateway", "connected over quic").await;
+
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+
+    // Every request goes out at once: the limit is a limit on
+    // **concurrent** streams, so a staggered burst would not reach
+    // it.
+    let gate = Arc::new(Barrier::new(STREAMS + 1));
+    let mut requests = Vec::with_capacity(STREAMS);
+    for _ in 0..STREAMS {
+        let addr = addr.clone();
+        let gate = gate.clone();
+        requests.push(tokio::spawn(async move {
+            gate.wait().await;
+            get_within(&addr, "sse.test", "/events", Duration::from_secs(90)).await
+        }));
+    }
+    // The test's own party: the gate opens when the last request has
+    // arrived.
+    gate.wait().await;
+
+    // Wait until every request has reached the backend. The barrier
+    // is still closed while this runs, so the requests are in flight
+    // together — which is the state the stream limit is about.
+    let deadline = Instant::now() + ARRIVE_WITHIN;
+    while backend.arrived() < STREAMS && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        backend.arrived(),
+        STREAMS,
+        "only {} of the {STREAMS} requests reached the backend within {ARRIVE_WITHIN:?} — \
+         the tunnel session's stream limit is exhausted\nngx log:\n{}\ntun log:\n{}",
+        backend.arrived(),
+        ngx.log_string(),
+        tun.log_string()
+    );
+
+    // Open the barrier: every held response is written now, and the
+    // requests end together.
+    backend.release();
+
+    // Every response must be the backend's own 200 — a request that
+    // never got a stream is answered with the gateway's 502.
+    let mut failed = Vec::new();
+    let mut empty = Vec::new();
+    for (index, request) in requests.into_iter().enumerate() {
+        let (status, response) = request.await.expect("a request must not panic");
+        if status != 200 {
+            failed.push((index, status, response));
+        } else if !response.contains("data: event 0") {
+            // The status is the backend's, but the body has to be
+            // too: the response travelled the tunnel as bytes.
+            empty.push(index);
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of the {STREAMS} responses were not 200 — a 502 is the gateway's answer to a \
+         request that never got a stream: {failed:?}\nngx log:\n{}\ntun log:\n{}",
+        failed.len(),
+        ngx.log_string(),
+        tun.log_string()
+    );
+    assert!(
+        empty.is_empty(),
+        "{} of the {STREAMS} responses carried no event: {empty:?}\nngx log:\n{}\ntun log:\n{}",
+        empty.len(),
+        ngx.log_string(),
+        tun.log_string()
+    );
+}
+
+/// A burst of concurrent requests over the **WebSocket/TCP fallback**.
+///
+/// The fallback layers a yamux session over the WebSocket, and the
+/// tun picks the streams up one at a time. A stream that arrived
+/// while the tun was busy with the previous one was **dropped**
+/// before `pangolin-tun` 0.4.1: the opener saw a reset, the
+/// gateway's bridge saw a broken stream, and the request failed.
+///
+/// The requests go out together — a staggered burst would leave the
+/// tun idle between them, and an idle tun accepts every stream.
+#[tokio::test]
+async fn real_e2e_ws_fallback_tunnel_burst_has_no_stream_broken() {
+    /// How many requests the burst carries.
+    const BURST: usize = 200;
+
+    /// How long one request of the burst may take.
+    const WITHIN: Duration = Duration::from_secs(60);
+
+    let backend = EchoBackend::start().await;
+    let backend_addr = backend.addr().to_string();
+
+    let ngx = NgxProcess::start_with_log_config(
+        move |db_path| {
+            init_pangolin_db(db_path);
+            let conn = Connection::open(db_path).expect("open db");
+            seed_tun(&conn, "office", true);
+            seed_site(
+                &conn,
+                "office-site",
+                &format!("office:http://{backend_addr}"),
+            );
+            seed_domain(&conn, "office.test", "office-site");
+        },
+        // The tun log's replay buffer holds the last two hundred rows
+        // by default, and the burst writes two hundred of them — so
+        // a row from the start of the burst would be gone by the
+        // time the burst ends.  The buffer is made big enough for
+        // the whole burst.
+        "tun:\n  recent: 1000",
+    )
+    .await;
+
+    let tun = TunProcess::start_with_transport(&ngx, "office", "test-token", "tcp").await;
+
+    // The transport is pinned: the burst is about the fallback.
+    assert_log_contains(
+        &ngx.log,
+        "gateway",
+        "connected over the WebSocket/TCP transport",
+    )
+    .await;
+
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+
+    // The burst: every request waits at the gate and goes out with
+    // the others.
+    let gate = Arc::new(Barrier::new(BURST + 1));
+    let mut requests = Vec::with_capacity(BURST);
+    for index in 0..BURST {
+        let addr = addr.clone();
+        let gate = gate.clone();
+        requests.push(tokio::spawn(async move {
+            gate.wait().await;
+            let (status, body) = get_within(&addr, "office.test", "/api/echo", WITHIN).await;
+            (index, status, body)
+        }));
+    }
+    // The test's own party: the gate opens when the last request has
+    // arrived.
+    gate.wait().await;
+
+    let mut failed = Vec::new();
+    for request in requests {
+        let (index, status, body) = request.await.expect("a request must not panic");
+        if status != 200 {
+            failed.push((index, status, body));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of the {BURST} requests did not succeed over the fallback: {failed:?}\n\
+         ngx log:\n{}\ntun log:\n{}",
+        failed.len(),
+        ngx.log_string(),
+        tun.log_string()
+    );
+
+    // The backend saw every request: the burst was not served from
+    // a cache or short-circuited.
+    assert_eq!(
+        backend.seen().await.len(),
+        BURST,
+        "the backend should have seen every request of the burst"
+    );
+
+    // The gateway's own line for a tunnel stream that broke.
+    let log = ngx.log_string();
+    assert!(
+        !log.contains("the tunnel stream failed"),
+        "the fallback broke a tunnel stream under the burst\nngx log:\n{log}\ntun log:\n{}",
+        tun.log_string()
+    );
+
+    // And the operator-facing row: the tun log must carry no
+    // `stream_broken` row.
+    let cookie = crate::harness::admin_session_cookie(&ngx).await;
+    let frames = crate::harness::read_sse_data_frames(
+        &format!("127.0.0.1:{}", ngx.admin_port),
+        "/api/logs/tun/stream",
+        Duration::from_secs(3),
+        Some(&cookie),
+    )
+    .await
+    .expect("read the tun log");
+    let broken: Vec<&String> = frames
+        .iter()
+        .filter(|f| f.contains("stream_broken"))
+        .collect();
+    assert!(
+        broken.is_empty(),
+        "the tun log carries a broken-stream row: {broken:?}\nngx log:\n{log}"
+    );
 }
