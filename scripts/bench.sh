@@ -2,7 +2,7 @@
 # Reproducible local load-test baseline for the data plane (issue #324).
 #
 # One command starts an isolated backend, gateway, and tun in a temporary
-# directory, runs seven fixed scenarios, and prints a copy-pasteable summary.
+# directory, runs eight fixed scenarios, and prints a copy-pasteable summary.
 # Every process and file it creates is cleaned up on exit, including on
 # failure or Ctrl-C. It never touches the repository's ngx.yml or pangolin.db,
 # and it needs neither root nor changes to /etc/hosts.
@@ -400,6 +400,22 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/css")
             self.send_header("Cache-Control", "public, max-age=3600")
+        elif path == "/revalidate.css":
+            # Stored, but stale from the moment it lands: every read
+            # revalidates the entry with a conditional request, and
+            # the origin answers "not modified". The body is never
+            # sent again — only the headers are. A 304 carries no
+            # body, so it carries no Content-Length either.
+            if self.headers.get("If-None-Match") == '"v1"':
+                self.send_response(304)
+                self.send_header("ETag", '"v1"')
+                self.end_headers()
+                return
+            body = CSS_BODY
+            self.send_response(200)
+            self.send_header("Content-Type", "text/css")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("ETag", '"v1"')
         else:
             body = b"not found\n"
             self.send_response(404)
@@ -582,7 +598,7 @@ log_msg "tun backend ready"
 
 # Warm the cache-hit assets before timing any scenario: the scenarios
 # measure hits, not the first request that fills the cache.
-for warm_path in /asset.css /asset-big.css; do
+for warm_path in /asset.css /asset-big.css /revalidate.css; do
     warm_i=0
     while [ "$warm_i" -lt 3 ]; do
         if ! http_probe "http://127.0.0.1:${HTTP_PORT}${warm_path}" "cache.bench.test" "0"; then
@@ -590,6 +606,16 @@ for warm_path in /asset.css /asset-big.css; do
         fi
         warm_i=$((warm_i + 1))
     done
+done
+
+# Warm the revalidation asset too: it is stored, but it is stale from
+# the moment it lands, so every read of it is a revalidation.
+warm_i=0
+while [ "$warm_i" -lt 3 ]; do
+    if ! http_probe "http://127.0.0.1:${HTTP_PORT}/revalidate.css" "cache.bench.test" "0"; then
+        fail "cache revalidation warm-up request failed"
+    fi
+    warm_i=$((warm_i + 1))
 done
 
 # ── Gateway CPU sampling and result parsing ────────────────────────────────
@@ -789,6 +815,7 @@ run_scenario "direct-http" "http://127.0.0.1:${HTTP_PORT}/plain" "direct.bench.t
 run_scenario "tun-backend" "http://127.0.0.1:${HTTP_PORT}/plain" "tun.bench.test" "0"
 run_scenario "cache-hit" "http://127.0.0.1:${HTTP_PORT}/asset.css" "cache.bench.test" "0"
 run_scenario "cache-hit-big" "http://127.0.0.1:${HTTP_PORT}/asset-big.css" "cache.bench.test" "0"
+run_scenario "cache-revalidate" "http://127.0.0.1:${HTTP_PORT}/revalidate.css" "cache.bench.test" "0"
 run_scenario "tls-new-connection" "https://localhost:${HTTPS_PORT}/plain" "localhost" "1"
 run_scenario "rl-off" "http://127.0.0.1:${HTTP_PORT}/plain" "rl-off.bench.test" "0"
 run_scenario "rl-on" "http://127.0.0.1:${HTTP_PORT}/plain" "rl-on.bench.test" "0"

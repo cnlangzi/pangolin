@@ -72,6 +72,57 @@ path pays nothing for it.
 uses (`pangolin_core::static_asset::STATIC_ASSET_EXTENSIONS`) — one
 list, two readers, so the two classifications cannot drift apart.
 
+## The cacheability predictor
+
+A key whose response is **not** cacheable — a `Set-Cookie`, a
+non-`200`, a `no-store` — is a key the cache will never hold. The
+engine's own **predictor** remembers those keys, and the next
+request for them **bypasses the cache**: it does not look the key
+up, and — the point of it — it does not take the cache lock.
+
+Without the predictor, every wave of requests for such a key takes
+the lock: one request writes, the others wait for it, the writer
+finds the response uncacheable, gives the lock up, and the waiters
+fetch from the origin themselves. Their latency is the origin's
+latency **twice** — once waiting, once fetching. With the predictor
+the second wave skips the lock altogether, and every request pays the
+origin's latency once.
+
+The predictor is pingora's own
+(`pingora::cache::predictor::Predictor`), 16 shards of 1024 keys —
+16384 keys are remembered. It remembers a key by its **primary**
+key, so one uncacheable encoding variant bypasses the other variants
+of the same path as well.
+
+**What it remembers.** The engine calls the predictor when a response
+turns out to be uncacheable, and the reasons the gateway produces are
+all remembered:
+
+| The response | The reason |
+| --- | --- |
+| not a `200` | `OriginNotCache` |
+| `no-store` or `private` | `OriginNotCache` |
+| a `Set-Cookie` | `Custom("set-cookie")` |
+| an event stream | `Custom("event-stream")` |
+
+**What it does not remember.**
+
+- *A key that is not hot enough.* The hotness threshold defers the
+  storing of an entry; a deferred key is not an uncacheable key, and
+  the predictor does not treat it as one.
+- *A failing origin.* A `5xx` is served through the revalidation
+  path, which does not go through the cacheability decision — so a
+  stale entry is still served when the origin fails, exactly as
+  [Freshness](#freshness) says.
+
+**When it forgets.** A bypassed request that gets a cacheable
+response removes the key from the predictor, and the key is cached
+again from the next request on. The predictor is a hint, not a
+verdict: it heals itself.
+
+A bypassed request is a miss, not a hit — the `X-Cache` header says
+`MISS`, as it always did.
+
 ## The cache key
 
 The primary key of an entry is:
@@ -251,24 +302,122 @@ The tier **survives a restart**. An entry carries its freshness, so
 a read after the restart finds a stale entry and revalidates it — a
 disk hit is never served as fresh without the origin's word.
 
-The file layout is `<cache.dir>/<first two hex digits>/<digest>.bin`,
-and the digest is derived from the cache key alone: no user input
-reaches a path, so there is no path-traversal surface. A file holds
-the two metadata lengths, the metadata and the body.
+#### The layout of an entry
 
-**The disk tier's I/O runs on the blocking pool.** The cache is a
-data-plane component — it takes part in the forwarding decision — so
-a slow disk must not stall the pingora worker that is serving the
-other requests. The memory tier's write takes the body as it is and
-stays on the request's thread; the disk tier's read and write go to
-the blocking pool. A key the disk tier does not hold is answered from
-the index, so the common case — a miss in both tiers — never leaves
-the request's thread.
+An entry is **two files**, both under
+`<cache.dir>/<first two hex digits>/`:
 
-A revalidation rewrites the whole file, metadata and body: the
-metadata's length can change, and a rewrite is simpler than a
-partial one. The amplification is bounded by `max_object_size` and
-the revalidation happens once per freshness window per key.
+| File | What it holds |
+| --- | --- |
+| `<digest>.body` | the body, written once and never changed |
+| `<digest>.meta` | a 20-byte header and the serialized metadata |
+
+The digest is derived from the cache key alone: no user input
+reaches a path, so there is no path-traversal surface.
+
+The `.meta` header is the magic `PGLM` (4 bytes), the length of the
+internal metadata (u32), the length of the header metadata (u32) and
+the length of the body (u64) — 20 bytes in all — followed by the two
+serialized metadata blocks. The body length is in the header so that
+a reader knows the size of the body **before** it opens the `.body`
+file: that is what makes a range request answerable from the disk
+tier.
+
+**The body is written first, the metadata second, and the index
+last.** A reader therefore never sees half an entry: the metadata
+that names the body appears only after the body is complete. A
+process that is killed in the middle leaves a `.tmp` file — or a
+`.body` without a `.meta` — and the startup sweep removes both.
+
+#### The sweep at startup
+
+The sweep is what makes an interrupted write and a format change
+harmless:
+
+| What the sweep finds | What it does |
+| --- | --- |
+| a `.tmp` file | deletes it — the leftover of a write that was killed |
+| a `.bin` file | deletes it — the **old** format (issue #334) |
+| a `.meta` without a `.body` | deletes it — the body never landed |
+| a `.body` without a `.meta` | deletes it — the metadata never landed |
+| a `.meta` **and** a `.body` | adopts the pair and indexes it |
+
+The old format held the metadata and the body in one `<digest>.bin`
+file. It is **discarded, not read**: the upgrade starts with a cold
+disk cache, and no request is answered from a file the gateway does
+not understand.
+
+#### The disk tier's I/O runs on the blocking pool
+
+**Every** disk operation — the read, the write, the delete — runs on
+the blocking pool. The cache is a data-plane component: it takes part
+in the forwarding decision, so a slow disk must not stall the pingora
+worker that is serving the other requests. The memory tier's write
+takes the body as it is and stays on the request's thread.
+
+A key the disk tier does not hold is answered from the index, so the
+common case — a miss in both tiers — never leaves the request's
+thread. A purge asks the index first (no I/O at all) and only then
+deletes the files.
+
+A key the disk tier does not hold is answered from the index, so the
+common case — a miss in both tiers — never leaves the request's
+thread. A purge asks the index first (no I/O at all) and only then
+deletes the files.
+
+#### A big body is read in pieces
+
+An object bigger than `cache.memory_max_object_size` (1 MiB by
+default) never enters the memory tier, so it is served straight from
+the disk. The body is then read in **256 KiB chunks**: the request
+that serves it does not hold the whole object in memory, and the
+first chunk reaches the client while the rest is still being read.
+The length is known (it is in the `.meta` header), so a range
+request is answered from the disk tier as it is from memory.
+
+#### A revalidation rewrites the metadata only
+
+A revalidation (the `304` of a conditional request) changes the
+metadata and nothing else, so it rewrites **the `.meta` file alone**
+— the body is not read and not written. The write is still atomic
+(a temporary file that is renamed into place), so a reader never sees
+a half-written metadata.
+
+#### The spill is a background write
+
+The memory tier drops the objects it cannot hold, and those objects
+go to the disk tier. That write is **not** on the request's path: the
+hit that emptied the memory tier is answered immediately, and the
+spill is written in the background.
+
+Two gates bound the background writes:
+
+- the **write gate** (4 permits) — how many disk writes may run at
+  the same time. A spill waits for a permit **in the background**,
+  never on the request's thread;
+- the **slot gate** (16 permits) — how many spills may be waiting to
+  be written. The request path takes a slot with a non-blocking
+  acquire; when there is none, **the spill is dropped** and logged.
+
+A dropped spill costs one more miss later — the object is fetched
+from the origin again. It never fails a request, and it is not
+counted: `CacheStats` is a published contract and does not grow a
+counter for it.
+
+A **purge** or a **clear** that lands while a spill waits wins: the
+spill is dropped, so the entry the operator removed does not come
+back from the background.
+
+#### The index is touched at most once a second
+
+The disk tier's eviction order breaks a tie between two files of the
+same size by when they were last used. A read updates that stamp —
+but a hot key is read many times a second, and every one of them
+would take the index's write lock. The stamp is therefore written at
+most **once a second** per key: the reader checks the timestamp under
+the read lock and only takes the write lock when the stamp is old
+enough. The order of the evictions is unchanged; its precision is one
+second.
 
 ### Atomicity and self-healing
 
@@ -414,6 +563,7 @@ proxy_cache
    request_cache_filter   the cache is enabled for the eligible requests
    is_purge               a PURGE stops here and never reaches the origin
    cache_key_callback     scheme + host + path
+   predictor              a key remembered as uncacheable bypasses the cache
    cache_lookup           memory tier, then disk tier
    admission              the hotness threshold
         │
