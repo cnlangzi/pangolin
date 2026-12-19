@@ -503,10 +503,14 @@ async fn handle_client(
     mut tcp_stream: tokio::net::TcpStream,
     client_addr: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Nagle is off on the tunnel's own connection too (issue #347):
-    // the tun writes the upgrade request and the tunnel's bytes
-    // afterwards, and the second write would otherwise wait for the
-    // first one's acknowledgement.
+    // Nagle is off on the gateway's end of the tunnel's own connection
+    // too (issue #347): the tun writes the upgrade request and the
+    // tunnel's bytes afterwards, and the second write would otherwise
+    // wait for the first one's acknowledgement.
+    //
+    // The tun's end still has Nagle on — the `tun` crate does not set
+    // the option — so this only covers the gateway's half of the
+    // connection.
     if let Err(e) = tcp_stream.set_nodelay(true) {
         warn!("tunnel: could not turn Nagle off on {client_addr}: {e}");
     }

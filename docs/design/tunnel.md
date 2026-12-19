@@ -683,6 +683,14 @@ key the peer computes anyway, and the bucket is compared entry by
 entry against the four-tuple, so a hash collision cannot hand a
 request another backend's connector.
 
+The cache's **size** is bounded by the operator's configuration, not
+by the traffic: the four fields come from the site's backend in the
+routing index, never from the request's `Host`. A client cannot make
+it grow, and it dies with the generation. Within a generation an
+entry is never evicted, so re-pointing a site leaves the old entry
+behind — a handful of strings each, which is why no invalidation
+logic earns its keep.
+
 ### Why the tunnel stream is bridged onto a loopback socket
 
 pingora identifies a connection by its **file descriptor**
@@ -694,14 +702,20 @@ machinery: the fd check, the keep-alive handling and the connection
 pool behave exactly as they do for a TCP backend.
 
 Both ends of the pair have **Nagle disabled** (`TCP_NODELAY`), and so
-does the TCP connection the tun opens. The gateway writes a request's
-header and its body as two separate writes, and the bridge relays the
-backend's header and body the same way; with Nagle on, the second
-write waits for the peer's acknowledgement of the first, and the
-peer's delayed acknowledgement waits for it — so a small request can
-sit there for the length of the delayed-ACK timeout. The tunnel's own
-connection has the same shape: the tun writes the CONNECT instruction
-and the bytes after it.
+does the gateway's end of the TCP connection the tun opens. The
+gateway writes a request's header and its body as two separate
+writes, and the bridge relays the backend's header and body the same
+way; with Nagle on, the second write waits for the peer's
+acknowledgement of the first, and the peer's delayed acknowledgement
+waits for it — so a small request can sit there for the length of the
+delayed-ACK timeout. The tunnel's own connection has the same shape:
+the tun writes the upgrade request and the tunnel's bytes after it.
+
+The tun's **own** end of that connection still has Nagle on — the
+`tun` crate does not set the option — so the tun→gateway direction of
+the fallback transport can still wait for a delayed acknowledgement.
+Turning it off there is a change in the published `pangolin-tun`
+crate, not in the gateway.
 
 ### The bridge is a userspace copy
 

@@ -583,6 +583,14 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
     // but hold its threads. Dropping it here takes those threads down
     // before the pingora thread is joined — the generation is on its
     // way out.
+    //
+    // On the **failure** path — the readiness handshake gave up, so
+    // the drain never ran — the tunnel services are still running
+    // when the runtime goes. Dropping it aborts them: the accept
+    // loop's listener and the QUIC endpoint's UDP socket are dropped
+    // with the tasks that own them, so nothing is left in the
+    // `SO_REUSEPORT` group behind the generation's back. The tun
+    // retries against the next generation.
     drop(tunnel_runtime);
 
     // ---- Wait for pingora to finish ------------------------------------
