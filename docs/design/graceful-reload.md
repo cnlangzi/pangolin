@@ -575,6 +575,12 @@ parent process number instead of arming the kernel's signal, and
 **refuses the handover** with an error rather than performing one it
 cannot verify.
 
+The parent-number watcher is a **plain thread**, not a task on the
+Tokio runtime. The generation arms it **before** it builds its
+runtime — the watchdog has to be in place before the generation binds
+anything — and a Tokio task cannot be spawned outside a runtime: the
+spawn panics, and the generation dies before it listens on anything.
+
 ### What a failed handover leaves behind
 
 | what went wrong | what the operator sees |
