@@ -31,16 +31,24 @@
 //!
 //! ## What else the socket carries
 //!
-//! The socket also carries `SO_REUSEADDR` and a backlog of 128 —
-//! the two things `std::net::TcpListener::bind` (and therefore
-//! tokio's `bind`) set. They are not decoration: a listener that
-//! drops `SO_REUSEADDR` refuses to bind a port that still holds
-//! TIME_WAIT sockets, so a restart right after a kill would fail
-//! with `EADDRINUSE` — and a failed bind of the tunnel listener
-//! cancels the shared shutdown token, which takes the whole gateway
-//! down. pingora's own listeners set the option for the same reason
-//! ("this is to preserve the current `TcpListener::bind()` behavior",
-//! `pingora-core/src/listeners/l4.rs`).
+//! The socket also carries `SO_REUSEADDR` and a backlog of 1024.
+//! `SO_REUSEADDR` is one of the two things
+//! `std::net::TcpListener::bind` (and therefore tokio's `bind`) sets,
+//! and it is not decoration: a listener that drops it refuses to bind
+//! a port that still holds TIME_WAIT sockets, so a restart right
+//! after a kill would fail with `EADDRINUSE` — and a failed bind of
+//! the tunnel listener cancels the shared shutdown token, which takes
+//! the whole gateway down. pingora's own listeners set the option for
+//! the same reason ("this is to preserve the current
+//! `TcpListener::bind()` behavior",
+//! `pingora-core/src/listeners/l4.rs`). The backlog is the other
+//! thing `bind` sets, raised to 1024 (issue #347) — see [`BACKLOG`].
+//!
+//! The UDP socket asks for a large receive and send buffer (issue
+//! #347): the QUIC endpoint is the tunnel's primary transport, and a
+//! socket with the system's default buffer drops packets under
+//! load. A system that refuses the size leaves the socket with what
+//! it grants — the bind still succeeds.
 //!
 //! The management API's listener lives in the `api` crate and sets
 //! the options itself — the API is deliberately independent of the
@@ -50,13 +58,33 @@
 
 use std::net::SocketAddr;
 
+use log::warn;
 use socket2::{Domain, Protocol, Socket, Type};
 
 /// The backlog the gateway's own listeners use.
 ///
-/// The number `mio::net::TcpListener::bind` uses (128) — the value
-/// these listeners had before their socket moved into this module.
-const BACKLOG: i32 = 128;
+/// 1024 (issue #347). The number `mio::net::TcpListener::bind` uses
+/// was 128 — the value these listeners had before their socket moved
+/// into this module. A fleet whose gateway restarted reconnects all at
+/// once — every tun in the fleet opens its connection in the same
+/// second — and the ones that do not fit in the accept queue are
+/// dropped and retried.
+const BACKLOG: i32 = 1024;
+
+/// The size the gateway asks for on its UDP socket's receive and send
+/// buffers (issue #347).
+///
+/// The QUIC endpoint is the tunnel's **primary** transport, and a
+/// QUIC connection in flight drops packets on a socket whose buffer is
+/// the system's default — a few hundred kilobytes. The tunnel is the
+/// path a request's bytes take, and a dropped packet is a
+/// retransmission the client waits for.
+///
+/// The system may refuse the size, or cap it: Linux truncates the
+/// request at `net.core.rmem_max`, which is a few hundred kilobytes
+/// on a default host. That is **not** a failure — the socket keeps
+/// what the system grants, and the gateway says so in a warning.
+const UDP_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
 /// Bind a TCP listener to `addr` with `SO_REUSEPORT` set.
 ///
@@ -103,8 +131,25 @@ fn bind_tcp_with(addr: SocketAddr, reuseport: bool) -> std::io::Result<tokio::ne
 ///
 /// The socket stays **blocking**: quinn takes the raw socket over
 /// and configures it itself (`pangolin_tun::bind_endpoint_with_socket`).
+///
+/// The socket asks for a large receive and send buffer (issue #347) —
+/// see [`UDP_SOCKET_BUFFER`]. A system that refuses the size, or caps
+/// it, leaves the socket with what it grants: the warning says so and
+/// the bind still succeeds.
 pub fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let socket = socket(addr, Type::DGRAM, Protocol::UDP, true)?;
+    if let Err(e) = socket.set_recv_buffer_size(UDP_SOCKET_BUFFER) {
+        warn!(
+            "the UDP socket on {addr} keeps the system's receive buffer ({e}) \
+             — the QUIC endpoint may drop packets under load"
+        );
+    }
+    if let Err(e) = socket.set_send_buffer_size(UDP_SOCKET_BUFFER) {
+        warn!(
+            "the UDP socket on {addr} keeps the system's send buffer ({e}) \
+             — the QUIC endpoint may drop packets under load"
+        );
+    }
     socket.bind(&addr.into())?;
     Ok(socket.into())
 }

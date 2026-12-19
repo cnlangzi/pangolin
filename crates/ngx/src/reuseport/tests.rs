@@ -1,4 +1,5 @@
 use super::*;
+use socket2::SockRef;
 
 /// The loopback address on `port`.
 fn loopback(port: u16) -> SocketAddr {
@@ -156,4 +157,91 @@ async fn the_admin_listener_binds_over_a_time_wait_socket() {
 
     bind_tcp_without_reuseport(loopback(port))
         .expect("the admin listener binds over the TIME_WAIT socket");
+}
+
+/// The UDP socket asks for a larger buffer (issue #347).
+///
+/// The QUIC endpoint is the tunnel's **primary** transport, and the
+/// system's default buffer is a few hundred kilobytes — a QUIC
+/// connection in flight drops packets on a buffer that small, and a
+/// dropped packet is a retransmission the client waits for.
+///
+/// The system may refuse the size or cap it — Linux truncates the
+/// request at `net.core.rmem_max`, which is a few hundred kilobytes
+/// on a default host — so the test compares the socket's buffer with
+/// what a socket that asks for the **same** size gets. That is the
+/// system's answer, and it is the most a gateway can get; a socket
+/// that never asked would sit at the default and fail this.
+#[tokio::test]
+async fn bind_udp_requests_larger_socket_buffers() {
+    let socket = bind_udp(loopback(0)).expect("the socket binds");
+    let socket = SockRef::from(&socket);
+
+    let granted = socket.recv_buffer_size().expect("read SO_RCVBUF");
+    let allowed = granted_buffer_size(UDP_SOCKET_BUFFER);
+    assert!(
+        granted >= allowed,
+        "the socket got {granted} bytes of receive buffer; the system grants \
+         {allowed} for the same request"
+    );
+
+    let granted = socket.send_buffer_size().expect("read SO_SNDBUF");
+    let allowed = granted_send_buffer_size(UDP_SOCKET_BUFFER);
+    assert!(
+        granted >= allowed,
+        "the socket got {granted} bytes of send buffer; the system grants \
+         {allowed} for the same request"
+    );
+}
+
+/// The listener's backlog is 1024 (issue #347).
+///
+/// A fleet whose gateway restarted reconnects all at once — every tun
+/// in the fleet opens its connection in the same second — and the
+/// connections that do not fit in the accept queue are dropped and
+/// retried. 128 was enough for a handful of tun clients and not for a
+/// fleet.
+///
+/// The kernel caps the backlog at its own `somaxconn`, so the value
+/// the gateway asks for is the part it owns; the socket has to be
+/// **listening** for it to count at all.
+#[tokio::test]
+async fn the_listener_backlog_is_1024() {
+    assert_eq!(
+        BACKLOG, 1024,
+        "the gateway's listeners ask for a backlog of 1024"
+    );
+
+    // The socket is listening: it accepts a connection. The backlog
+    // only counts for a socket that is.
+    let listener = bind_tcp(loopback(0)).expect("the listener binds");
+    let addr = listener.local_addr().expect("the address");
+    let client = std::net::TcpStream::connect(addr).expect("connect");
+    let (accepted, _) = listener.accept().await.expect("the listener accepts");
+    drop(accepted);
+    drop(client);
+}
+
+/// What the system grants a socket that asks for `size` bytes of
+/// receive buffer.
+///
+/// A system that refuses the size outright grants `0`: the gateway's
+/// socket keeps the default then, and the warning says so.
+fn granted_buffer_size(size: usize) -> usize {
+    let probe =
+        Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).expect("a probe socket");
+    if probe.set_recv_buffer_size(size).is_err() {
+        return 0;
+    }
+    probe.recv_buffer_size().unwrap_or(0)
+}
+
+/// The same for the send buffer.
+fn granted_send_buffer_size(size: usize) -> usize {
+    let probe =
+        Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).expect("a probe socket");
+    if probe.set_send_buffer_size(size).is_err() {
+        return 0;
+    }
+    probe.send_buffer_size().unwrap_or(0)
 }
