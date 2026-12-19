@@ -196,47 +196,104 @@ fn group_key_separates_tuns_and_schemes() {
     assert_ne!(base, tunnel_group_key("office", "10.0.0.1", 9001, false));
 }
 
-/// The loopback pair is connected: a byte written to one end
+/// The socket pair is connected: a byte written to one end
 /// arrives at the other.
 #[tokio::test]
-async fn loopback_pair_is_connected() {
-    let (mut a, mut b) = mint_loopback_pair().await.unwrap();
+async fn socket_pair_is_connected() {
+    let (mut a, mut b) = mint_socket_pair().unwrap();
     a.write_all(b"hello").await.unwrap();
     let mut buf = [0u8; 5];
     b.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"hello");
 }
 
-/// Both ends of the loopback pair have Nagle disabled (issue #347).
+/// The pair takes no port.
 ///
-/// The gateway writes a request's header and its body as two
-/// separate writes, and the bridge relays the backend's header and
-/// body the same way; with Nagle on, the second write waits for the
-/// peer's acknowledgement of the first, and the peer's delayed
-/// acknowledgement waits for it — so a small request can sit there
-/// for the length of the delayed-ACK timeout.
+/// The regression this pins (issue #348): the pair used to be a
+/// loopback TCP pair, so every tunnel connection took an ephemeral
+/// port on 127.0.0.1 and left the socket in `TIME_WAIT` for a minute
+/// after it closed. A backend that answers with `Connection: close`,
+/// or a client that reconnects in a tight loop, burned one port per
+/// connection until the loopback ran out of them and every new
+/// tunnel connection failed.
+#[cfg(unix)]
 #[tokio::test]
-async fn tunnel_loopback_pair_sets_nodelay() {
-    let (client, server) = mint_loopback_pair().await.unwrap();
+async fn the_socket_pair_takes_no_port() {
+    let (a, b) = mint_socket_pair().unwrap();
+
+    // An `AF_UNIX` socket pair is **unnamed**: neither end is bound
+    // to a path, so there is no address to report at all — and no
+    // port for the loopback to run out of.
     assert!(
-        client.nodelay().expect("read TCP_NODELAY"),
-        "the end pingora writes into must have Nagle off"
+        a.local_addr()
+            .expect("the local address is readable")
+            .is_unnamed(),
+        "the socket must not be bound to anything"
     );
     assert!(
-        server.nodelay().expect("read TCP_NODELAY"),
-        "the end the bridge writes into must have Nagle off"
+        b.local_addr()
+            .expect("the local address is readable")
+            .is_unnamed(),
+        "the socket must not be bound to anything"
+    );
+    // The peer of an unnamed socket is unnamed too.
+    assert!(
+        a.peer_addr()
+            .expect("the peer address is readable")
+            .is_unnamed(),
+        "the socket must have no peer address"
+    );
+}
+
+/// pingora's connection pool reuses a pooled connection only when
+/// the pooled socket's file descriptor still belongs to the peer
+/// (`Peer::matches_fd` → `getpeername` on the fd).
+///
+/// The tunnel peer's address is `0.0.0.0` — a source address, never
+/// a destination — and pingora skips the address comparison for it,
+/// so the check succeeds as soon as `getpeername` answers at all.
+/// For an **unnamed** `AF_UNIX` socket it does: the kernel answers
+/// with a `sockaddr_un` whose path is empty.
+///
+/// The regression this pins (issue #348): the pair changed from a
+/// loopback TCP pair to a `socketpair(AF_UNIX)`. A socket whose peer
+/// address cannot be decoded would make the check fail, the pool
+/// would never hit, and every request would open a fresh tunnel
+/// connection — worse than the port exhaustion the change was meant
+/// to remove.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_connection_pool_reuses_the_socket_pair() {
+    use pingora::prelude::HttpPeer;
+    use pingora::protocols::UniqueID;
+    use pingora::upstreams::peer::Peer;
+
+    // The peer the gateway builds for a tunnel backend: the numeric
+    // `0.0.0.0` address and the backend's port.
+    let peer = HttpPeer::new(
+        std::net::SocketAddr::from(([0, 0, 0, 0], 8443)),
+        false,
+        "backend.example".to_string(),
+    );
+    let (socket, _bridge) = mint_socket_pair().unwrap();
+    let stream = Stream::from(socket);
+
+    assert!(
+        peer.matches_fd(stream.id()),
+        "pingora must accept the socket pair's fd as reusable — \
+         otherwise the pool never hits and every request opens its own tunnel connection"
     );
 }
 
 /// Two concurrent requests must not be able to take each other's
-/// accepted socket.
+/// socket.
 ///
-/// The connect and the accept are two independent awaits against
-/// one shared listener, and `connect` parks the task while it
-/// waits — so the accept order need not match the connect order.
-/// When they crossed, one request's bytes would travel into
-/// another request's tunnel stream: a cross-request (and
-/// cross-tenant) data leak.
+/// The pair is minted per connection, and that is the point: a
+/// **shared** endpoint lets the accept order differ from the connect
+/// order — `connect` parks the task while it waits — so a request
+/// can end up with another request's socket. When they crossed, one
+/// request's bytes would travel into another request's tunnel
+/// stream: a cross-request (and cross-tenant) data leak.
 ///
 /// The test mints several pairs at once and checks that each pair
 /// is connected **to itself**: the marker one end writes has to
@@ -246,7 +303,7 @@ async fn concurrent_pairs_are_not_crossed() {
     let mut tasks = Vec::new();
     for marker in 0u8..8 {
         tasks.push(tokio::spawn(async move {
-            let (mut client, mut server) = mint_loopback_pair().await.unwrap();
+            let (mut client, mut server) = mint_socket_pair().unwrap();
             client.write_all(&[marker]).await.unwrap();
             let mut buf = [0u8; 1];
             server.read_exact(&mut buf).await.unwrap();
@@ -268,7 +325,7 @@ async fn bridge_carries_bytes_in_both_directions() {
     let (_dir, app) = test_app().await;
     let (tunnel_side, mut peer_side) = tokio::io::duplex(1024);
     let tunnel: TunnelStream = Box::new(tunnel_side);
-    let (mut socket, bridge_end) = mint_loopback_pair().await.unwrap();
+    let (mut socket, bridge_end) = mint_socket_pair().unwrap();
     tokio::spawn(bridge_tunnel_to_socket(
         tunnel,
         bridge_end,
@@ -297,6 +354,87 @@ async fn bridge_carries_bytes_in_both_directions() {
     assert_eq!(&got[..19], b"HTTP/1.1 200 OK\r\n\r\n");
 }
 
+/// The bridge half-closes the socket when the tunnel stream ends.
+///
+/// The half-close is what tells pingora that the response is over: a
+/// **close-delimited** response carries no length, so the end of the
+/// socket is the end of the body. A full close would say the same
+/// thing, but it would also kill the request direction, which may
+/// still have bytes to deliver.
+///
+/// The regression this pins (issue #348): the socket the bridge
+/// writes into changed from a loopback TCP pair to a
+/// `socketpair(AF_UNIX)`, and the two have to carry the same signal.
+/// `shutdown(SHUT_WR)` on an `AF_UNIX` socket does produce the
+/// end-of-file the peer reads — but only because the bridge asks for
+/// a half-close; a plain close would end the request direction too.
+#[tokio::test]
+async fn the_bridge_half_closes_the_socket_when_the_tunnel_ends() {
+    let (_dir, app) = test_app().await;
+    let (tunnel_side, mut peer_side) = tokio::io::duplex(1024);
+    let tunnel: TunnelStream = Box::new(tunnel_side);
+    let (mut socket, bridge_end) = mint_socket_pair().unwrap();
+    tokio::spawn(bridge_tunnel_to_socket(
+        tunnel,
+        bridge_end,
+        bridge_context(app),
+    ));
+
+    // The tun answers and ends its stream.
+    peer_side
+        .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+        .await
+        .unwrap();
+    drop(peer_side);
+
+    // pingora must see the end of the response. The timeout is the
+    // guard: a socket that is never half-closed would hang here
+    // rather than fail.
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        socket.read_to_end(&mut response),
+    )
+    .await
+    .expect("the bridge must half-close the socket when the tunnel ends")
+    .unwrap();
+    assert_eq!(response, b"HTTP/1.1 200 OK\r\n\r\n");
+}
+
+/// The bridge half-closes the tunnel stream when pingora closes its
+/// side of the socket.
+///
+/// The tun reads the end-of-file on its stream and knows the request
+/// is over — it can then shut the backend socket's write side down
+/// and keep reading, so a response that only arrives after the
+/// request is complete still reaches the client.
+#[tokio::test]
+async fn the_bridge_half_closes_the_tunnel_when_pingora_closes_its_side() {
+    let (_dir, app) = test_app().await;
+    let (tunnel_side, mut peer_side) = tokio::io::duplex(1024);
+    let tunnel: TunnelStream = Box::new(tunnel_side);
+    let (mut socket, bridge_end) = mint_socket_pair().unwrap();
+    tokio::spawn(bridge_tunnel_to_socket(
+        tunnel,
+        bridge_end,
+        bridge_context(app),
+    ));
+
+    // pingora closes its side: the request is over.
+    socket.shutdown().await.unwrap();
+
+    // The tun must see the end of the request.
+    let mut buf = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        peer_side.read_to_end(&mut buf),
+    )
+    .await
+    .expect("the bridge must half-close the tunnel stream")
+    .unwrap();
+    assert!(buf.is_empty(), "the tun must not receive any request bytes");
+}
+
 /// A tunnel stream that dies under the request leaves a trace in
 /// the tun log — a **tun-level** row, with no request fields
 /// (issue #293).
@@ -309,7 +447,7 @@ async fn bridge_carries_bytes_in_both_directions() {
 async fn a_broken_tunnel_stream_leaves_a_tun_level_row() {
     let (_dir, app) = test_app().await;
     let tunnel: TunnelStream = Box::new(BrokenStream);
-    let (socket, bridge_end) = mint_loopback_pair().await.unwrap();
+    let (socket, bridge_end) = mint_socket_pair().unwrap();
     // The peer end is closed, so the request direction ends at
     // once — the response direction is the one that fails.
     drop(socket);

@@ -122,9 +122,9 @@ product or implement `Last-Event-ID` in their own backend.
 The teardown on the tunnelled path runs from the gateway outwards:
 
 1. pingora drops the upstream connection when the client goes away.
-   That upstream connection is the loopback socket the tunnel stream
-   is bridged onto (`crates/ngx/src/tunnel/connector.rs`), so the
-   bridge sees the end of file.
+   That upstream connection is the socket the tunnel stream is
+   bridged onto (`crates/ngx/src/tunnel/connector.rs`), so the bridge
+   sees the end of file.
 2. The bridge shuts the tunnel stream's write half down and then
    drops it. The tun reads an **end-of-file** on that stream: the
    request direction is over.

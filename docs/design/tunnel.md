@@ -727,25 +727,111 @@ entry is never evicted, so re-pointing a site leaves the old entry
 behind — a handful of strings each, which is why no invalidation
 logic earns its keep.
 
-### Why the tunnel stream is bridged onto a loopback socket
+### Why the tunnel stream is bridged onto a socket pair
 
 pingora identifies a connection by its **file descriptor**
 (`Stream::id()` → `getpeername`). A tunnel stream has none — it is a
 yamux stream inside a WebSocket, or a QUIC bidirectional stream. The
-connector therefore bridges the tunnel stream onto a loopback socket
-pair and hands pingora the socket end. That buys the whole socket
+connector therefore bridges the tunnel stream onto a **socket pair**
+and hands pingora the socket end. That buys the whole socket
 machinery: the fd check, the keep-alive handling and the connection
 pool behave exactly as they do for a TCP backend.
 
-Both ends of the pair have **Nagle disabled** (`TCP_NODELAY`), and so
-does the gateway's end of the TCP connection the tun opens. The
-gateway writes a request's header and its body as two separate
-writes, and the bridge relays the backend's header and body the same
-way; with Nagle on, the second write waits for the peer's
-acknowledgement of the first, and the peer's delayed acknowledgement
-waits for it — so a small request can sit there for the length of the
-delayed-ACK timeout. The tunnel's own connection has the same shape:
-the tun writes the upgrade request and the tunnel's bytes after it.
+The pair is a `socketpair(AF_UNIX)` (issue #348). It used to be a
+loopback TCP pair — a fresh listener, a `connect`, an `accept` — and
+that cost a **temporary port** on 127.0.0.1 per tunnel connection and
+left the socket in `TIME_WAIT` for a minute after it closed. The
+gateway keeps up to `min(workers × 256, 4096)` idle upstream
+connections, and a backend that answers with `Connection: close` — or
+a client that reconnects in a tight loop — therefore burned one
+ephemeral port per request until 127.0.0.1 ran out of them. After
+that every new tunnel connection failed with `Cannot assign
+requested address` and the tunnel was unusable, with a single line in
+the log to say so. An `AF_UNIX` pair has no port, no TCP state
+machine and no `TIME_WAIT`, so the exhaustion cannot happen.
+
+The pair is still **one pair per connection**, and it has to be: the
+two ends belong to each other and to nothing else, so a request's
+bytes cannot travel into another request's tunnel stream. A single
+shared listener with a `connect` and an `accept` would be a
+cross-request data leak — the accept order need not match the connect
+order, because `connect` parks the task while it waits.
+
+#### What the socket pair has to satisfy
+
+- **The fd check has to hit.** pingora reuses a pooled connection
+  only when the pooled socket's fd still belongs to the peer:
+  `Peer::matches_fd` → `InetSocketAddr::check_fd_match` →
+  `getpeername` on the fd. The tunnel peer's address is `0.0.0.0` — a
+  source address, never a destination — and `check_fd_match` returns
+  `true` for it as soon as `getpeername` succeeds; the address
+  comparison is skipped. For an **unnamed** `AF_UNIX` socket
+  `getpeername` does succeed: the kernel answers with a `sockaddr_un`
+  whose path is empty, and nix decodes that into a `SockaddrStorage`
+  without an error. The pool therefore hits, exactly as it did with
+  the TCP pair.
+  (`the_connection_pool_reuses_the_socket_pair` in
+  `crates/ngx/src/tunnel/connector/tests.rs` pins it, and
+  `real_e2e_tunnel_reuses_the_pooled_connection` in
+  `tests/src/real_e2e.rs` shows it end to end — two requests, one
+  backend connection.)
+- **The half-close has to survive.** A close-delimited response
+  carries no length, so the end of the socket is the end of the
+  body — the bridge half-closes the socket when the tunnel stream
+  ends. `shutdown(SHUT_WR)` on an `AF_UNIX` socket produces the
+  end-of-file the peer reads, on Linux as it does on a TCP socket.
+  (`the_bridge_half_closes_the_socket_when_the_tunnel_ends` pins
+  it.)
+- **TLS over the pair has to work.** The handshake runs on pingora's
+  `Stream`, and the `SSL` layer reads and writes that stream without
+  asking what it is underneath. pingora's `Stream` has a Unix variant
+  (`RawStream::Unix`), so an `AF_UNIX` pair takes the same code path
+  a TCP backend takes, with the socket underneath swapped.
+- **The upstream address the operator sees does not change.** The
+  tunnel peer's address was already the placeholder `0.0.0.0` — the
+  backend's host is resolved by the tun, not by the gateway — and
+  pingora never takes an address off the socket itself. What names
+  the backend is the gateway's own records: the access log's
+  `backend=tun:<name>` and the tun log's `target=<host>:<port>` rows
+  (see [`tun-log.md`](tun-log.md)).
+
+  One address the socket no longer has is its own **local** one: an
+  unnamed `AF_UNIX` socket has nothing to report, where the loopback
+  pair reported `127.0.0.1:<port>`. Nothing reads it today — the
+  gateway records the tun and the target, and pingora's TCP-only
+  probes (`tcp_info`, the socket buffer sizes) are not on this path —
+  but a future field that wants the upstream socket's own address
+  would find it empty.
+- **The gateway is Unix-only, so the pair is `AF_UNIX` everywhere it
+  runs.** tokio's `UnixStream` is Unix-only, and so is pingora's
+  `RawStream::Unix` — but the question does not arise: `crates/ngx`
+  does not build for a non-Unix target at all (`docs/release.md`:
+  "There is no Windows `ngx` … a Windows ngx is a porting project, not
+  a build target"), and `crates/ngx/src/reload.rs` uses the Unix
+  process API unguarded. A port would carry the pair with it.
+- **pingora's upstream machinery has no TCP-only assumption on this
+  path.** The connector returns the socket through
+  `PeerOptions::custom_l4`, so pingora's own dialer — the one that
+  sets `SO_KEEPALIVE`, `TCP_NODELAY` and the keep-alive pool — never
+  runs for a tunnel connection. The socket options that matter for a
+  tunnel connection are the ones issue #337 set on the **tunnel's**
+  transport. The two places that look at the socket itself —
+  `check_fd_match` and the socket-status probe in `Stream`'s drop —
+  both have a Unix branch.
+
+### Nagle on the tunnel's own connection
+
+The bridge's socket has no Nagle to disable: an `AF_UNIX` socket has
+neither the algorithm nor the delayed acknowledgement, so the
+gateway's two writes — a request's header and its body — go out as
+they are made. The loopback pair needed `TCP_NODELAY` on both ends
+for exactly that reason (issue #347), and the option went with the
+TCP pair.
+
+The tunnel's **own** connection still has Nagle disabled on the
+gateway's end: the tun writes the upgrade request and the tunnel's
+bytes after it, and the second write would otherwise wait for the
+first one's acknowledgement.
 
 The tun's **own** end of that connection still has Nagle on: the
 `tun` crate turns the option off on the tun's connection to the
@@ -757,10 +843,10 @@ the published `pangolin-tun` crate, not in the gateway.
 ### The bridge is a userspace copy
 
 The bridge copies the tunnel's bytes: it reads them out of the tunnel
-stream and writes them into the loopback socket pingora talks to.
-That is a **copy in userspace**, and it is the price of the fd-based
-connection machinery above — the bytes travel through the gateway's
-memory instead of straight from the tunnel to the socket.
+stream and writes them into the socket pingora talks to. That is a
+**copy in userspace**, and it is the price of the fd-based connection
+machinery above — the bytes travel through the gateway's memory
+instead of straight from the tunnel to the socket.
 
 The copy buffer is 64 KiB per direction (issue #253). The buffer is
 how much of the copy is in flight, so a bigger buffer means fewer
@@ -856,6 +942,7 @@ and the path is the request's own.
 | Transport choice | Once per session | Switching transports with requests in flight needs a rule for those requests; the tunnel reconnects on its own, so the next session re-decides. |
 | Single instance | One tun process per node — the `(server, name)` pair — per lock directory, enforced with an OS file lock | Two processes for one node fight over the same tunnel, and the gateway's refusal for the second one is a symptom the operator has to read off the gateway. A kernel-held lock releases itself when the holder dies, so a crashed tun cannot block the next start. |
 | Sessions | One tunnel session per gateway entry, all of them in one process | One machine can serve several gateways without a second service unit, and the sessions stay independent — a gateway that is down costs only its own session. The gateway already serves any number of tun clients, so the wire protocol does not change. |
+| The socket the tunnel stream is bridged onto | A `socketpair(AF_UNIX)`, one pair per connection | pingora identifies a connection by its file descriptor, so the tunnel stream needs a socket underneath it. The `AF_UNIX` pair takes no port and leaves no `TIME_WAIT` socket, so a tunnel connection cannot exhaust the loopback's ephemeral ports (issue #348). The gateway is Unix-only, so there is no second implementation to keep in step. |
 
 ## Testing both transports
 
@@ -874,28 +961,16 @@ The end-to-end suite covers, with the real `pangolin-ngx` and
   used to allow, all served (see
   [How many streams a session carries](#how-many-streams-a-session-carries));
 - a burst of concurrent requests over the fallback transport, with no
-  stream broken.
+  stream broken;
+- two requests to the same tunnelled backend over **one** upstream
+  connection — the pool hits, so the tun dials the backend once (see
+  [What the socket pair has to
+  satisfy](#what-the-socket-pair-has-to-satisfy)).
 
 Each test asserts the transport that was actually used, so a tun that
 silently fell back cannot make the QUIC tests pass.
 
 ## Known limitations
-
-### The loopback socket is a TCP socket
-
-The bridge onto the loopback socket buys pingora's file-descriptor
-machinery, and it costs a TCP connection per tunnel stream: two
-sockets, a temporary port on `127.0.0.1`, and the `TIME_WAIT` the
-closed end leaves behind. A gateway whose upstream pool is small
-enough to be rebuilt often runs out of ephemeral ports on the loopback
-interface.
-
-The **shape** of the bridge is what to change: a `socketpair(AF_UNIX)`
-pair, or a pingora L4 `Stream` of the gateway's own, would carry the
-same bytes without a TCP connection and without a port. The tun's wire
-protocol does not change, and neither does the tun — but it is a
-change of the seam rather than a tuning of it, so the tuning (issue
-#347) left it alone.
 
 ### The window between the handshake and the request
 

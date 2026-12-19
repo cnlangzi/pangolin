@@ -29,20 +29,24 @@
 //! operator's own network: a backend that is only reachable from the
 //! tun's side is reachable through the tunnel.
 //!
-//! ## Why a loopback socket
+//! ## Why a socket pair
 //!
 //! The L4 seam hands the connector's return value to the rest of
 //! pingora, which identifies a connection by its **file descriptor**
 //! (`Stream::id()` → `getpeername`). A tunnel stream has no file
 //! descriptor — it is a yamux stream inside a WebSocket, or a QUIC
 //! bidirectional stream. So the tunnel stream is bridged onto a
-//! loopback socket pair and pingora gets the socket end.
+//! socket pair and pingora gets the socket end.
 //!
 //! That buys the whole socket machinery: the fd check, the keep-alive
 //! handling and the connection pool all behave exactly as they do for
 //! a TCP backend, and a pooled tunnel stream can be reused for the
 //! next request to the same backend. It is also why the peer carries
 //! a `group_key` — see [`tunnel_group_key`].
+//!
+//! The pair is a `socketpair(AF_UNIX)` (issue #348): no port, no TCP
+//! state machine and no `TIME_WAIT`, so a tunnel connection cannot
+//! exhaust the loopback's ephemeral ports. See [`mint_socket_pair`].
 
 use std::sync::Arc;
 
@@ -60,7 +64,7 @@ use pingora::connectors::L4Connect;
 use pingora::prelude::*;
 use pingora::protocols::l4::stream::Stream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::UnixStream;
 
 use pangolin_core::tun_log::error_kind;
 use pangolin_core::{TunLogEntry, TunLogKind, WarnOnce};
@@ -292,10 +296,10 @@ impl L4Connect for TunnelConnector {
 
         // Hand pingora a socket it can identify by its file
         // descriptor, and bridge the tunnel stream onto it.
-        let (socket, bridge_end) = mint_loopback_pair().await.map_err(|e| {
+        let (socket, bridge_end) = mint_socket_pair().map_err(|e| {
             tun_error(
                 error_kind::STREAM_OPEN_FAILED,
-                format!("tun {}: loopback socket: {e}", self.tun_name),
+                format!("tun {}: socket pair: {e}", self.tun_name),
             )
         })?;
         // Hand the bridge what it needs to write a tun-level row when
@@ -374,10 +378,10 @@ pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// The size of the buffer the tunnel bridge copies the bytes with.
 ///
 /// The bridge is a **userspace** copy: the tunnel's bytes are read
-/// out of the tunnel stream and written into the loopback socket
-/// pingora talks to. The buffer is how much of that copy is in
-/// flight, so a bigger buffer means fewer read/write pairs per
-/// kilobyte (issue #253).
+/// out of the tunnel stream and written into the socket pingora
+/// talks to. The buffer is how much of that copy is in flight, so a
+/// bigger buffer means fewer read/write pairs per kilobyte
+/// (issue #253).
 ///
 /// It is a constant rather than a configuration key on purpose: the
 /// configuration keys are a published contract, and a buffer size is
@@ -496,42 +500,43 @@ pub fn tunnel_group_key(tun_name: &str, host: &str, port: u16, tls: bool) -> u64
 }
 
 // ---------------------------------------------------------------------------
-// The loopback socket
+// The socket pair
 // ---------------------------------------------------------------------------
 
-/// Mint a connected pair of loopback sockets.
+/// Mint a connected pair of sockets.
 ///
 /// The two ends are interchangeable: one goes to pingora, the other
 /// carries the tunnel stream.
 ///
-/// **Each pair gets its own listener.** The obvious implementation —
-/// one shared listener, then `connect` and `accept` as two independent
-/// awaits — is a cross-request data leak: `connect` parks the task
-/// while it waits, so with two concurrent requests the accept order
-/// need not match the connect order and a request can end up with
-/// *another* request's accepted socket. One request's bytes would
-/// then travel into another request's tunnel stream.
+/// **Each connection gets its own pair.** A shared endpoint is a
+/// cross-request data leak: one shared listener with a `connect` and
+/// an `accept` as two independent awaits lets the accept order
+/// differ from the connect order — `connect` parks the task while it
+/// waits — so a request can end up with *another* request's socket,
+/// and one request's bytes would travel into another request's tunnel
+/// stream. A `socketpair` cannot be shared that way: its two ends
+/// belong to each other and to nothing else.
 ///
-/// A fresh listener has room for exactly one pending connection, so
-/// the accept is guaranteed to be the one we just made. The listener
-/// is dropped as soon as the pair is minted.
+/// The pair is a `socketpair(AF_UNIX)` (issue #348): no port is
+/// taken, no TCP state machine runs, and nothing is left in
+/// `TIME_WAIT` when the connection closes. The loopback's ephemeral
+/// ports are a finite resource — a backend that answers with
+/// `Connection: close`, or a client that reconnects in a tight loop,
+/// used to burn one per tunnel connection until `connect` failed with
+/// `Cannot assign requested address` and the tunnel stopped working
+/// altogether.
 ///
-/// **Nagle is off on both ends** (issue #347). The gateway writes a
-/// request's header and its body as two separate writes, and the
-/// bridge relays the backend's header and body the same way; with
-/// Nagle on, the second write waits for the peer's acknowledgement
-/// of the first, and the peer's delayed acknowledgement waits for it
-/// — so a small request can sit there for the length of the
-/// delayed-ACK timeout.
-async fn mint_loopback_pair() -> std::io::Result<(TcpStream, TcpStream)> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let client = TcpStream::connect(addr).await?;
-    let (server, _) = listener.accept().await?;
-    drop(listener);
-    client.set_nodelay(true)?;
-    server.set_nodelay(true)?;
-    Ok((client, server))
+/// **Nagle has nothing to disable here** (issue #347). The loopback
+/// pair needed `TCP_NODELAY` on both ends: the gateway writes a
+/// request's header and its body as two separate writes, and with
+/// Nagle on the second one waits for the first one's acknowledgement.
+/// An `AF_UNIX` socket has neither the Nagle algorithm nor the
+/// delayed acknowledgement, so the writes go out as they are made.
+///
+/// The gateway is Unix-only (see `docs/release.md`), so there is no
+/// second implementation to keep in step.
+fn mint_socket_pair() -> std::io::Result<(UnixStream, UnixStream)> {
+    UnixStream::pair()
 }
 
 /// What the bridge needs to write a tun-level row when the stream
@@ -550,8 +555,7 @@ struct BridgeContext {
     transport: String,
 }
 
-/// Bridge the tunnel stream onto the loopback socket pingora writes
-/// into.
+/// Bridge the tunnel stream onto the socket pingora writes into.
 ///
 /// The two directions are independent: the request bytes flow from
 /// pingora to the tun, the response bytes flow back. Both run
@@ -562,7 +566,7 @@ struct BridgeContext {
 /// When pingora closes its side of the socket, the tunnel stream is
 /// finished with: dropping it resets the yamux/QUIC stream, which
 /// makes the tun close its backend connection.
-async fn bridge_tunnel_to_socket(tunnel: TunnelStream, socket: TcpStream, ctx: BridgeContext) {
+async fn bridge_tunnel_to_socket(tunnel: TunnelStream, socket: UnixStream, ctx: BridgeContext) {
     let (tunnel_read, tunnel_write) = tokio::io::split(tunnel);
     let (socket_read, socket_write) = tokio::io::split(socket);
 
