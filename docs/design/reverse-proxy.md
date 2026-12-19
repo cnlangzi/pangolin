@@ -398,10 +398,14 @@ which honours a cgroup CPU quota), and a configured value above 1024
 is refused: the key was ignored before issue #325, so an old
 configuration can carry a number that was never meant to be a thread
 count. The count is per **service**, and the gateway has exactly one
-pingora service, so it is the gateway's total. The host runtime adds
-its own two threads (the ACME service, the tunnel listeners, the
-admin UI) on top of them; see `crates/ngx/src/runtime.rs`. The
-startup log prints the effective numbers:
+pingora service, so it is the gateway's forwarding total. The host
+runtime adds its own two threads (the ACME service, the admin UI, the
+outbound dashboard channel) on top of them, and the **tunnel runtime**
+adds the worker count's threads again — the tunnel's accept loop and
+the QUIC endpoint run on a runtime of their own (issue #347, see
+[`tunnel.md`](tunnel.md#the-tunnels-runtime)); see
+`crates/ngx/src/runtime.rs`. The startup log prints the effective
+numbers:
 
 ```text
 pingora: workers=4, listener_tasks_per_fd=4, upstream_keepalive_pool=1024 (256 per thread)

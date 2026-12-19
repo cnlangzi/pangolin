@@ -8,13 +8,19 @@
 //!    drives:
 //!      - OS signal handlers (cancel a shared `CancellationToken`).
 //!      - `AcmeService`  — periodic cert renewal + initial scan.
-//!      - `TunnelService` — WebSocket listener for tun nodes.
-//! 3. pingora is built and run on a dedicated `std::thread`.
+//!      - `AdminService` — the admin UI's own listener.
+//!      - the outbound dashboard channel.
+//! 3. A second tokio runtime ("tunnel") carries the tunnel's services
+//!    — the WebSocket accept loop and the QUIC endpoint — with the
+//!    worker count's threads (issue #347). The tunnel's traffic is
+//!    what a request waits for, so it does not share the host
+//!    runtime's two threads with the admin UI.
+//! 4. pingora is built and run on a dedicated `std::thread`.
 //!    pingora cannot live on the host runtime because it owns its
 //!    own tokio runtime. Its shutdown is driven by the same
 //!    `CancellationToken` via `TokenShutdownSignalWatch`, so a single
 //!    SIGINT/SIGTERM stops the whole process.
-//! 4. After shutdown, host services drain, the host runtime
+//! 5. After shutdown, host services drain, the host runtime
 //!    finishes, the pingora thread is joined, and `main` returns.
 //!
 //! ## The two roles (issue #234)
@@ -300,6 +306,26 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
     // come up.
     let ready_budget = Duration::from_secs(config.reload.ready_timeout_secs);
 
+    // ---- The tunnel's own runtime (issue #347) -------------------------
+    // The tunnel's accept loop and the QUIC endpoint do not share the
+    // host runtime's two threads with the admin UI, the ACME service
+    // and the dashboard channel: the tunnel's traffic is what a
+    // request waits for, and it must not queue behind a page render.
+    //
+    // The thread count follows pingora's worker count, so the operator
+    // sizes the thread budget **once** — there is no new configuration
+    // key. See `docs/design/tunnel.md`.
+    //
+    // The plan is derived **before** the pingora thread starts: a
+    // configuration the plan refuses has to fail the generation, not
+    // leave a pingora thread behind.
+    let tunnel_threads = crate::server_conf::worker_plan(&config)?.threads;
+    log::info!("tunnel: the tunnel runtime carries {tunnel_threads} thread(s)");
+    let tunnel_runtime = runtime::build_tunnel_runtime(tunnel_threads);
+    // The handle is what the services are spawned on; the runtime
+    // itself stays alive until the generation is done with it.
+    let tunnel_handle = tunnel_runtime.handle().clone();
+
     // ---- Spawn pingora on its own std::thread ---------------------------
     // pingora runs `server.run(args)`, which observes our
     // `CancellationToken` via `TokenShutdownSignalWatch` for graceful
@@ -401,9 +427,6 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
         };
         let services: Vec<Box<dyn runtime::Service>> = vec![
             Box::new(acme::AcmeService::new(acme_for_service)),
-            Box::new(tunnel::TunnelService::new(tunnel_addr)),
-            // The QUIC tunnel endpoint — the primary transport.
-            quic_service,
             // Issue #122: keep the providers' published source-IP
             // ranges fresh — the origin guard compares the TCP peer
             // against them.
@@ -433,6 +456,17 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
             )),
         ];
 
+        // The tunnel's services run on the tunnel runtime (issue
+        // #347). Their join handles go into the same list as the
+        // host runtime's: the drain awaits them across the runtime
+        // boundary, and the order it relies on — the accept loops
+        // stop before the sessions are closed — still holds.
+        let tunnel_services: Vec<Box<dyn runtime::Service>> = vec![
+            Box::new(tunnel::TunnelService::new(tunnel_addr)),
+            // The QUIC tunnel endpoint — the primary transport.
+            quic_service,
+        ];
+
         // `ServiceContext` takes ownership of the `App`; keep a
         // clone so we can still drive the bot-log writer's graceful
         // shutdown after `drain_services` returns.
@@ -457,9 +491,12 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
         // safe either way.
         app_for_shutdown.start_referer_writer();
 
-        let mut handles = Vec::with_capacity(services.len());
+        let mut handles = Vec::with_capacity(services.len() + tunnel_services.len());
         for svc in services.into_iter() {
             handles.push(runtime::spawn_service(svc, ctx.clone()));
+        }
+        for svc in tunnel_services.into_iter() {
+            handles.push(runtime::spawn_service_on(&tunnel_handle, svc, ctx.clone()));
         }
 
         // The readiness handshake (issue #234). The incoming
@@ -539,6 +576,22 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
         quick_outside.store(true, Ordering::Release);
         shutdown_outside.cancel();
     }
+
+    // ---- The tunnel runtime goes with the host runtime -----------------
+    // The drain awaited the tunnel services' join handles, so their
+    // accept loops have stopped; the runtime has nothing left to do
+    // but hold its threads. Dropping it here takes those threads down
+    // before the pingora thread is joined — the generation is on its
+    // way out.
+    //
+    // On the **failure** path — the readiness handshake gave up, so
+    // the drain never ran — the tunnel services are still running
+    // when the runtime goes. Dropping it aborts them: the accept
+    // loop's listener and the QUIC endpoint's UDP socket are dropped
+    // with the tasks that own them, so nothing is left in the
+    // `SO_REUSEPORT` group behind the generation's back. The tun
+    // retries against the next generation.
+    drop(tunnel_runtime);
 
     // ---- Wait for pingora to finish ------------------------------------
     // The join carries two failures: a panic (the outer error) and a
@@ -670,6 +723,7 @@ fn start_pingora(
         app: app.clone(),
         resolver,
         cache,
+        tunnel_connectors: crate::tunnel::connector::TunnelConnectorCache::new(),
     };
 
     // The socket options every listener of the gateway shares.

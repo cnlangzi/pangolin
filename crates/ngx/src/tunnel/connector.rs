@@ -47,6 +47,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::BytesMut;
+use dashmap::DashMap;
 use log::{debug, warn};
 // The `pingora` crate re-exports `pingora-core` (`pub use
 // pingora_core::*`), so `pingora::…` and `pingora_core::…` name the
@@ -94,13 +96,138 @@ impl std::fmt::Debug for TunnelConnector {
 
 impl TunnelConnector {
     /// Build a connector for one (tun, backend) pair.
-    pub fn new(app: Arc<App>, tun_name: &str, host: &str, port: u16) -> Self {
+    ///
+    /// **Private on purpose**: a connector is built by
+    /// [`TunnelConnectorCache`] and nowhere else — a caller that made
+    /// one per request would reintroduce the allocation the cache
+    /// removes.
+    fn new(app: Arc<App>, tun_name: &str, host: &str, port: u16) -> Self {
         Self {
             app,
             tun_name: tun_name.to_string(),
             host: host.to_string(),
             port,
         }
+    }
+}
+
+/// The cache of tunnel connectors, keyed by the backend's identity
+/// (issue #347).
+///
+/// The connector of a tun backend never changes — it holds the tun's
+/// **name**, not a session, and the active session is looked up when
+/// the connector **connects**. So one connector per
+/// `(tun, host, port, scheme)` serves every request for that backend,
+/// and the cache needs **no** invalidation logic: a tun that goes
+/// offline and comes back is picked up by the next connect, because
+/// the connect is where the session is looked up.
+///
+/// The cache is **not** keyed by the session, and that is deliberate:
+/// an active session can be replaced by something outside the
+/// gateway's tunnel code — an operator sets a node to *Active* in the
+/// admin UI — so a cache that invalidated on a session change would
+/// have to reconcile with the registry on every request to notice it,
+/// and would still have a window in which the reconciliation is late.
+/// The cache holds the four fields of the backend's identity and an
+/// immutable connector: nothing the database owns, and no session
+/// handle.
+///
+/// The cache belongs to the proxy (`AppProxy`) and dies with the
+/// generation, so a backend that is re-pointed gets a fresh connector
+/// with the next generation.
+///
+/// Its **size** is bounded by the operator's configuration, not by
+/// the traffic: the four fields come from the site's backend in the
+/// routing index, never from the request's `Host`, so a client cannot
+/// make the cache grow. Within a generation an entry is never
+/// evicted, so re-pointing a site leaves the old one behind — a
+/// handful of strings each, which is why no invalidation logic earns
+/// its keep.
+#[derive(Default)]
+pub struct TunnelConnectorCache {
+    /// The connectors, bucketed by the peer group key.
+    ///
+    /// The bucket is the group key the peer computes anyway — see
+    /// [`tunnel_group_key`] — and the bucket is compared entry by
+    /// entry against the four-tuple, so a hash collision cannot hand a
+    /// request another backend's connector.
+    buckets: DashMap<u64, Vec<CachedConnector>>,
+}
+
+/// One cached connector and the backend it belongs to.
+struct CachedConnector {
+    tun_name: String,
+    host: String,
+    port: u16,
+    tls: bool,
+    connector: Arc<dyn L4Connect + Send + Sync>,
+}
+
+impl CachedConnector {
+    /// Whether this entry is the connector for the given backend.
+    ///
+    /// The comparison is the **whole** four-tuple: the bucket is
+    /// found by a hash, and a hash collision must not hand a request
+    /// another backend's connector.
+    fn is(&self, tun_name: &str, host: &str, port: u16, tls: bool) -> bool {
+        self.tun_name == tun_name && self.host == host && self.port == port && self.tls == tls
+    }
+}
+
+impl TunnelConnectorCache {
+    /// An empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The connector for one backend — the cached one if the cache
+    /// holds it, a fresh one otherwise.
+    ///
+    /// `key` is the backend's group key (see [`tunnel_group_key`]):
+    /// the caller computes it for the peer anyway, so the lookup
+    /// costs no extra hashing.
+    ///
+    /// The lookup allocates nothing: the bucket is found by the key
+    /// and compared against the four-tuple, and the cached connector
+    /// is an `Arc` clone.
+    pub fn connector(
+        &self,
+        app: &Arc<App>,
+        tun_name: &str,
+        host: &str,
+        port: u16,
+        tls: bool,
+        key: u64,
+    ) -> Arc<dyn L4Connect + Send + Sync> {
+        // The fast path: the bucket is already there.
+        if let Some(bucket) = self.buckets.get(&key)
+            && let Some(cached) = bucket
+                .iter()
+                .find(|entry| entry.is(tun_name, host, port, tls))
+        {
+            return cached.connector.clone();
+        }
+        // The slow path: the backend is new to the cache. The bucket
+        // is taken for writing, so two requests that miss at the same
+        // moment cannot both fill it — the second one finds the
+        // first one's connector and uses that.
+        let mut bucket = self.buckets.entry(key).or_default();
+        if let Some(cached) = bucket
+            .iter()
+            .find(|entry| entry.is(tun_name, host, port, tls))
+        {
+            return cached.connector.clone();
+        }
+        let connector: Arc<dyn L4Connect + Send + Sync> =
+            Arc::new(TunnelConnector::new(app.clone(), tun_name, host, port));
+        bucket.push(CachedConnector {
+            tun_name: tun_name.to_string(),
+            host: host.to_string(),
+            port,
+            tls,
+            connector: connector.clone(),
+        });
+        connector
     }
 }
 
@@ -388,12 +515,22 @@ pub fn tunnel_group_key(tun_name: &str, host: &str, port: u16, tls: bool) -> u64
 /// A fresh listener has room for exactly one pending connection, so
 /// the accept is guaranteed to be the one we just made. The listener
 /// is dropped as soon as the pair is minted.
+///
+/// **Nagle is off on both ends** (issue #347). The gateway writes a
+/// request's header and its body as two separate writes, and the
+/// bridge relays the backend's header and body the same way; with
+/// Nagle on, the second write waits for the peer's acknowledgement
+/// of the first, and the peer's delayed acknowledgement waits for it
+/// — so a small request can sit there for the length of the
+/// delayed-ACK timeout.
 async fn mint_loopback_pair() -> std::io::Result<(TcpStream, TcpStream)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let client = TcpStream::connect(addr).await?;
     let (server, _) = listener.accept().await?;
     drop(listener);
+    client.set_nodelay(true)?;
+    server.set_nodelay(true)?;
     Ok((client, server))
 }
 
@@ -507,6 +644,21 @@ async fn bridge_tunnel_to_socket(tunnel: TunnelStream, socket: TcpStream, ctx: B
     }
 }
 
+/// The buffer the bridge copies the bytes with.
+///
+/// The buffer is **not zeroed** (issue #347): it is a [`BytesMut`] with
+/// a length of zero and a capacity of [`COPY_BUFFER_LEN`], so the
+/// bridge reads into the spare capacity of an allocation nobody ever
+/// wrote. A zeroed buffer costs 64 KiB of memory traffic per
+/// connection per direction, before a single byte is copied.
+///
+/// The length of zero is also what makes the read fill the whole
+/// capacity: a buffer that was already full would leave the reader
+/// with the few bytes `BufMut` reserves to grow it.
+fn copy_buffer() -> BytesMut {
+    BytesMut::with_capacity(COPY_BUFFER_LEN)
+}
+
 /// Copy one direction until end-of-file, then half-close the writer.
 ///
 /// A half-close (not a full close) matters: the tun shuts the backend
@@ -523,14 +675,17 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; COPY_BUFFER_LEN];
+    let mut buf = copy_buffer();
     let outcome = loop {
-        match reader.read(&mut buf).await {
+        match reader.read_buf(&mut buf).await {
             Ok(0) => break Ok(()),
             Ok(n) => {
                 if writer.write_all(&buf[..n]).await.is_err() {
                     break Ok(());
                 }
+                // The next read starts at the beginning of the buffer
+                // again — `read_buf` advanced it by the bytes it read.
+                buf.clear();
             }
             Err(e) => break Err(e),
         }

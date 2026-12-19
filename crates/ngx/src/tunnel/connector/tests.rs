@@ -23,6 +23,30 @@ impl AsyncRead for BufferProbe {
     }
 }
 
+/// A reader that hands out one byte and then ends, and that reports
+/// the buffer it was handed **every** time.
+struct TwoReadProbe {
+    /// The size of the buffer, once per read.
+    seen: Vec<usize>,
+}
+
+impl AsyncRead for TwoReadProbe {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.seen.push(buf.remaining());
+        if self.seen.len() == 1 {
+            // One byte, so the copy has to write it and then read
+            // again — the second read has to find the buffer empty
+            // **and** as big as it was.
+            buf.put_slice(b"x");
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
 /// A stream whose reads always fail — the tunnel died under the
 /// request.
 struct BrokenStream;
@@ -103,6 +127,48 @@ async fn the_bridge_copies_with_a_64_kib_buffer() {
     assert_eq!(probe.seen, 64 * 1024);
 }
 
+/// The copy buffer is **not zeroed** (issue #347).
+///
+/// The bridge reads into the *spare capacity* of the buffer, so the
+/// buffer has to start out empty: a zeroed buffer would cost 64 KiB
+/// of memory traffic per connection per direction, before a single
+/// byte is copied.
+///
+/// The length of zero is also what makes the read fill the whole
+/// capacity — a buffer that was already full would leave the reader
+/// with the few bytes `BufMut` reserves to grow it.
+#[test]
+fn the_copy_buffer_is_not_zero_filled() {
+    let buffer = copy_buffer();
+    assert_eq!(buffer.len(), 0, "the buffer starts empty");
+    assert_eq!(
+        buffer.capacity(),
+        64 * 1024,
+        "the capacity is the size of the copy"
+    );
+}
+
+/// The copy buffer is **reused**, not shrunk (issue #347).
+///
+/// The bridge reads, writes and reads again: the buffer has to be
+/// empty again for the next read, and it has to be as big as it was.
+/// A buffer that lost its capacity on the way would leave the reader
+/// with the few bytes `BufMut` reserves to grow it — the copy would
+/// shrink to 64 bytes per read without anything saying so.
+#[tokio::test]
+async fn the_copy_buffer_keeps_its_capacity_across_reads() {
+    let mut probe = TwoReadProbe { seen: Vec::new() };
+    let mut sink: Vec<u8> = Vec::new();
+    copy_half(&mut probe, &mut sink).await.unwrap();
+
+    assert_eq!(sink, b"x", "the byte the reader handed over was written");
+    assert_eq!(
+        probe.seen,
+        vec![64 * 1024, 64 * 1024],
+        "every read must be handed the whole buffer"
+    );
+}
+
 /// Two backends that differ only by host must not share a pooled
 /// connection — that is the whole point of the group key.
 #[test]
@@ -139,6 +205,27 @@ async fn loopback_pair_is_connected() {
     let mut buf = [0u8; 5];
     b.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"hello");
+}
+
+/// Both ends of the loopback pair have Nagle disabled (issue #347).
+///
+/// The gateway writes a request's header and its body as two
+/// separate writes, and the bridge relays the backend's header and
+/// body the same way; with Nagle on, the second write waits for the
+/// peer's acknowledgement of the first, and the peer's delayed
+/// acknowledgement waits for it — so a small request can sit there
+/// for the length of the delayed-ACK timeout.
+#[tokio::test]
+async fn tunnel_loopback_pair_sets_nodelay() {
+    let (client, server) = mint_loopback_pair().await.unwrap();
+    assert!(
+        client.nodelay().expect("read TCP_NODELAY"),
+        "the end pingora writes into must have Nagle off"
+    );
+    assert!(
+        server.nodelay().expect("read TCP_NODELAY"),
+        "the end the bridge writes into must have Nagle off"
+    );
 }
 
 /// Two concurrent requests must not be able to take each other's

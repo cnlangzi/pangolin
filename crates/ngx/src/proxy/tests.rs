@@ -544,7 +544,7 @@ async fn the_upstream_peer_uses_the_targets_routing_revision() {
 
     // The request still goes to the backend it was routed to.
     let resolver = Arc::new(BackendResolver::from_system_conf().expect("the system resolver"));
-    let peer = upstream_peer_for(&app, &resolver, &mut ctx)
+    let peer = upstream_peer_for(&app, &resolver, &TunnelConnectorCache::new(), &mut ctx)
         .await
         .expect("the peer is built");
     assert_eq!(
@@ -575,7 +575,7 @@ async fn an_ipv6_backend_gets_an_ipv6_peer() {
     };
 
     let resolver = Arc::new(BackendResolver::from_system_conf().expect("the system resolver"));
-    let peer = upstream_peer_for(&app, &resolver, &mut ctx)
+    let peer = upstream_peer_for(&app, &resolver, &TunnelConnectorCache::new(), &mut ctx)
         .await
         .expect("the peer is built");
     assert_eq!(
@@ -602,7 +602,7 @@ async fn a_backend_that_does_not_resolve_is_an_error() {
     };
 
     let resolver = Arc::new(BackendResolver::from_system_conf().expect("the system resolver"));
-    let err = upstream_peer_for(&app, &resolver, &mut ctx)
+    let err = upstream_peer_for(&app, &resolver, &TunnelConnectorCache::new(), &mut ctx)
         .await
         .expect_err("the name does not resolve");
     let message = err.to_string();
@@ -874,7 +874,8 @@ async fn the_tunnel_peer_keeps_the_connectors_own_budget() {
         port: 9000,
         base_path: String::new(),
     };
-    let peer = tunnel_peer(&app, "office", &target).expect("the tunnel peer");
+    let peer = tunnel_peer(&app, &TunnelConnectorCache::new(), "office", &target)
+        .expect("the tunnel peer");
 
     assert_eq!(
         peer.options.connection_timeout,
@@ -893,6 +894,152 @@ async fn the_tunnel_peer_keeps_the_connectors_own_budget() {
     assert_eq!(peer.options.idle_timeout, Some(UPSTREAM_IDLE_TIMEOUT));
     assert_eq!(peer.options.read_timeout, None);
     assert_eq!(peer.options.write_timeout, None);
+}
+
+/// Two requests for the same backend share one connector (issue #347).
+///
+/// The connector of a tun backend never changes — it holds the tun's
+/// **name**, not a session — so the gateway builds one per
+/// `(tun, host, port, scheme)` and keeps it for the life of the
+/// generation. Building one per request cost two strings and an
+/// `Arc` on every request.
+#[tokio::test]
+async fn tunnel_peer_reuses_cached_connector() {
+    let (app, _dir) = gateway_with_site("office:http://backend.internal:9000").await;
+    let cache = TunnelConnectorCache::new();
+    let target = BackendTarget::Http {
+        host: "backend.internal".to_string(),
+        port: 9000,
+        base_path: String::new(),
+    };
+
+    let first = tunnel_peer(&app, &cache, "office", &target).expect("the tunnel peer");
+    let second = tunnel_peer(&app, &cache, "office", &target).expect("the tunnel peer");
+
+    let first = first.options.custom_l4.expect("the first connector");
+    let second = second.options.custom_l4.expect("the second connector");
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "the same backend must reuse the same connector"
+    );
+}
+
+/// The cached connector holds no session (issue #347).
+///
+/// The active session is looked up when the connector **connects**, so
+/// a tun that goes offline and comes back is picked up by the next
+/// connect — and the cached entry stays valid across the churn. That
+/// is why the cache needs no invalidation logic, and why it cannot be
+/// keyed by the session: an active session can be replaced from
+/// outside the gateway's tunnel code.
+#[tokio::test]
+async fn the_cached_connector_survives_a_session_churn() {
+    let (app, _dir) = gateway_with_site("office:http://backend.internal:9000").await;
+    let cache = TunnelConnectorCache::new();
+    let target = BackendTarget::Http {
+        host: "backend.internal".to_string(),
+        port: 9000,
+        base_path: String::new(),
+    };
+
+    let before = tunnel_peer(&app, &cache, "office", &target)
+        .expect("the tunnel peer")
+        .options
+        .custom_l4
+        .expect("the connector");
+
+    // The tun comes online, goes offline, and comes back.
+    for _ in 0..2 {
+        let session = pangolin_core::TunSession::new(
+            "office",
+            pangolin_tun::TransportKind::Quic,
+            "127.0.0.1:1234".parse().expect("an address"),
+            None,
+            None,
+        );
+        let registration = app.register_tun_session(session, None);
+        app.remove_tun_session(registration.id);
+    }
+
+    let after = tunnel_peer(&app, &cache, "office", &target)
+        .expect("the tunnel peer")
+        .options
+        .custom_l4
+        .expect("the connector");
+    assert!(
+        Arc::ptr_eq(&before, &after),
+        "a session change must not invalidate the cached connector"
+    );
+}
+
+/// Two backends that differ only by host do not share a connector.
+///
+/// The cache's bucket is found with the peer group key, and the
+/// bucket is compared against the whole four-tuple — so a hash
+/// collision cannot hand a request another backend's connector.
+#[tokio::test]
+async fn two_backends_do_not_share_a_connector() {
+    let (app, _dir) = gateway_with_site("office:http://backend.internal:9000").await;
+    let cache = TunnelConnectorCache::new();
+
+    let first = BackendTarget::Http {
+        host: "backend.internal".to_string(),
+        port: 9000,
+        base_path: String::new(),
+    };
+    let second = BackendTarget::Http {
+        host: "other.internal".to_string(),
+        port: 9000,
+        base_path: String::new(),
+    };
+
+    let a = tunnel_peer(&app, &cache, "office", &first)
+        .expect("the tunnel peer")
+        .options
+        .custom_l4
+        .expect("the connector");
+    let b = tunnel_peer(&app, &cache, "office", &second)
+        .expect("the tunnel peer")
+        .options
+        .custom_l4
+        .expect("the connector");
+    assert!(
+        !Arc::ptr_eq(&a, &b),
+        "two backends must not share a connector"
+    );
+}
+
+/// Concurrent requests for a new backend share one connector.
+///
+/// The cache takes the bucket for writing before it fills it, so two
+/// requests that miss at the same moment cannot leave two connectors
+/// behind for the same backend — the second one finds the first one's
+/// connector and uses that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_misses_share_one_connector() {
+    let (app, _dir) = gateway_with_site("office:http://backend.internal:9000").await;
+    let cache = Arc::new(TunnelConnectorCache::new());
+    let key = tunnel_group_key("office", "backend.internal", 9000, false);
+
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let app = app.clone();
+        let cache = cache.clone();
+        tasks.push(tokio::spawn(async move {
+            cache.connector(&app, "office", "backend.internal", 9000, false, key)
+        }));
+    }
+
+    let mut connectors = Vec::new();
+    for task in tasks {
+        connectors.push(task.await.expect("the task finished"));
+    }
+    for connector in &connectors {
+        assert!(
+            Arc::ptr_eq(&connectors[0], connector),
+            "every request for the same backend must get the same connector"
+        );
+    }
 }
 
 /// A file body the gateway cannot read is a 500 — and it becomes one
