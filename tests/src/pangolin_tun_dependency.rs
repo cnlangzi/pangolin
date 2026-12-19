@@ -139,6 +139,27 @@ fn no_crate_imports_the_in_tree_tunnel_module() {
     }
 }
 
+/// The workspace's version requirement for `CRATE`.
+///
+/// The manifest writes the dependency as a table (`{ version = … }`),
+/// but a plain string carries the same requirement — and a test that
+/// guards the requirement must not fail because the manifest spells
+/// it the other way.
+fn requirement() -> String {
+    let dependencies = workspace_dependencies();
+    let dependency = dependencies
+        .get(CRATE)
+        .unwrap_or_else(|| panic!("the workspace must manage the {CRATE} dependency"));
+    match dependency {
+        toml::Value::String(version) => version.clone(),
+        table => table
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("the {CRATE} dependency must carry a version requirement"))
+            .to_string(),
+    }
+}
+
 /// The workspace depends on the **published** crate: a version
 /// requirement, not a path.
 ///
@@ -154,17 +175,13 @@ fn the_workspace_depends_on_the_published_crate() {
         .get("workspace")
         .and_then(|w| w.get("dependencies"))
         .and_then(|d| d.get(CRATE))
-        .and_then(|d| d.as_table())
         .unwrap_or_else(|| panic!("the workspace must manage the {CRATE} dependency"));
 
     assert!(
-        !dependency.contains_key("path"),
+        dependency.get("path").is_none(),
         "{CRATE} must not be a path dependency — it is published"
     );
-    let version = dependency
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| panic!("the {CRATE} dependency must carry a version requirement"));
+    let version = requirement();
     assert!(
         version.starts_with("0.4"),
         "the {CRATE} dependency must ask for the 0.4 line, got {version:?}"
@@ -185,14 +202,8 @@ fn the_workspace_depends_on_the_published_crate() {
 /// reimplement the caret rules, and the requirement is a caret.
 #[test]
 fn the_requirement_does_not_admit_the_buggy_release() {
-    let dependencies = workspace_dependencies();
-    let version = dependencies
-        .get(CRATE)
-        .and_then(|d| d.as_table())
-        .and_then(|d| d.get("version"))
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| panic!("the workspace must manage the {CRATE} dependency"));
-    let requirement = semver::VersionReq::parse(version)
+    let version = requirement();
+    let requirement = semver::VersionReq::parse(&version)
         .unwrap_or_else(|e| panic!("{version} is not a semver requirement: {e}"));
     assert!(
         !requirement.matches(&semver::Version::new(0, 4, 0)),

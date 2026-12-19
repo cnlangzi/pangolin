@@ -176,14 +176,15 @@ impl WsBackend {
     }
 }
 
-/// A backend that holds every SSE response open until **all** of them
-/// have arrived.
+/// A backend that holds every SSE response open until the test
+/// releases it.
 ///
 /// The barrier is the point of the test: a response that ended on its
 /// own would free its stream again, and the session's stream limit
 /// would never be reached — the test would pass on a session that
 /// cannot carry the burst at all. Every request has to be in flight
-/// at the same time for the limit to bite.
+/// at the same time for the limit to bite, so the **test** opens the
+/// barrier — once it has seen that every request arrived.
 struct BarrierSseBackend {
     addr: String,
     /// How many requests have reached the backend.
@@ -198,8 +199,8 @@ struct BarrierSseBackend {
 }
 
 impl BarrierSseBackend {
-    /// Start a backend that waits for `parties` requests.
-    async fn start(parties: usize) -> Self {
+    /// Start a backend that holds every response until it is released.
+    async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let arrived = Arc::new(AtomicUsize::new(0));
@@ -220,14 +221,8 @@ impl BarrierSseBackend {
                         return;
                     }
                     // The request is here — the response waits for
-                    // the others.
-                    if arrived.fetch_add(1, Ordering::SeqCst) + 1 >= parties {
-                        let _ = release_tx.send(true);
-                    }
-                    // Wait for the barrier. The test opens it once
-                    // every request has arrived; a request that never
-                    // arrives fails the test, and the runtime takes
-                    // this task down with it.
+                    // the test to open the barrier.
+                    arrived.fetch_add(1, Ordering::SeqCst);
                     while !*release.borrow_and_update() {
                         if release.changed().await.is_err() {
                             break;
@@ -1312,7 +1307,7 @@ async fn real_e2e_tunnel_serves_more_than_100_concurrent_sse_streams() {
     /// its own timeout is over, and only then do they fail.
     const ARRIVE_WITHIN: Duration = Duration::from_secs(45);
 
-    let backend = BarrierSseBackend::start(STREAMS).await;
+    let backend = BarrierSseBackend::start().await;
     let backend_addr = backend.addr().to_string();
 
     let ngx = NgxProcess::start(move |db_path| {
@@ -1351,8 +1346,8 @@ async fn real_e2e_tunnel_serves_more_than_100_concurrent_sse_streams() {
     gate.wait().await;
 
     // Wait until every request has reached the backend. The barrier
-    // opens only then, so the requests are in flight together — which
-    // is the state the stream limit is about.
+    // is still closed while this runs, so the requests are in flight
+    // together — which is the state the stream limit is about.
     let deadline = Instant::now() + ARRIVE_WITHIN;
     while backend.arrived() < STREAMS && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1367,7 +1362,8 @@ async fn real_e2e_tunnel_serves_more_than_100_concurrent_sse_streams() {
         tun.log_string()
     );
 
-    // Open the barrier: every held response is written now.
+    // Open the barrier: every held response is written now, and the
+    // requests end together.
     backend.release();
 
     // Every response must be the backend's own 200 — a request that

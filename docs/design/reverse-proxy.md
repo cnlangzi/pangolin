@@ -392,7 +392,7 @@ pingora: workers=4, listener_tasks_per_fd=4, upstream_keepalive_pool=1024 (256 p
 ```rust
 // pangolin-tun (the published crate, issue #159)
 /// Wire-format version of the tunnel protocol.
-pub const TUNNEL_PROTOCOL_VERSION: u32 = 2;
+pub const TUNNEL_PROTOCOL_VERSION: u32 = 3;
 
 /// The instruction the gateway writes at the start of a stream.
 pub fn encode_connect(host: &str, port: u16) -> Vec<u8>;
