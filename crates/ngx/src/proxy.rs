@@ -1363,8 +1363,9 @@ impl ProxyHttp for AppProxy {
         // the cache was wired up for, so the responses it never had a
         // hand in stay untouched (issue #259).
         if ctx.cache_enabled {
+            let phase = session.cache.phase();
             let hit = matches!(
-                session.cache.phase(),
+                phase,
                 pingora::cache::CachePhase::Hit
                     | pingora::cache::CachePhase::Stale
                     | pingora::cache::CachePhase::StaleUpdating
@@ -1373,6 +1374,16 @@ impl ProxyHttp for AppProxy {
             upstream_response
                 .insert_header("X-Cache", if hit { "HIT" } else { "MISS" })
                 .ok();
+            // A request the **predictor** bypassed never reaches the
+            // storage: it went to the origin, and the storage did not
+            // see it. The counter is the operator's window on the
+            // traffic the cache did not serve, so the miss is counted
+            // here (issue #334).
+            if phase == pingora::cache::CachePhase::Bypass
+                && let Some(cache) = self.cache.as_ref()
+            {
+                cache.counters().record_miss();
+            }
         }
         // Issue #73: construct AccessLogEntry and push to App
         let status = upstream_response.status.as_u16();
@@ -1423,9 +1434,13 @@ impl ProxyHttp for AppProxy {
             if !cache.types.allows(request.uri.path()) {
                 return Ok(());
             }
-            session
-                .cache
-                .enable(cache.storage, None, None, Some(cache.lock), None);
+            session.cache.enable(
+                cache.storage,
+                None,
+                Some(cache.predictor),
+                Some(cache.lock),
+                None,
+            );
             return Ok(());
         }
         // Only `GET` is cacheable: a `HEAD` answers with the same
@@ -1446,9 +1461,17 @@ impl ProxyHttp for AppProxy {
             return Ok(());
         }
         ctx.cache_enabled = true;
-        session
-            .cache
-            .enable(cache.storage, None, None, Some(cache.lock), None);
+        // The **predictor** is the engine's own: it remembers the keys
+        // whose response turned out to be uncacheable, and the next
+        // request for one of them bypasses the cache — and with it
+        // the cache lock (issue #334).
+        session.cache.enable(
+            cache.storage,
+            None,
+            Some(cache.predictor),
+            Some(cache.lock),
+            None,
+        );
         session.cache.set_admission_policy(cache.admission);
         session.cache.set_max_file_size_bytes(
             usize::try_from(cache.config.max_object_size).unwrap_or(usize::MAX),

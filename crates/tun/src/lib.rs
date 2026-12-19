@@ -13,5 +13,8 @@
 pub mod config;
 pub mod instance_lock;
 
+#[cfg(test)]
+mod test_env;
+
 pub use config::{GatewayEntry, TunConfig};
 pub use pangolin_tun::TransportSelector;

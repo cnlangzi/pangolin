@@ -14,6 +14,10 @@
 //! * [`key`] — the cache key and its variance.
 //! * [`stats::CacheCounters`] — the counters the admin statistics card
 //!   reads.
+//! * the cacheability predictor — the keys the cache has learned are
+//!   not cacheable, so the next request for them bypasses the cache
+//!   instead of waiting for a writer that will never publish
+//!   anything.
 //!
 //! The engine's API wants `&'static` instances, so the runtime is
 //! built once and lives for the life of the process — see
@@ -33,6 +37,7 @@ use pangolin_core::cache::{CacheAdmin, CacheStats};
 use pangolin_core::config::CacheConfig;
 use pangolin_core::static_asset::lower_extension;
 use pingora::cache::lock::{CacheKeyLockImpl, CacheLock};
+use pingora::cache::predictor::Predictor;
 
 use admission::HotAdmissionPolicy;
 use stats::CacheCounters;
@@ -44,6 +49,22 @@ use storage::EdgeCacheStorage;
 /// The lock is what makes concurrent misses for the same key collapse
 /// into one fetch instead of a stampede on the origin.
 const LOCK_AGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many shards the cacheability predictor has.
+///
+/// The predictor remembers the keys whose response turned out to be
+/// uncacheable, so the next request for them bypasses the cache — and
+/// with it the cache lock. A key that is remembered as uncacheable
+/// would otherwise make every wave of requests for it wait for a
+/// writer that is never going to publish anything.
+const PREDICTOR_SHARDS: usize = 16;
+
+/// How many keys one shard of the predictor remembers.
+///
+/// 16 shards of 1024 keys: 16384 keys are remembered. A crawler
+/// walking a million distinct paths cannot make the gateway hold a
+/// million of them.
+const PREDICTOR_SHARD_CAPACITY: usize = 1024;
 
 /// The edge cache's runtime.
 ///
@@ -57,6 +78,9 @@ pub struct EdgeCache {
     pub admission: &'static HotAdmissionPolicy,
     /// The single-flight lock.
     pub lock: &'static CacheKeyLockImpl,
+    /// The cacheability predictor: the keys the cache has learned are
+    /// not cacheable.
+    pub predictor: &'static Predictor<PREDICTOR_SHARDS>,
     /// The configuration the cache runs with.
     pub config: CacheConfig,
     /// The extensions the cache may store.
@@ -93,10 +117,16 @@ impl EdgeCache {
             counters.clone(),
         )));
         let lock: &'static CacheKeyLockImpl = Box::leak(CacheLock::new_boxed(LOCK_AGE_TIMEOUT));
+        // The predictor is **leaked** with the rest: the engine asks
+        // for it as a `&'static`, and it lives for the life of the
+        // process anyway.
+        let predictor: &'static Predictor<PREDICTOR_SHARDS> =
+            Box::leak(Box::new(Predictor::new(PREDICTOR_SHARD_CAPACITY, None)));
         Self {
             storage,
             admission,
             lock,
+            predictor,
             config: config.clone(),
             types: CacheTypes::new(&config.types),
             counters,
