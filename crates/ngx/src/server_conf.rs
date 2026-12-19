@@ -7,7 +7,7 @@
 //! handshake and every tunnel splice on one core, and rebuilds its
 //! upstream connections under load — a direct backend pays a TCP (and
 //! TLS) handshake per request, a tun backend a new tunnel stream and
-//! a pair of loopback sockets.
+//! a pair of sockets.
 //!
 //! This module owns the mapping from the configuration to the
 //! [`ServerConf`], and the numbers it derives:

@@ -276,7 +276,7 @@ returned a non-empty `tun_name`. The `TunnelConnector`
 (`crates/ngx/src/tunnel/connector.rs`) implements pingora's `L4Connect`
 seam: it opens a tunnel stream, writes the `CONNECT <host>:<port>`
 instruction on it, and hands pingora the stream — bridged onto a
-loopback socket, so pingora identifies the connection by its file
+socket pair, so pingora identifies the connection by its file
 descriptor exactly as it does for a TCP backend.
 
 #### How a direct backend's address is produced (issue #253)

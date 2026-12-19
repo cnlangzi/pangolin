@@ -181,7 +181,7 @@ aggregate by it.
 | ------------ | ------- |
 | `not_online` | The tunnel node is not registered — it is offline, or it never connected |
 | `connect_timeout` | The `CONNECT` exchange did not finish within 30 s |
-| `stream_open_failed` | The tunnel stream could not be opened (or the loopback socket pair could not be minted) |
+| `stream_open_failed` | The tunnel stream could not be opened (or the socket pair could not be minted) |
 | `backend_refused` | The tunnel node refused to dial the backend; `error` is the tun's own reason |
 | `stream_broken` | The tunnel stream broke — the session died under the request, or the `CONNECT` exchange could not be carried out |
 | `unsupported_backend` | The backend cannot be reached through a tunnel at all (a `file://` backend behind a tun) |

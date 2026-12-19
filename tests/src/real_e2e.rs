@@ -24,8 +24,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
 use crate::harness::{
-    InspectingBackend, NgxProcess, RecordedRequest, TunProcess, find_double_crlf, init_pangolin_db,
-    raw_request_raw, seed_googlebot_registry,
+    InspectingBackend, KeepAliveBackend, NgxProcess, RecordedRequest, TunProcess, find_double_crlf,
+    init_pangolin_db, raw_request_raw, seed_googlebot_registry,
 };
 
 /// Issue a raw HTTP/1.1 GET to `addr` with the given `Host` header,
@@ -577,6 +577,75 @@ async fn real_e2e_tunnel_get_without_content_length() {
     );
     assert_eq!(seen[0].method, "GET");
     assert_eq!(seen[0].path, "/");
+}
+
+/// Two requests to the same tunnelled backend share **one** upstream
+/// connection.
+///
+/// The gateway pools its upstream connections per peer, and a tunnel
+/// backend's peer is keyed by (tun, host, port, scheme). The pool
+/// reuses a pooled connection only when the socket's file descriptor
+/// still belongs to the peer — the check that issue #348's
+/// `socketpair(AF_UNIX)` has to keep passing.
+///
+/// The observable is the backend's **connection count**: the tun dials
+/// the backend once per tunnel stream, so one connection for two
+/// requests means the second request rode the pooled tunnel stream,
+/// and two connections mean the pool never hit and every request
+/// opened a tunnel stream of its own.
+///
+/// The backend keeps its connections alive (the shared
+/// [`InspectingBackend`] answers with `Connection: close`, which
+/// would hide the difference), so the second request has somewhere to
+/// go.
+#[tokio::test]
+async fn real_e2e_tunnel_reuses_the_pooled_connection() {
+    let backend = KeepAliveBackend::start().await;
+    let backend_addr = backend.addr().to_string();
+
+    let ngx = NgxProcess::start(move |db_path| {
+        init_pangolin_db(db_path);
+        let conn = Connection::open(db_path).expect("open db");
+        seed_tun(&conn, "office", true);
+        seed_site(
+            &conn,
+            "office-site",
+            &format!("office:http://{backend_addr}"),
+        );
+        seed_domain(&conn, "office.test", "office-site");
+    })
+    .await;
+
+    let _tun = TunProcess::start(&ngx, "office", "test-token").await;
+
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+    for path in ["/one", "/two"] {
+        let (status, body) = raw_get(&addr, "office.test", path).await;
+        assert_eq!(
+            status,
+            200,
+            "the request to {path} must complete, got status={status}, body={body:?}. \
+             ngx log:\n{}",
+            ngx.log_string()
+        );
+    }
+
+    let seen = backend.seen().await;
+    assert_eq!(
+        seen.len(),
+        2,
+        "the backend must have served both requests, saw {}. ngx log:\n{}",
+        seen.len(),
+        ngx.log_string()
+    );
+
+    assert_eq!(
+        backend.connections(),
+        1,
+        "the second request must ride the pooled tunnel stream — the backend saw {} \
+         connections, so the pool never hit",
+        backend.connections()
+    );
 }
 
 /// **Regression test — multiple `Set-Cookie` headers must reach the

@@ -18,6 +18,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1643,12 +1644,138 @@ impl InspectingBackend {
     }
 }
 
+/// A backend that **keeps its connections alive** and counts them.
+///
+/// [`InspectingBackend`] answers with `Connection: close`, so every
+/// request gets a fresh connection — which hides whether the gateway
+/// **reuses** its upstream connection. This one serves request after
+/// request on the same connection and counts the connections it
+/// accepted, so a test can tell "the second request rode the pooled
+/// connection" from "the second request opened a new one".
+///
+/// It answers bodiless requests only, with a fixed JSON body — the
+/// point is the connection, not the body.
+pub struct KeepAliveBackend {
+    addr: String,
+    connections: Arc<AtomicUsize>,
+    requests: Arc<tokio::sync::Mutex<Vec<RecordedRequest>>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl KeepAliveBackend {
+    /// Start a backend that answers `200 OK` with `{}` and keeps the
+    /// connection open for the next request.
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let conns = connections.clone();
+        let reqs = requests.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                conns.fetch_add(1, Ordering::SeqCst);
+                let reqs = reqs.clone();
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        // The head may already be complete — the
+                        // previous read may have carried the next
+                        // request's head along with it.
+                        let head_end = loop {
+                            if let Some(pos) = find_double_crlf(&buf) {
+                                break pos;
+                            }
+                            match stream.read(&mut tmp).await {
+                                Ok(0) => return,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                Err(_) => return,
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                        let mut lines = head.split("\r\n");
+                        let request_line = lines.next().unwrap_or("");
+                        let mut parts = request_line.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let full_path = parts.next().unwrap_or("").to_string();
+                        let (path, query) = match full_path.find('?') {
+                            Some(i) => (full_path[..i].to_string(), full_path[i + 1..].to_string()),
+                            None => (full_path.clone(), String::new()),
+                        };
+                        let mut headers: Vec<(String, String)> = Vec::new();
+                        for line in lines {
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':') {
+                                headers.push((k.trim().to_string(), v.trim().to_string()));
+                            }
+                        }
+                        // Drop the head; whatever follows belongs to
+                        // the next request.
+                        buf.drain(..head_end + 4);
+                        reqs.lock().await.push(RecordedRequest {
+                            method,
+                            path,
+                            query,
+                            headers,
+                            body: Vec::new(),
+                        });
+                        let body = b"{}";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        if stream.write_all(head.as_bytes()).await.is_err()
+                            || stream.write_all(body).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            connections,
+            requests,
+            handle,
+        }
+    }
+
+    /// The `host:port` the backend listens on.
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    /// How many connections the backend has accepted so far.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Every request the backend has received so far.
+    pub async fn seen(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().await.clone()
+    }
+}
+
 /// The offset of the end of the request head in `buf`.
 pub fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
 impl Drop for InspectingBackend {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl Drop for KeepAliveBackend {
     fn drop(&mut self) {
         self.handle.abort();
     }
