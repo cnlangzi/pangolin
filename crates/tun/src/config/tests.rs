@@ -5,14 +5,78 @@
 
 use super::*;
 
-// Tests that exercise `TunConfig::from_str` are wrapped in
-// `figment::Jail::expect_with`. The jail (a) clears the ambient
-// env so a leaked `TUN_*` from the developer's shell or the
-// Makefile's `.env`-export can't pollute the YAML expectations,
-// and (b) holds a process-wide lock so parallel tests don't race
-// on env state. This replaces the hand-rolled `ENV_LOCK` mutex
-// the file used to keep and the `std::env::set_var` /
-// `std::env::remove_var` dance that ignored ambient state.
+use crate::test_env::with_clean_env;
+
+// Tests that exercise `TunConfig::from_str` go through
+// `with_clean_env`. It (a) clears the ambient env so a leaked
+// `TUN_*` from the developer's shell or the Makefile's `.env`-export
+// can't pollute the YAML expectations, and (b) holds a **lock** so
+// parallel tests don't race on env state.
+//
+// The lock is the point, and it is not the jail that provides it:
+// `figment::Jail` mutates the environment of the **process**, and
+// the tests of this binary run in parallel threads. A test that read
+// the configuration while another one cleared the environment read one
+// that nobody set up — the CI run of issue #338 failed exactly that
+// way ("name office should be valid"). The hand-rolled `ENV_LOCK`
+// mutex this file used to keep is what the jail does **not** replace.
+
+/// A configuration read waits for the environment (issue #338).
+///
+/// The loader reads the `TUN_*` variables of the **process**. A test
+/// that reads them while another test is inside the jail — which
+/// wipes the environment — reads one that nobody set up: the CI run
+/// of issue #338 failed with "name office should be valid" for
+/// exactly that reason.
+///
+/// The read therefore happens **inside** the jail, under its lock.
+#[test]
+fn a_configuration_read_waits_for_the_environment() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("TUN_GATEWAYS", r#"[{server="x:1",token="t",name="other"}]"#);
+            held_tx
+                .send(())
+                .expect("the holder announces the environment");
+            release_rx.recv().expect("the holder waits");
+            Ok(())
+        })
+    });
+    held_rx.recv().expect("the holder has the environment");
+
+    // The read is jailed: it waits for the holder to be done.
+    let read_name = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let reader_name = read_name.clone();
+    let reader = std::thread::spawn(move || {
+        with_clean_env(|_| {
+            let cfg =
+                TunConfig::from_str("gateways:\n  - server: x:1\n    token: t\n    name: office\n")
+                    .expect("the configuration loads");
+            *reader_name.lock().expect("the name is written") = cfg.gateways[0].name.clone();
+            Ok(())
+        })
+    });
+
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        !reader.is_finished(),
+        "the configuration was read while another test held the environment"
+    );
+
+    release_tx.send(()).expect("the holder is released");
+    reader.join().expect("the reader is done");
+    assert_eq!(
+        read_name.lock().expect("the name is read").as_str(),
+        "office",
+        "the reader must see the configuration it wrote"
+    );
+    holder.join().expect("the holder is done");
+}
 
 /// A configuration file with two gateways describes two nodes, and
 /// the tun opens one session for each of them.
@@ -22,8 +86,7 @@ use super::*;
 /// derived per entry, from the entry's identity.
 #[test]
 fn several_gateway_entries_are_parsed() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gw1.example.com:9001
@@ -52,8 +115,7 @@ fn several_gateway_entries_are_parsed() {
 /// mode: the process refuses to start.
 #[test]
 fn an_empty_gateway_list_is_refused() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let err = TunConfig::from_str("gateways: []").unwrap_err().to_string();
         assert!(err.contains("gateways"), "unexpected: {err}");
         Ok(())
@@ -65,8 +127,7 @@ fn an_empty_gateway_list_is_refused() {
 /// one for the same row in the gateway's `tun` table.
 #[test]
 fn a_duplicate_server_and_name_pair_is_refused() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gw1.example.com:9001
@@ -87,8 +148,7 @@ fn a_duplicate_server_and_name_pair_is_refused() {
 /// fleet. This is the case the multi-gateway support exists for.
 #[test]
 fn the_same_name_on_two_gateways_is_accepted() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gw1.example.com:9001
@@ -108,8 +168,7 @@ fn the_same_name_on_two_gateways_is_accepted() {
 /// gateway would reject is refused at load time.
 #[test]
 fn an_entry_with_an_invalid_name_is_refused() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         for (name, expected) in [
             ("Office", "lowercase"),
             ("12345", "purely numeric"),
@@ -130,8 +189,7 @@ fn an_entry_with_an_invalid_name_is_refused() {
 /// stores it in a column of that width.
 #[test]
 fn an_entry_with_an_over_long_name_is_refused() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let name = "a".repeat(33);
         let s = format!("gateways:\n  - server: gw:9001\n    token: t\n    name: {name}\n");
         let err = TunConfig::from_str(&s).unwrap_err().to_string();
@@ -150,8 +208,7 @@ fn an_entry_with_an_over_long_name_is_refused() {
 /// into it.
 #[test]
 fn two_entries_may_not_share_one_pin_file() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gw1.example.com:9001
@@ -176,8 +233,7 @@ fn two_entries_may_not_share_one_pin_file() {
 /// gateway's UDP reachability, not to another's.
 #[test]
 fn two_entries_may_not_share_one_quic_failure_record() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gw1.example.com:9001
@@ -206,8 +262,7 @@ fn two_entries_may_not_share_one_quic_failure_record() {
 /// processes can hold two locks for the same node.
 #[test]
 fn two_spellings_of_one_gateway_are_one_node() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: GW1.example.com:9001
@@ -255,8 +310,7 @@ fn two_spellings_of_one_gateway_share_one_lock_and_one_pin_file() {
 /// file's own token.
 #[test]
 fn the_retired_environment_variables_are_reported() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|jail| {
         jail.set_env("TUN_TOKEN", "dev");
         jail.set_env("TUN_GATEWAYS", "[]");
         let stale = stale_env_keys();
@@ -277,8 +331,7 @@ fn the_retired_environment_variables_are_reported() {
 /// the migration is described in `docs/configuration.md`.
 #[test]
 fn the_old_flat_format_is_refused() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 server: gateway.local:8080
                 token: "secret-abc"
@@ -299,8 +352,7 @@ fn the_old_flat_format_is_refused() {
 /// a host it never meant to talk to.
 #[test]
 fn two_entries_with_the_same_name_derive_different_state_paths() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gw1.example.com:9001
@@ -334,8 +386,7 @@ fn two_entries_with_the_same_name_derive_different_state_paths() {
 /// gateway's tun from probing QUIC.
 #[test]
 fn two_entries_with_the_same_name_derive_different_quic_failure_paths() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gw1.example.com:9001
@@ -359,8 +410,7 @@ fn two_entries_with_the_same_name_derive_different_quic_failure_paths() {
 /// — the derived ones are ignored.
 #[test]
 fn configured_state_paths_win_over_the_derived_ones() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gw1.example.com:9001
@@ -454,8 +504,7 @@ fn default_config_uses_empty_required_fields() {
 /// QUIC and falls back to the WebSocket/TCP transport.
 #[test]
 fn transport_defaults_to_auto() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gateway.local:8080
@@ -504,8 +553,7 @@ fn the_shipped_example_config_parses() {
         );
     }
 
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let c = TunConfig::from_str(shipped).expect("tun.yml must parse");
         assert_eq!(c.gateways.len(), 1);
         assert_eq!(c.gateways[0].transport, TransportSelector::Auto);
@@ -524,8 +572,7 @@ fn transport_selector_accepts_the_three_values() {
         ("quic", TransportSelector::Quic),
         ("tcp", TransportSelector::Tcp),
     ] {
-        figment::Jail::expect_with(|jail| {
-            jail.clear_env();
+        with_clean_env(|_jail| {
             let s = format!(
                 "gateways:\n  - server: gateway.local:8080\n    token: t\n    name: office\n    transport: {value}\n"
             );
@@ -541,8 +588,7 @@ fn transport_selector_accepts_the_three_values() {
 /// cannot address one element of it.
 #[test]
 fn the_transport_is_reachable_through_the_env_override() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|jail| {
         let s = r#"
                 gateways:
                   - server: gateway.local:8080
@@ -564,8 +610,7 @@ fn the_transport_is_reachable_through_the_env_override() {
 /// without touching the file.
 #[test]
 fn the_gateway_list_is_reachable_through_the_env_override() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|jail| {
         let s = r#"
                 gateways:
                   - server: gateway.local:8080
@@ -593,8 +638,7 @@ fn the_gateway_list_is_reachable_through_the_env_override() {
 /// test pins the reason the documentation gives.
 #[test]
 fn an_env_var_cannot_address_one_element_of_the_gateway_list() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|jail| {
         let s = r#"
                 gateways:
                   - server: gateway.local:8080
@@ -618,8 +662,7 @@ fn an_env_var_cannot_address_one_element_of_the_gateway_list() {
 /// at the first connect.
 #[test]
 fn unknown_transport_value_is_rejected() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gateway.local:8080
@@ -641,8 +684,7 @@ fn unknown_transport_value_is_rejected() {
 /// for the whole machine names a shared `lock_dir:`.
 #[test]
 fn an_absent_lock_directory_falls_back_to_the_platform_default() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gateway.local:8080
@@ -674,8 +716,7 @@ fn an_absent_lock_directory_falls_back_to_the_platform_default() {
 #[test]
 #[cfg(unix)]
 fn the_runtime_directory_is_the_default_lock_directory() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|jail| {
         jail.set_env("XDG_RUNTIME_DIR", "/run/user/1000");
         let s = r#"
                 gateways:
@@ -693,8 +734,7 @@ fn the_runtime_directory_is_the_default_lock_directory() {
 /// directory — the default is ignored.
 #[test]
 fn a_configured_lock_directory_wins_over_the_default() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gateway.local:8080
@@ -715,8 +755,7 @@ fn a_configured_lock_directory_wins_over_the_default() {
 /// like every other key of the file.
 #[test]
 fn the_lock_directory_is_reachable_through_the_env_override() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|jail| {
         let s = r#"
                 gateways:
                   - server: gateway.local:8080
@@ -747,9 +786,7 @@ fn the_lock_directory_is_reachable_through_the_env_override() {
 fn the_packaged_config_template_parses_with_the_real_loader() {
     let template = include_str!("../../../../packaging/config/tun.yml");
 
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
-
+    with_clean_env(|_jail| {
         let empty = TunConfig::from_str(template).expect_err("an empty token must be refused");
         assert!(
             empty.to_string().contains("token"),
@@ -781,8 +818,7 @@ fn the_packaged_config_template_parses_with_the_real_loader() {
 
 #[test]
 fn parse_minimal_yaml() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gateway.local:8080
@@ -801,8 +837,7 @@ fn parse_minimal_yaml() {
 
 #[test]
 fn parse_full_yaml() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|jail| {
         let s = r#"
                 gateways:
                   - server: gateway.example.com:8443
@@ -841,8 +876,7 @@ fn parse_full_yaml() {
 /// refused — an existing file must not stop working.
 #[test]
 fn a_leftover_tls_section_is_ignored() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: gateway.example.com:9443
@@ -862,8 +896,7 @@ fn a_leftover_tls_section_is_ignored() {
 #[test]
 fn env_overrides_nested_log_level() {
     // TUN_LOG__LEVEL splits on `__` → `log.level`.
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|jail| {
         let s = r#"
                 gateways:
                   - server: x:1
@@ -879,8 +912,7 @@ fn env_overrides_nested_log_level() {
 
 #[test]
 fn rejects_empty_token() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: x:1
@@ -895,8 +927,7 @@ fn rejects_empty_token() {
 
 #[test]
 fn rejects_empty_server() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let s = r#"
                 gateways:
                   - server: ""
@@ -911,12 +942,15 @@ fn rejects_empty_server() {
 
 #[test]
 fn accepts_all_valid_name_chars() {
-    for name in ["office", "home-1", "site_2", "abc-123_xyz"] {
-        let s = format!("gateways:\n  - server: x:1\n    token: t\n    name: {name}\n");
-        assert!(
-            TunConfig::from_str(&s).is_ok(),
-            "name {} should be valid",
-            name
-        );
-    }
+    with_clean_env(|_| {
+        for name in ["office", "home-1", "site_2", "abc-123_xyz"] {
+            let s = format!("gateways:\n  - server: x:1\n    token: t\n    name: {name}\n");
+            assert!(
+                TunConfig::from_str(&s).is_ok(),
+                "name {} should be valid",
+                name
+            );
+        }
+        Ok(())
+    });
 }
