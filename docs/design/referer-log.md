@@ -226,6 +226,19 @@ access log's rows.
 | `referer_writer` | Background JSONL writer | 10 000 queued rows; the oldest is dropped on overflow |
 | `referer_writer_state` | The supervisor's state for that writer | 5 restarts per rolling window |
 
+The four sinks share **one** row: the fan-out builds the
+`RefererLogEntry`, wraps it in an `Arc`, and hands that one allocation to
+the ring buffer, the counters, the writer queue and the live channel
+(issue #335). Before, the row's strings were copied into the ring
+buffer and again into the writer queue — two deep copies per referral,
+on the request path. The writer serialises the value inside the `Arc`,
+so the JSONL row format is unchanged.
+
+`referer_log_tx` is a `LogBroadcast`: the request path does not take the
+channel's lock while no page is subscribed — see
+[`access-log.md`](./access-log.md) for what that saves and what it
+costs.
+
 The pair cap matters here in a way it does not for bots: a referral stream is
 attacker-shaped — anyone can send a `Referer` header naming a host of their
 choosing. Past the cap the new pairs are not stored: they are counted in the
@@ -251,6 +264,13 @@ query that cloned and sorted the whole table under the guard would
 stall `record()` — the referral path — for the duration. The side
 channel must never hold up the forwarding path (invariant #5 of
 `AGENTS.md`).
+
+The row table is two levels deep — `host` → `referer_host` → the row —
+so `record()` finds a row with two **borrowed** lookups and a hit copies
+neither string (issue #335). The flat composite key it replaces had to
+clone both to be looked up at all. The scope predicate of the top-N
+query is a property of the host, so an out-of-scope host is now skipped
+as a whole bucket instead of row by row — the result set is the same.
 
 The writer task runs under a supervisor (`pangolin_core::supervisor`), the
 same one the bot log uses: a panic in the task restarts it instead of
@@ -418,7 +438,7 @@ and placement knobs, not switches, and they are unchanged.
 | Unit (core) | `crates/pangolin-core/src/referer_log.rs` | The JSONL wire format and its exact key set, the ring buffer's eviction, the writer's append + daily rotation, the history reader's filters and pagination, the statistics rollup |
 | Unit (core) | `crates/pangolin-core/src/referer_stats.rs` | Per-pair keying, hit aggregation, last-seen updates, the distinct-pair cap; the top-N query's sort order (`hits` desc → `referer_host` asc → `host` asc) and its tie-break, the scope predicate keeping a row out of the result *and* out of the summary, and the summary describing the scoped rows rather than the returned ones (issue #221) |
 | Unit (core) | `crates/pangolin-core/src/config.rs` | The `log.referer` keys, their defaults, the `NGX_LOG__REFERER__DIR` override, that the shipped `ngx.yml` parses, and that the retired `log.referer.enabled` key still parses (issue #227) |
-| Unit (core) | `crates/pangolin-core/src/app.rs` | The fan-out to all four referer sinks, the writer lifecycle, and that the retired `log.referer.enabled` key does not silence the side-channel (issue #227) |
+| Unit (core) | `crates/pangolin-core/src/app.rs` | The fan-out to all four referer sinks, the writer lifecycle, and that the retired `log.referer.enabled` key does not silence the side-channel (issue #227); the fan-out shares one allocation — the ring buffer, the writer queue and the live channel carry the same `Arc<RefererLogEntry>` (issue #335) |
 | Unit (core) | `crates/pangolin-core/src/supervisor.rs` | The restart loop a panicked writer goes through: the panic surfaces as a `JoinError`, the supervisor restarts the task, the rolling budget is spent after five restarts, a stable run resets it, and a shutdown stops the restarts (issue #219) |
 | Unit (admin) | `crates/admin/src/routes/logs.rs` | The three pages, the site selector, the site scoping, the date-sidebar links, the JSONL writer's status panel (issue #219); the saturation banner under the summary cards — with the dropped count and the cap — and no banner when nothing was dropped (issue #221); the polled summary fragment (issue #226): the counters it carries, the site scope it keeps, the markup it shares with the page; that the pages carry no "disabled" notice (issue #227) |
 | End-to-end | `tests/src/referer_log_e2e.rs` | A real `pangolin-ngx`: an external document navigation writes a row; an internal referral, a subresource request and a request without a referer write none; a configuration that still carries the retired `log.referer.enabled: false` records the row anyway, and the gateway's log names the retired key (issue #227) |

@@ -7,11 +7,17 @@
 //!
 //! ## Storage
 //!
-//! Single `parking_lot::RwLock<HashMap<…>>` keyed by
-//! `(bot_name, host)`. DashMap would also work but the cardinality
-//! is small (one row per unique `(bot, host)` pair) and a plain
-//! `RwLock` has lower per-op overhead in the uncontended case —
-//! which is the steady state for a low-volume bot stream.
+//! Single `parking_lot::RwLock<HashMap<…>>`, two levels deep: the
+//! outer key is the `host`, the inner key is the `bot_name`. DashMap
+//! would also work but the cardinality is small (one row per unique
+//! `(bot, host)` pair) and a plain `RwLock` has lower per-op overhead
+//! in the uncontended case — which is the steady state for a
+//! low-volume bot stream.
+//!
+//! The two levels are what makes the hot path allocation-free
+//! (issue #335): a row is found with two **borrowed** lookups, so a
+//! hit no longer clones the two strings to build a composite key.
+//! The cap counts *pairs*, not hosts — see [`BotStatsInner::pairs`].
 //!
 //! ## Totals
 //!
@@ -84,7 +90,22 @@ pub struct BotStats {
 }
 
 struct BotStatsInner {
-    rows: HashMap<RowKey, RowData>,
+    /// The rows, two levels deep: `host` → `bot_name` → the row.
+    ///
+    /// The two-level shape is what makes the hot path
+    /// allocation-free (issue #335): the row is found with two
+    /// borrowed lookups, so a hit copies neither the host nor the
+    /// bot name. The flat composite key it replaces had to clone
+    /// both strings to be looked up at all.
+    rows: HashMap<String, HashMap<Cow<'static, str>, RowData>>,
+    /// How many `(bot, host)` pairs the table holds — the sum of the
+    /// inner maps' lengths.
+    ///
+    /// The cap counts pairs, not hosts: a table with 50 000 hosts
+    /// and one bot each is as big as a table with one host and
+    /// 50 000 bots. The counter is explicit because the outer map's
+    /// length no longer answers the question.
+    pairs: usize,
     total_records: u64,
     /// Number of records dropped because the `(bot, host)` map was
     /// already at [`MAX_UNIQUE_PAIRS`]. Pinned here (not just
@@ -97,18 +118,12 @@ struct BotStatsInner {
 /// Hard upper bound on distinct `(bot_name, host)` pairs kept in
 /// memory. A bot scanning millions of random subdomains would
 /// otherwise OOM the process — the per-row footprint is ~120 B
-/// (RowKey + RowData) so `MAX_UNIQUE_PAIRS = 50_000` caps memory
-/// at ≈ 6 MB. Once the cap is reached, further `(bot, host)`
+/// (the inner key + RowData) so `MAX_UNIQUE_PAIRS = 50_000` caps
+/// memory at ≈ 6 MB. Once the cap is reached, further `(bot, host)`
 /// combinations still increment `total_records` but the row is
 /// dropped; operators can pivot to the JSONL stream (`jq`
 /// aggregation) for full visibility.
 pub const MAX_UNIQUE_PAIRS: usize = 50_000;
-
-#[derive(Eq, PartialEq, Hash, Clone)]
-struct RowKey {
-    bot_name: Cow<'static, str>,
-    host: String,
-}
 
 #[derive(Clone)]
 struct RowData {
@@ -124,6 +139,7 @@ impl BotStats {
         Arc::new(Self {
             inner: parking_lot::RwLock::new(BotStatsInner {
                 rows: HashMap::new(),
+                pairs: 0,
                 total_records: 0,
                 dropped_unique_cap: 0,
             }),
@@ -153,16 +169,20 @@ impl BotStats {
 
         {
             let mut g = self.inner.write();
-            let key = RowKey {
-                bot_name: entry.bot_name.clone(),
-                host: entry.host.clone(),
-            };
-            if let Some(row) = g.rows.get_mut(&key) {
-                // Hot path: known (bot, host) — just bump counters.
+            // The bot name is borrowed, not copied (issue #335): the
+            // hot path below looks it up without building a key.
+            let bot_name: &str = &entry.bot_name;
+
+            // Hot path: known (bot, host) — just bump counters. The
+            // borrow of the row map ends with the last use of `row`,
+            // so the counters below can take the guard itself.
+            if let Some(rows) = g.rows.get_mut(entry.host.as_str())
+                && let Some(row) = rows.get_mut(bot_name)
+            {
                 row.hits += 1;
                 row.last_seen = entry.timestamp;
                 g.total_records += 1;
-            } else if g.rows.len() >= MAX_UNIQUE_PAIRS {
+            } else if g.pairs >= MAX_UNIQUE_PAIRS {
                 // Cold path, saturated cap.
                 g.total_records += 1;
                 g.dropped_unique_cap += 1;
@@ -174,8 +194,8 @@ impl BotStats {
                 }
             } else {
                 // Cold path, new pair.
-                g.rows.insert(
-                    key,
+                g.rows.entry(entry.host.clone()).or_default().insert(
+                    entry.bot_name.clone(),
                     RowData {
                         bot_vendor: entry.bot_vendor.clone(),
                         bot_category: entry.bot_category,
@@ -183,6 +203,7 @@ impl BotStats {
                         last_seen: entry.timestamp,
                     },
                 );
+                g.pairs += 1;
                 g.total_records += 1;
             }
         }
@@ -216,19 +237,25 @@ impl BotStats {
         let mut top = TopN::new(n);
         let mut unique_pairs = 0usize;
         let mut total_hits = 0u64;
-        for (key, data) in g.rows.iter() {
-            unique_pairs += 1;
-            total_hits += data.hits;
-            top.offer(RankedBotRow { key, data });
+        for (host, rows) in g.rows.iter() {
+            for (bot_name, data) in rows.iter() {
+                unique_pairs += 1;
+                total_hits += data.hits;
+                top.offer(RankedBotRow {
+                    host: host.as_str(),
+                    bot_name: bot_name.as_ref(),
+                    data,
+                });
+            }
         }
         let rows = top
             .into_best_first()
             .into_iter()
             .map(|ranked| BotStatsRow {
-                bot_name: ranked.key.bot_name.clone(),
+                bot_name: Cow::Owned(ranked.bot_name.to_string()),
                 bot_vendor: ranked.data.bot_vendor.clone(),
                 bot_category: ranked.data.bot_category,
-                host: ranked.key.host.clone(),
+                host: ranked.host.to_string(),
                 hits: ranked.data.hits,
                 last_seen: ranked.data.last_seen,
             })
@@ -251,11 +278,15 @@ impl BotStats {
 /// them is exactly the work the top-N query exists to avoid. Only
 /// the rows that make it into the result are cloned.
 ///
+/// The two keys are borrowed separately — the host from the outer
+/// map, the bot name from the inner one (issue #335).
+///
 /// The `Ord` implementation ranks the better row as the greater one
 /// — more hits, then a smaller host, then a smaller bot name. That
 /// is the convention [`TopN`] expects.
 struct RankedBotRow<'a> {
-    key: &'a RowKey,
+    host: &'a str,
+    bot_name: &'a str,
     data: &'a RowData,
 }
 
@@ -278,8 +309,8 @@ impl Ord for RankedBotRow<'_> {
         self.data
             .hits
             .cmp(&other.data.hits)
-            .then_with(|| other.key.host.cmp(&self.key.host))
-            .then_with(|| other.key.bot_name.cmp(&self.key.bot_name))
+            .then_with(|| other.host.cmp(self.host))
+            .then_with(|| other.bot_name.cmp(self.bot_name))
     }
 }
 
