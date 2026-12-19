@@ -137,9 +137,14 @@ fn a_dead_process_does_not_answer_the_existence_check() {
 /// running") and the gateway dies before it binds a port.
 #[test]
 fn arm_parent_death_outside_a_runtime_does_not_panic() {
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "the test must run outside a Tokio runtime"
+    );
     // The watchdog ends the process when the parent changes, so the
     // test hands it the **real** parent — any other number would
     // make the watchdog kill the test process.
+    // SAFETY: `getppid` takes no arguments and cannot fail.
     let parent = unsafe { libc::getppid() } as u32;
     arm_parent_death(parent).expect("the parent-death watchdog is armed");
 }
@@ -151,6 +156,11 @@ fn arm_parent_death_outside_a_runtime_does_not_panic() {
 /// that need the watchdog compile it in their test build too.
 #[test]
 fn the_parent_death_watchdog_starts_without_a_runtime() {
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "the test must run outside a Tokio runtime"
+    );
+    // SAFETY: `getppid` takes no arguments and cannot fail.
     let parent = unsafe { libc::getppid() } as u32;
     spawn_parent_watchdog(parent).expect("the watchdog thread starts");
 }

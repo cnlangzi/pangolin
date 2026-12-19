@@ -577,7 +577,7 @@ pub fn require_supervisor() -> anyhow::Result<u32> {
 /// so the number changes.
 ///
 /// The generation arms this **before** it builds its runtime, so
-/// arming may not need one (issue #354).
+/// arming must not need one (issue #354).
 pub fn arm_parent_death(supervisor: u32) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -591,7 +591,10 @@ pub fn arm_parent_death(supervisor: u32) -> anyhow::Result<()> {
             ));
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    // The test build compiles the watcher too, so the unit test
+    // exercises the path the macOS binary runs — the Linux binary
+    // keeps the kernel's signal and never compiles it.
+    #[cfg(any(not(target_os = "linux"), test))]
     {
         spawn_parent_watchdog(supervisor).context("could not start the parent-death watchdog")?;
     }
@@ -606,8 +609,9 @@ pub fn arm_parent_death(supervisor: u32) -> anyhow::Result<()> {
 /// generation would die before it bound a port (issue #354).
 ///
 /// The thread is compiled on every platform in the test build, so
-/// the test can prove that the watchdog needs no runtime everywhere
-/// (see `the_parent_death_watchdog_starts_without_a_runtime`).
+/// the Linux test suite checks the no-runtime property even though
+/// the Linux binary uses the kernel's parent-death signal (see
+/// `the_parent_death_watchdog_starts_without_a_runtime`).
 #[cfg(any(not(target_os = "linux"), test))]
 fn spawn_parent_watchdog(supervisor: u32) -> io::Result<()> {
     // The handle is dropped on the spot: the watchdog has to outlive
@@ -619,7 +623,19 @@ fn spawn_parent_watchdog(supervisor: u32) -> io::Result<()> {
                 std::thread::sleep(PARENT_WATCH_INTERVAL);
                 if !supervisor_is_parent(supervisor) {
                     error!("the supervisor {supervisor} died — the generation exits");
-                    std::process::exit(1);
+                    // The test build must not die with the watchdog:
+                    // the unit test arms it against the test binary's
+                    // parent, and a re-parented test binary would take
+                    // the whole suite down with a log line that names
+                    // no failing test.
+                    #[cfg(test)]
+                    {
+                        return;
+                    }
+                    #[cfg(not(test))]
+                    {
+                        std::process::exit(1);
+                    }
                 }
             }
         })?;
