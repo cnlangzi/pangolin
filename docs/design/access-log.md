@@ -42,8 +42,8 @@ For the corresponding config keys, see
    │ push_access_log │        (1) the ring buffer and (2) the broadcast
    │   ↓             │        share it
    └────────┬────────┘        (ring: VecDeque, capped by access_log_recent;
-            │                 broadcast: tokio::sync::broadcast, capped by
-            ▼                   access_log_capacity)
+            │                 channel: LogBroadcast over tokio::sync::broadcast,
+            ▼                   capped by access_log_capacity)
    ┌─────────────────┐
    │ broadcaster     │   ← 3. one slot per SSE subscriber
    │ .subscribe()    │
@@ -185,6 +185,39 @@ it. The traffic side-channel — which needs the same host and path —
 reads them from the entry afterwards, so a request that was logged
 copies neither.
 
+### The live stream costs nothing while nobody watches
+
+The channel is a `LogBroadcast`
+(`crates/pangolin-core/src/log_broadcast.rs`): it keeps a count of its
+own subscribers, and `send` skips the channel entirely while that count
+is zero. `tokio::sync::broadcast::Sender::send` takes the channel's tail
+lock *before* it looks at the receiver count — and `receiver_count()`
+takes the same lock — so without the wrapper a gateway with no admin
+page open still paid for a cross-core lock acquisition on **every**
+request. The side channel did not take part in the forwarding decision,
+but it cost the forwarding path (invariant #5).
+
+The count is a hint, not a lock: it is read and written with `Relaxed`
+ordering, because it only decides whether a send is worth attempting.
+An entry pushed in the narrow window between "the subscriber counted
+itself in" and "the receiver was registered with the channel" is
+dropped for that subscriber — the same thing that happened before, when
+the channel had no receiver for it yet. The ring buffer still holds the
+entry, so the late-join replay is unaffected by that window.
+
+With `log.access_log_recent: 0` the ring buffer is empty, so the live
+stream is the only way an entry reaches the operator, and that window
+is the only way to lose one: a subscriber that connects while requests
+are in flight sees the entries from the moment its receiver is
+registered, and the ones pushed before that are gone. They were gone
+before this change too — there was no receiver for them either — so
+the behaviour is unchanged, not new.
+
+Each subscriber serialises its own frames: the JSON is built once per
+subscriber, not once per entry. The admin UI opens one stream per page,
+so the subscriber count is normally 1 and there is nothing to save; a
+gateway with several dashboards open pays one serialisation each.
+
 `AccessLogEntry` is ~200 bytes serialised in the typical case and
 ~4.2 KB in the worst one — a client that sends a `Referer` of nearly
 4 KiB, which the capture accepts up to the header limit. The defaults
@@ -193,9 +226,9 @@ therefore cost ≈ 20 KB (ring) + ≈ 200 KB (channel). A noisy proxy with
 inside the channel cap.
 
 Set `access_log_recent: 0` to disable replay (the live stream still
-works). Setting `access_log_capacity: 0` is not currently supported —
-`tokio::sync::broadcast` requires capacity ≥ 1; the `try_send` path falls
-back to a no-op when the channel is full.
+works). `access_log_capacity: 0` is taken as `max(1)` —
+`tokio::sync::broadcast` requires a capacity of at least 1, and a
+misconfigured key must not take the gateway down.
 
 ## Failure modes
 
@@ -210,6 +243,9 @@ back to a no-op when the channel is full.
 
 - `crates/pangolin-core/src/events.rs` — `AccessLogBuffer` and the
   ring buffer.
+- `crates/pangolin-core/src/log_broadcast.rs` — `LogBroadcast`, the
+  channel wrapper that keeps the request path off the channel's lock
+  while nobody is subscribed.
 - `crates/pangolin-core/src/app.rs::push_access_log_verified` — the
   single write point, called from the proxy `response_filter` with the
   bot verdict the request already carries (issue #253).

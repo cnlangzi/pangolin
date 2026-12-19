@@ -47,10 +47,11 @@ For the corresponding config keys, see
                 │   └── bot side-channel (fail closed):          │
                 │         only if the verdict says Verified:     │
                 │             BotLogEntry::from_access_log       │
-                │             ├── bot_log_recent.push            │
+                │             ├── Arc::new(entry) — one allocation│
+                │             ├── bot_log_recent.push(arc)        │
                 │             ├── bot_stats.record               │
-                │             ├── writer.enqueue  ──►  bot-YYYY-MM-DD.jsonl
-                │             └── bot_log_tx.send   ──► /api/logs/bots/stream
+                │             ├── writer.enqueue(arc) ──► bot-YYYY-MM-DD.jsonl
+                │             └── bot_log_tx.send(arc) ──► /api/logs/bots/stream
                 └────────────────────────────────────────────────┘
 ```
 
@@ -131,9 +132,17 @@ JSONL writer + ring buffer + (stage-3) history reader.
   removed.
 - `BotLogBuffer` — bounded ring buffer mirroring `AccessLogBuffer`.
   Capacity 0 → no-op (the JSONL stream + stats counters still work).
+  It holds `Arc<BotLogEntry>`: the entry is **shared** with the
+  statistics, the writer queue and the live channel, so the fan-out
+  allocates the row's strings once per request instead of once per
+  sink (issue #335). The evicted row is released **outside** the
+  buffer's lock, so a deallocation never holds up the next push.
 - `BotLogWriter` — `Arc<Self>` shared between the request hot path
   (`enqueue`) and the spawned background task (`run`). Three locks:
-  - `queue: parking_lot::Mutex<VecDeque<BotLogEntry>>` — hot-path push.
+  - `queue: parking_lot::Mutex<VecDeque<Arc<BotLogEntry>>>` — hot-path
+    push. The queue holds the same shared entry the ring buffer and
+    the channel got; the writer serialises the value inside it, so the
+    JSONL row format is the one it has always been (issue #335).
   - `current_date` / `current_size` — `parking_lot`, short critical sections.
   - `file: tokio::sync::Mutex<Option<JsonlFile>>` — async-aware
     because the write is awaited on; `parking_lot` here
@@ -245,7 +254,11 @@ view of the write path:
 `BotStats` — `Arc<BotStats>` shared with admin handlers.
 
 - `record(&self, &BotLogEntry)` — increments `(bot_name, host) → hits` row.
-  Single `RwLock::write` per call.
+  Single `RwLock::write` per call. The row table is two levels deep —
+  `host` → `bot_name` → the row — so the hot path finds a row with two
+  **borrowed** lookups: a hit copies neither the host nor the bot name
+  (issue #335). The flat composite key it replaces had to clone both
+  strings to be looked up at all.
 - `snapshot(&self) -> (Vec<BotStatsRow>, BotStatsSummary)` — admin UI feed.
 - `top_n(&self, n) -> Vec<BotStatsRow>` — dashboard "top bots" card.
 - `snapshot_top_n(&self, n) -> (Vec<BotStatsRow>, BotStatsSummary)` — the
@@ -262,7 +275,8 @@ waits for. `snapshot_top_n` walks the map by reference and clones only the
 shows ten rows must not make the crawlers wait for the other 49 990.
 
 The row order is **total**: hits descending, then host, then bot name. The
-map key is `(bot_name, host)`, so no two rows compare equal. Without the
+table is keyed by `host` and then by `bot_name`, so no two rows compare
+equal. Without the
 last key, two crawlers with the same hit count on the same host were
 ordered by the hash map's iteration order — which flips whenever the map
 changes — and a UI that re-reads the table (the polled summary card does,
@@ -302,7 +316,10 @@ on the page without a translation change.
 
 Wires everything together. New `App` fields:
 
-- `bot_log_tx: broadcast::Sender<BotLogEntry>`
+- `bot_log_tx: LogBroadcast<Arc<BotLogEntry>>` — the live channel. It
+  is a `LogBroadcast`, so the request path does not take the channel's
+  lock while no page is subscribed (issue #335, see
+  [`access-log.md`](./access-log.md)).
 - `bot_log_recent: Arc<BotLogBuffer>`
 - `bot_stats: Arc<BotStats>`
 - `bot_writer: Option<Arc<BotLogWriter>>` — always populated (the bot log is
@@ -628,4 +645,6 @@ duckdb -c "
 | Unit | `bot_stats::tests::*` (issue #225) | `snapshot_top_n` returns the head of the full snapshot — the same rows in the same order — with the summary of the whole table; the row order is total, so a re-read after the table changed does not reshuffle the rows the hit count and the host cannot separate |
 | e2e | `admin_ui_bots_summary_endpoint_serves_the_polled_fragment` (issue #225) | A signed-in operator gets the three summary cards from `GET /api/logs/bots/summary`; an unauthenticated request is redirected to `/login` and never sees the fragment |
 | Unit | `topn::tests::*` (issue #221) | The bounded collector keeps the best `limit` items of a stream, keeps nothing when the limit is zero, and hands them back best first |
+| Unit | `log_broadcast::tests::*` (issue #335) | A send without a subscriber never reaches the channel — the request path does not take the channel's lock while nobody listens; a subscriber receives the entry; the subscriber count follows the live subscriptions, and the send is skipped again once the last one is dropped |
+| Unit | `app::tests::*` (issue #335) | The bot fan-out shares one allocation: the ring buffer, the writer queue and the live channel carry the same `Arc<BotLogEntry>` |
 | Unit | `admin::routes::logs::tests::*` (issue #221) | The `/logs/bots` and `/logs/referers` pages show the saturation banner when the pair table dropped records — with the dropped count and the cap — and no banner when it did not; the bot page shows it for a table that really hit its cap |

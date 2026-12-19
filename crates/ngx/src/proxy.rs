@@ -56,7 +56,7 @@ use pangolin_core::tun_log::error_kind;
 use pangolin_core::{
     BackendTarget, FileChunkReader, HeaderPolicy, HttpRequest, HttpResponse, ProxyCtx,
     ResponseBody, Scheme, TunLogEntry, TunLogKind, apply_proxy_policy, error_response,
-    parse_backend_to_target, serve_file_target,
+    serve_file_target,
 };
 
 use crate::App;
@@ -188,7 +188,13 @@ pub struct RequestState {
     pub method: String,
     pub path: String,
     pub host: String,
-    pub backend: String, // "tun:office" | "direct:1.2.3.4:8080" | "file://..."
+    /// The backend the request was routed to: `tun:office` |
+    /// `direct:1.2.3.4:8080` | `file://…`.
+    ///
+    /// The label is **precomputed** with the routing revision (issue
+    /// #338), so the request path does not format it per request; the
+    /// access-log entry copies it when it is built.
+    pub backend: Arc<str>,
     /// The authoritative client IP, resolved **once** per request
     /// in `request_filter` (issue #115). `None` when there is no
     /// trusted source for it — behind a CDN / LB without the
@@ -200,10 +206,15 @@ pub struct RequestState {
     /// log, so all three agree by construction.
     pub client_ip: Option<std::net::IpAddr>,
     /// The access-log `client_ip` value: the authoritative client
-    /// IP when there is one, otherwise the TCP peer, otherwise the
-    /// literal `"unknown"`. Resolved in `request_filter` from the
-    /// same snapshot as `client_ip`.
-    pub log_client_ip: String,
+    /// IP when there is one, otherwise the TCP peer.
+    ///
+    /// `None` until `request_filter` resolves it — and `None` for a
+    /// request that never got that far, whose entry carries the
+    /// literal `"unknown"` (issue #338). The value is **optional**
+    /// because the default used to be an owned `"unknown"` that the
+    /// routed path overwrote: an allocation per request for a string
+    /// nobody read.
+    pub log_client_ip: Option<String>,
     /// The TCP peer address, normalized (no port). This is the
     /// value appended to `X-Forwarded-For` — the hop path, not
     /// the visitor.
@@ -228,12 +239,6 @@ pub struct RequestState {
     /// bytes the capture accepted, unchanged. The analyst parses it
     /// off the proxy path; the proxy does not.
     pub referer: Option<String>,
-    /// `Sec-Fetch-Dest` header value — the primary signal for
-    /// "is this a top-level document navigation".
-    pub sec_fetch_dest: Option<String>,
-    /// `Accept` header value — the fallback signal, used only when
-    /// `Sec-Fetch-Dest` is absent.
-    pub accept: Option<String>,
     /// The resolved external referral, or `None` when the request
     /// is not an external document navigation.
     ///
@@ -258,9 +263,15 @@ pub struct RequestState {
     /// which was a second parse per request — and a second chance to
     /// disagree with the routing revision.
     pub target: Option<Arc<BackendTarget>>,
+    /// The backend's authority (`host:port`) — the `Host` header of a
+    /// `host_mode = Backend` request.
+    ///
+    /// Precomputed with the routing revision (issue #338): the
+    /// upstream hook used to format it per request.
+    pub host_authority: Option<Arc<str>>,
     /// The tunnel the backend is reached through; empty for a direct
     /// backend.
-    pub tun_name: String,
+    pub tun_name: Arc<str>,
     /// The **verified** bot identity, computed once per request
     /// (issue #253).
     ///
@@ -319,6 +330,24 @@ pub struct RequestState {
     pub tun_error_logged: bool,
 }
 
+/// The empty label every request starts with.
+///
+/// The request state carries an empty backend label and an empty
+/// tunnel name until the routing tells it otherwise. A fresh
+/// `Arc<str>` for either of them would be an allocation per request
+/// (issue #338) — the empty one is shared instead.
+static EMPTY_LABEL: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from(""));
+
+/// The client IP the access log carries for a request.
+///
+/// The resolved value when there is one, the literal `"unknown"`
+/// otherwise — the fallback the log has always carried.
+fn access_log_client_ip(ctx: &RequestState) -> String {
+    ctx.log_client_ip
+        .clone()
+        .unwrap_or_else(|| pangolin_core::client_ip::UNKNOWN.to_string())
+}
+
 impl Default for RequestState {
     fn default() -> Self {
         Self {
@@ -326,20 +355,19 @@ impl Default for RequestState {
             method: String::new(),
             path: String::new(),
             host: String::new(),
-            backend: String::new(),
+            backend: EMPTY_LABEL.clone(),
             client_ip: None,
-            log_client_ip: pangolin_core::client_ip::UNKNOWN.to_string(),
+            log_client_ip: None,
             peer_ip: None,
             traffic_route: pangolin_core::TrafficRoute::Unknown,
             traffic_kind: pangolin_core::TrafficKind::Http,
             host_known: false,
             referer: None,
-            sec_fetch_dest: None,
-            accept: None,
             referer_hit: None,
             site: None,
             target: None,
-            tun_name: String::new(),
+            host_authority: None,
+            tun_name: EMPTY_LABEL.clone(),
             bot: None,
             host_extractions: 0,
             upstream_attempt: 0,
@@ -377,22 +405,24 @@ impl ProxyHttp for AppProxy {
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
-        let path = session.req_header().uri.path().to_string();
-        let is_upgrade = session.is_upgrade_req();
-        log::debug!(
-            "PROXY: request_filter path={} is_ws_upgrade={}",
-            path,
-            is_upgrade
-        );
-
         // Issue #73: capture request start time + basics for access log
         ctx.start = std::time::Instant::now();
         ctx.method = session.req_header().method.as_str().to_string();
-        ctx.path = path.clone();
+        // The path is copied **once**: the ACME short-circuit and the
+        // access log both read it, and the second copy was an
+        // allocation per request (issue #338).
+        ctx.path = session.req_header().uri.path().to_string();
         ctx.host = host_from_session(session, ctx);
 
-        // Referer log (inbound external referrals): capture the three
-        // headers the classification needs, in one place on the hot
+        let is_upgrade = session.is_upgrade_req();
+        log::debug!(
+            "PROXY: request_filter path={} is_ws_upgrade={}",
+            ctx.path,
+            is_upgrade
+        );
+
+        // Referer log (inbound external referrals): capture the
+        // header the classification needs, in one place on the hot
         // path.
         //
         // The capture is unconditional — the referer log is always on
@@ -405,6 +435,12 @@ impl ProxyHttp for AppProxy {
         // link, and the referrer *host* — the only thing the
         // classification and the rollup use — is already captured
         // in the first few bytes.
+        //
+        // The `Referer` value is copied because the access log takes
+        // its ownership. The other two — `Sec-Fetch-Dest` and
+        // `Accept` — are read **in place**, at the moment the
+        // classification needs them: the state carried a copy of
+        // each for a single read (issue #338).
         ctx.referer = session
             .req_header()
             .headers
@@ -412,28 +448,21 @@ impl ProxyHttp for AppProxy {
             .and_then(|v| v.to_str().ok())
             .filter(|v| !v.is_empty() && v.len() <= MAX_REFERRER_HEADER_LEN)
             .map(String::from);
-        ctx.sec_fetch_dest = session
-            .req_header()
-            .headers
-            .get("sec-fetch-dest")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
-        ctx.accept = session
-            .req_header()
-            .headers
-            .get("accept")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
 
         // The TCP peer, resolved once per request.
         let peer = peer_addr_std(session);
+        // The **normalized** peer address, resolved once per request:
+        // it is the hop the `X-Forwarded-For` chain names, the
+        // visitor's own address in direct mode, and the fallback of
+        // the rate limiter's client address (issue #338).
+        let peer_ip = peer.map(|a| pangolin_core::client_ip::normalize_addr(a.ip()));
 
         // ── ACME HTTP-01 short-circuit (issue #54) ─────────────
         //
         // Answered before the site lookup: an ACME challenge is
         // about a domain, not about a site, and it is exempt from
         // the origin guard by construction.
-        if let Some(token) = crate::acme::parse_http01_path(&path) {
+        if let Some(token) = crate::acme::parse_http01_path(&ctx.path) {
             let cert_dir = self.app.cert_manager.cert_dir.clone();
             match crate::acme::read_http01_challenge(&cert_dir, token).await {
                 Ok(Some(body)) => {
@@ -463,12 +492,12 @@ impl ProxyHttp for AppProxy {
                     return Ok(true);
                 }
                 Ok(None) => {
-                    debug!("ACME HTTP-01 not found: path={}", path);
+                    debug!("ACME HTTP-01 not found: path={}", ctx.path);
                     let _ = session.respond_error(404).await;
                     return Ok(true);
                 }
                 Err(e) => {
-                    error!("ACME HTTP-01 read error for {}: {}", path, e);
+                    error!("ACME HTTP-01 read error for {}: {}", ctx.path, e);
                     let _ = session.respond_error(500).await;
                     return Ok(true);
                 }
@@ -486,14 +515,14 @@ impl ProxyHttp for AppProxy {
         //
         // The host was extracted once, at the top of this function —
         // the upstream hooks read it from the request state instead
-        // of asking the session again (issue #253).
-        let host = ctx.host.clone();
-
+        // of asking the session again (issue #253). It is **borrowed**
+        // here: the lookup normalizes it into a `Cow`, and a copy of
+        // the raw host was an allocation per request (issue #338).
         let indexes = self.app.indexes.load_full();
-        let site = match pangolin_core::index::lookup_site(&indexes, &host) {
+        let site = match pangolin_core::index::lookup_site(&indexes, &ctx.host) {
             Some(s) => s.clone(),
             None => {
-                debug!("No site found for host: {}", host);
+                debug!("No site found for host: {}", ctx.host);
                 let _ = session.respond_error(404).await;
                 return Ok(true);
             }
@@ -527,7 +556,24 @@ impl ProxyHttp for AppProxy {
         // different site of ours — or to no site of ours at all. A
         // referral inside the current site is internal and is not
         // recorded.
-        ctx.referer_hit = classify_referer(ctx, &site.name, &indexes.domain);
+        ctx.referer_hit = classify_referer(
+            ctx,
+            &site.name,
+            &indexes.domain,
+            // The two signals the classification reads, borrowed from
+            // the request headers: they are read once, right here
+            // (issue #338).
+            session
+                .req_header()
+                .headers
+                .get("sec-fetch-dest")
+                .and_then(|v| v.to_str().ok()),
+            session
+                .req_header()
+                .headers
+                .get("accept")
+                .and_then(|v| v.to_str().ok()),
+        );
 
         // The host is known from here on — a rate-limited request is
         // still attributed to its host in the traffic side-channel.
@@ -558,7 +604,7 @@ impl ProxyHttp for AppProxy {
             .map(|names| names.as_ref())
             .unwrap_or_default();
         let first_level = snapshot_first_level_headers(first_level_names, session);
-        let pgl = pangolin_core::pgl::resolve_headers_from_snapshot(
+        let mut pgl = pangolin_core::pgl::resolve_headers_from_snapshot(
             &provider_cfg,
             peer,
             &first_level,
@@ -572,17 +618,21 @@ impl ProxyHttp for AppProxy {
                 .filter(|_| cfg.pgl_headers_enabled),
         );
         ctx.client_ip = pgl.client_ip;
-        ctx.log_client_ip = pangolin_core::client_ip::log_value(pgl.client_ip, peer);
-        ctx.peer_ip = peer.map(|a| pangolin_core::client_ip::normalize_addr(a.ip()).to_string());
-        // Strip any client-supplied copies of the four gateway
-        // headers and write pangolin's own values. The stripping is
-        // unconditional — a client must never be able to impersonate
-        // a gateway header, even when the headers are disabled.
-        apply_pgl_headers(session, cfg.pgl_headers_enabled, &pgl);
+        ctx.log_client_ip = Some(pangolin_core::client_ip::log_value(pgl.client_ip, peer));
+        ctx.peer_ip = peer_ip.map(|ip| ip.to_string());
+        // The gateway header values are built **before** the bot
+        // identity is taken out of them: the country and the region
+        // are borrowed from the request headers, and the header map
+        // cannot be borrowed mutably while they are alive (issue
+        // #338).
+        //
+        // They are only built when the headers are enabled: a value
+        // that is never written must not warn about being illegal.
+        let pgl_values = cfg.pgl_headers_enabled.then(|| pgl_header_values(&pgl));
         // The verified bot identity travels with the request: the
         // rate limiter and the bot log need it, and the gateway
         // headers above already used it (issue #253).
-        ctx.bot = pgl.bot;
+        ctx.bot = pgl.bot.take();
 
         // ── SSE / streaming response detection ────────────────
         // A streaming response (SSE) used to need a hand-written
@@ -639,7 +689,6 @@ impl ProxyHttp for AppProxy {
         // to `/tunnel` on the *proxy* port is ordinary site traffic
         // and stays guarded.
         if provider_cfg.origin_guard_enabled {
-            let peer_ip = peer.map(|a| pangolin_core::client_ip::normalize_addr(a.ip()));
             // The whole provider table is read once, through a guard
             // that lives only as long as the two synchronous
             // questions below (issue #331): a provider without
@@ -700,7 +749,7 @@ impl ProxyHttp for AppProxy {
                     403,
                     None,
                     "text/html; charset=utf-8",
-                    &site_custom_403_body(limit_cfg.as_deref()),
+                    site_custom_403_body(limit_cfg.as_deref()),
                 )
                 .await;
                 return Ok(true);
@@ -720,9 +769,7 @@ impl ProxyHttp for AppProxy {
         // header, or the TCP peer in direct mode); when it is
         // unavailable the TCP peer is used instead. A request
         // without any client IP is neither counted nor limited.
-        let limit_ip = ctx
-            .client_ip
-            .or_else(|| peer.map(|a| pangolin_core::client_ip::normalize_addr(a.ip())));
+        let limit_ip = ctx.client_ip.or(peer_ip);
         // The bot identity is the one the `P-Known-Bot` computation
         // produced — but only when the gateway headers are on:
         // `resolve_headers` skips the verification when they are off,
@@ -757,8 +804,8 @@ impl ProxyHttp for AppProxy {
                 // — the limiter records it for a rejected client, so
                 // no second header read is needed.
                 let geo = pangolin_core::ratelimit::ClientGeo {
-                    country: pgl.country.as_deref(),
-                    region: pgl.region.as_deref(),
+                    country: pgl.country,
+                    region: pgl.region,
                 };
                 self.app.rate_limiter.check(
                     &site.name,
@@ -798,7 +845,7 @@ impl ProxyHttp for AppProxy {
                         403,
                         None,
                         "text/html; charset=utf-8",
-                        &site_custom_403_body(Some(limit_cfg.as_ref())),
+                        site_custom_403_body(Some(limit_cfg.as_ref())),
                     )
                     .await;
                     return Ok(true);
@@ -868,16 +915,18 @@ impl ProxyHttp for AppProxy {
                             403,
                             None,
                             "text/html; charset=utf-8",
-                            &site_custom_403_body(Some(limit_cfg.as_ref())),
+                            site_custom_403_body(Some(limit_cfg.as_ref())),
                         )
                         .await;
                         return Ok(true);
                     }
                     // The site's own page wins; otherwise the
-                    // built-in default page is served.
-                    let body = match limit_cfg.policy.custom_429_body.as_deref() {
-                        Some(custom) if !custom.trim().is_empty() => custom.to_string(),
-                        _ => pangolin_core::ratelimit::default_429_page(retry_after),
+                    // built-in default page is served. The page was
+                    // built with the routing revision, so a rejection
+                    // does not copy it (issue #338).
+                    let body = match limit_cfg.pages.custom_429.as_ref() {
+                        Some(custom) => custom.clone(),
+                        None => pangolin_core::ratelimit::default_429_page_bytes(retry_after),
                     };
                     respond_rejection(
                         session,
@@ -892,35 +941,65 @@ impl ProxyHttp for AppProxy {
             }
         }
 
-        // Parse backend into a typed target.
+        // ── The gateway headers ─────────────────────────────────
+        //
+        // Strip any client-supplied copies of the four gateway
+        // headers and write pangolin's own values. The stripping is
+        // unconditional — a client must never be able to impersonate
+        // a gateway header, even when the headers are disabled.
+        //
+        // The write happens **here**, after the rate limiter and not
+        // next to the resolution above: the country and the region
+        // are borrowed from the request headers, and a header map
+        // cannot be borrowed mutably while they are alive. The rate
+        // limiter reads the geo, so it has to come first (issue
+        // #338).
+        //
+        // A request the gateway rejects above never reaches a
+        // backend, so its gateway headers are never seen by anybody.
+        apply_pgl_headers(session, pgl_values.as_ref());
+
+        // The backend, parsed when the routing revision was built.
         //
         // The target travels with the request: the upstream hooks used
         // to parse the site's backend again — a second parse per
         // request, and a second chance to disagree with the routing
-        // revision (issue #253).
-        let (tun_name, target) = match parse_backend_to_target(&site.backend) {
-            Ok(v) => v,
+        // revision (issue #253). The parse itself moved into the
+        // revision, so the request path only reads the result
+        // (issue #338).
+        let Some(backend) = indexes.backends.get(&site.name) else {
+            error!(
+                "Invalid backend for site {}: no backend in the revision",
+                site.name
+            );
+            let _ = session.respond_error(502).await;
+            return Ok(true);
+        };
+        let target = match &backend.target {
+            Ok(target) => target.clone(),
             Err(e) => {
                 error!("Invalid backend for site {}: {}", site.name, e);
                 let _ = session.respond_error(502).await;
                 return Ok(true);
             }
         };
-        ctx.tun_name = tun_name.clone();
+        ctx.tun_name = backend.tun_name.clone();
+        // The site's backend authority travels with the request: the
+        // `Host` header of a `host_mode = Backend` request is the
+        // backend's authority, and formatting it per request was an
+        // allocation per request (issue #338).
+        ctx.host_authority = backend.host_authority.clone();
         // The site travels with the request for the same reason: the
         // upstream hooks read the routing entry from here, so they
         // cannot see a newer revision than the one that served the
         // request.
         ctx.site = Some(site.clone());
 
-        // Issue #73: record backend string for access log
-        ctx.backend = if tun_name.is_empty() {
-            format!("direct:{}", target.authority())
-        } else {
-            format!("tun:{}", tun_name)
-        };
-        let is_file_backend = matches!(target, BackendTarget::File { .. });
-        ctx.traffic_route = if !tun_name.is_empty() {
+        // Issue #73: record backend string for access log. The label
+        // is precomputed with the revision (issue #338).
+        ctx.backend = backend.label.clone();
+        let is_file_backend = matches!(target.as_ref(), BackendTarget::File { .. });
+        ctx.traffic_route = if !ctx.tun_name.is_empty() {
             pangolin_core::TrafficRoute::Tunnel
         } else if is_file_backend {
             pangolin_core::TrafficRoute::File
@@ -930,7 +1009,6 @@ impl ProxyHttp for AppProxy {
         // The target travels with the request under a handle, so the
         // upstream hooks read the very same value instead of parsing
         // the site's backend again.
-        let target = Arc::new(target);
         ctx.target = Some(target.clone());
 
         // ── SSE / streaming response ──────────────────────────
@@ -964,7 +1042,7 @@ impl ProxyHttp for AppProxy {
                 {
                     warn!(
                         "SSE: refused on file:// backend for {} (file:// has no streaming concept)",
-                        host
+                        ctx.host
                     );
                 }
                 respond_streaming_unsupported_on_file(session).await;
@@ -981,7 +1059,7 @@ impl ProxyHttp for AppProxy {
             ctx.traffic_kind = traffic_kind_for(is_upgrade, is_streaming);
             debug!(
                 "SSE: pingora-native streaming {} → {}",
-                host,
+                ctx.host,
                 target.authority()
             );
         }
@@ -1010,10 +1088,10 @@ impl ProxyHttp for AppProxy {
             {
                 warn!(
                     "WS upgrade: refused on file:// backend for {} (no host:port to dial)",
-                    host
+                    ctx.host
                 );
             }
-            if tun_name.is_empty() {
+            if ctx.tun_name.is_empty() {
                 // The direct path has no tunnel to refuse: the
                 // access log is the side channel that keeps the
                 // per-request trace.
@@ -1039,7 +1117,7 @@ impl ProxyHttp for AppProxy {
         // Only when tun_name is empty — otherwise the file
         // lives on the tun's machine and must be served
         // from there.
-        if tun_name.is_empty()
+        if ctx.tun_name.is_empty()
             && let BackendTarget::File { doc_root } = &*target
         {
             let path_and_query = session
@@ -1061,20 +1139,24 @@ impl ProxyHttp for AppProxy {
             // the file-serve path stays consistent with the
             // v8 invariant of "all 18 combinations behave
             // identically."
-            let original_host = ctx.host.clone();
             let scheme = match session.req_header().uri.scheme_str() {
                 Some("https") => Scheme::Https,
                 _ => Scheme::Http,
             };
-            let proxy_ctx = ProxyCtx {
-                original_host,
-                original_scheme: scheme,
-                host_mode: site.host_mode,
-                host_custom: site.host_custom.clone(),
-                // The TCP peer, resolved once in `request_filter`.
-                peer_ip: ctx.peer_ip.clone(),
-            };
-            apply_proxy_policy(&mut req, &proxy_ctx);
+            {
+                // The policy context **borrows** the values the
+                // request state already holds: the host, the site's
+                // custom host name and the peer address (issue #338).
+                let proxy_ctx = ProxyCtx {
+                    original_host: &ctx.host,
+                    original_scheme: scheme,
+                    host_mode: site.host_mode,
+                    host_custom: site.host_custom.as_deref(),
+                    // The TCP peer, resolved once in `request_filter`.
+                    peer_ip: ctx.peer_ip.as_deref(),
+                };
+                apply_proxy_policy(&mut req, &proxy_ctx);
+            }
             // The file is resolved and read off the worker thread
             // (issue #332): the answer is the whole response, and a
             // big file is streamed rather than held in memory.
@@ -1117,7 +1199,7 @@ impl ProxyHttp for AppProxy {
         // A `file://` backend is the one case the splice cannot
         // carry: the file lives on the tun's machine and the tunnel
         // only dials a host:port, so there is nothing to relay.
-        if !tun_name.is_empty() {
+        if !ctx.tun_name.is_empty() {
             if is_file_backend {
                 // The warning is written **once per routing revision**
                 // (issue #327); the tun log's refusal row below is the
@@ -1130,7 +1212,7 @@ impl ProxyHttp for AppProxy {
                     warn!(
                         "tunnel: refused a file:// backend for {} — the tunnel relays \
                          bytes to a host:port and cannot serve a local file",
-                        host
+                        ctx.host
                     );
                 }
                 record_tun_refusal(
@@ -1150,14 +1232,14 @@ impl ProxyHttp for AppProxy {
             // is still there for an operator who asks for it.
             debug!(
                 "Tunnel: {} → tun {} ({})",
-                host,
-                tun_name,
+                ctx.host,
+                ctx.tun_name,
                 target.authority()
             );
         }
 
         // ── direct path (Http/Https) → fall through to pingora ──
-        debug!("Direct proxy: {} → {}", host, target.authority());
+        debug!("Direct proxy: {} → {}", ctx.host, target.authority());
         Ok(false)
     }
 
@@ -1209,7 +1291,6 @@ impl ProxyHttp for AppProxy {
         upstream: &mut RequestHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        let original_host = ctx.host.clone();
         let scheme = match session.req_header().uri.scheme_str() {
             Some("https") => Scheme::Https,
             _ => Scheme::Http,
@@ -1217,40 +1298,35 @@ impl ProxyHttp for AppProxy {
         let Some(site) = ctx.site.clone() else {
             // No site: the request never got past the site lookup.
             // Keep the client's Host.
-            if !original_host.is_empty() {
-                upstream
-                    .insert_header("Host", original_host.as_bytes())
-                    .ok();
+            if !ctx.host.is_empty() {
+                upstream.insert_header("Host", ctx.host.as_bytes()).ok();
             }
             return Ok(());
         };
 
-        // The proxy context the policy rules read.
+        // The proxy context the policy rules read. It **borrows** the
+        // values the request state already holds — the host, the
+        // site's custom host name and the peer address (issue #338).
         let policy_ctx = ProxyCtx {
-            original_host: original_host.clone(),
+            original_host: &ctx.host,
             original_scheme: scheme,
             host_mode: site.host_mode,
-            host_custom: site.host_custom.clone(),
+            host_custom: site.host_custom.as_deref(),
             // The TCP peer, resolved once in `request_filter`. It is
             // the value appended to `X-Forwarded-For` — the hop
             // path, not the visitor (the visitor travels in
             // `P-Client-Ip`). `None` only happens in tests that
             // fabricate a session without a peer address, in which
             // case we degrade gracefully.
-            peer_ip: ctx.peer_ip.clone(),
+            peer_ip: ctx.peer_ip.as_deref(),
         };
 
         // host_mode=Backend: the executor (pingora upstream peer)
         // dials the backend, so the Host header should be the
-        // backend's authority. We know it from the target the
-        // request state carries.
-        let backend_authority = match ctx.target.as_deref() {
-            Some(BackendTarget::Http { host, port, .. })
-            | Some(BackendTarget::Https { host, port, .. }) => {
-                Some(pangolin_core::proxy::authority_of(host, *port))
-            }
-            _ => None,
-        };
+        // backend's authority. It was computed with the routing
+        // revision, so the request path does not format it (issue
+        // #338).
+        let backend_authority = ctx.host_authority.as_deref();
 
         // The `X-Forwarded-For` chain the client sent, if any: the
         // policy appends the hop to it.
@@ -1272,7 +1348,7 @@ impl ProxyHttp for AppProxy {
         }
 
         // Apply the rewrites.
-        rewrite_upstream_headers(upstream, &policy_ctx, backend_authority.as_deref());
+        rewrite_upstream_headers(upstream, &policy_ctx, backend_authority);
         Ok(())
     }
 
@@ -1557,7 +1633,7 @@ fn record_tun_error_row(app: &Arc<App>, session: &Session, ctx: &RequestState, e
             Some(ctx.method.clone()),
             Some(ctx.path.clone()),
             Some(ctx.host.clone()),
-            Some(ctx.log_client_ip.clone()),
+            Some(access_log_client_ip(ctx)),
         ),
     };
     app.push_tun_log(TunLogEntry {
@@ -1578,7 +1654,7 @@ fn record_tun_error_row(app: &Arc<App>, session: &Session, ctx: &RequestState, e
         client_ip,
         error_kind: Some(tun_error_kind(e.etype().as_str()).to_string()),
         error: error_reason(e),
-        ..TunLogEntry::new(TunLogKind::Error, ctx.tun_name.clone())
+        ..TunLogEntry::new(TunLogKind::Error, ctx.tun_name.to_string())
     });
 }
 
@@ -1772,7 +1848,7 @@ async fn upstream_peer_for(
     let Some(target) = ctx.target.clone() else {
         return Err(Error::new_str("no backend target"));
     };
-    let tun_name = ctx.tun_name.as_str();
+    let tun_name: &str = &ctx.tun_name;
     if !tun_name.is_empty() {
         return Ok(Box::new(tunnel_peer(app, tun_name, &target)?));
     }
@@ -1868,7 +1944,7 @@ fn prepend_base_path(upstream: &mut RequestHeader, base_path: &str) -> Result<()
 /// left exactly as it was.
 pub fn rewrite_upstream_headers(
     upstream: &mut RequestHeader,
-    policy_ctx: &ProxyCtx,
+    policy_ctx: &ProxyCtx<'_>,
     backend_authority: Option<&str>,
 ) {
     // The `X-Forwarded-For` chain the client sent, if any: the
@@ -1902,9 +1978,20 @@ pub fn rewrite_upstream_headers(
 /// The rest of the values are kept because a header may legitimately
 /// carry several of them (`Set-Cookie`, an RFC 7239 `Forwarded`
 /// chain) — dropping them would lose the client's data.
+///
+/// The values are **counted** before they are collected: a header
+/// with zero or one value is the common case, and collecting it into
+/// a `Vec` was an allocation per rewritten header (issue #338).
 fn set_first_header(upstream: &mut RequestHeader, name: &'static str, value: &str) {
-    let existing: Vec<HeaderValue> = upstream.headers.get_all(name).iter().cloned().collect();
-    // `insert_header` replaces **every** value under the name …
+    let existing = upstream.headers.get_all(name);
+    // `insert_header` replaces **every** value under the name, so
+    // the ones we want to keep have to be collected first — but only
+    // when there is more than the value the insert overwrites.
+    if existing.iter().count() <= 1 {
+        upstream.insert_header(name, value).ok();
+        return;
+    }
+    let existing: Vec<HeaderValue> = existing.iter().cloned().collect();
     if upstream.insert_header(name, value).is_err() {
         return;
     }
@@ -2236,11 +2323,13 @@ async fn respond_streaming_unsupported_on_file(session: &mut Session) {
 /// otherwise. Used for **every** gateway-produced 403 — the origin
 /// guard and the IP-blacklist rule — while a 403 produced by the
 /// upstream backend is passed through unchanged (issue #122).
-fn site_custom_403_body(limit_cfg: Option<&pangolin_core::ratelimit::SiteLimitConfig>) -> String {
+///
+/// The page is **borrowed**: it was built with the routing revision,
+/// so a rejection does not copy it (issue #338).
+fn site_custom_403_body(limit_cfg: Option<&pangolin_core::ratelimit::SiteLimitConfig>) -> &Bytes {
     limit_cfg
-        .and_then(|c| c.policy.custom_403_body.as_deref())
-        .map(|body| body.to_string())
-        .unwrap_or_else(pangolin_core::ratelimit::default_403_page)
+        .and_then(|c| c.pages.custom_403.as_ref())
+        .unwrap_or(&pangolin_core::ratelimit::DEFAULT_403_PAGE_BYTES)
 }
 
 /// Answer a request the gateway itself rejected.
@@ -2250,12 +2339,15 @@ fn site_custom_403_body(limit_cfg: Option<&pangolin_core::ratelimit::SiteLimitCo
 /// a `Retry-After` header with the number of seconds left in the
 /// counting window that tripped, and its body is the site's custom
 /// page or the built-in default one.
+///
+/// The body is **bytes**: the page was built with the routing
+/// revision, so a rejection does not copy it (issue #338).
 async fn respond_rejection(
     session: &mut Session,
     status: u16,
     retry_after: Option<u64>,
     content_type: &str,
-    body: &str,
+    body: &Bytes,
 ) {
     let mut hdr = match ResponseHeader::build(status, None) {
         Ok(h) => h,
@@ -2277,10 +2369,7 @@ async fn respond_rejection(
         warn!("failed to write {status} response header: {e}");
         return;
     }
-    if let Err(e) = session
-        .write_response_body(Some(Bytes::from(body.to_string())), true)
-        .await
-    {
+    if let Err(e) = session.write_response_body(Some(body.clone()), true).await {
         warn!("failed to write {status} response body: {e}");
     }
 }
@@ -2341,18 +2430,36 @@ fn snapshot_first_level_headers<'a>(
 /// gated by `pgl_headers_enabled` — but the names are still
 /// stripped when the headers are disabled, so a client can never
 /// impersonate them.
-fn apply_pgl_headers(session: &mut Session, enabled: bool, pgl: &pangolin_core::PglHeaders) {
+///
+/// The values are **owned** header values: they are built before the
+/// header map is mutated, because the country and the region are
+/// borrowed from that very map (issue #338).
+fn apply_pgl_headers(session: &mut Session, values: Option<&[(&'static str, HeaderValue); 4]>) {
     let req = session.req_header_mut();
     for name in pangolin_core::pgl::PGL_HEADER_NAMES {
         req.remove_header(name);
     }
-    if !enabled {
+    let Some(values) = values else {
         return;
+    };
+    for (name, value) in values {
+        req.insert_header(*name, value.clone()).ok();
     }
-    for (name, value) in pgl.to_pairs() {
-        req.insert_header(name, legal_header_value(name, &value))
-            .ok();
-    }
+}
+
+/// The four gateway header values, as owned header values.
+///
+/// The values are **copied** out of the request headers before the
+/// header map is mutated: the country and the region are borrowed
+/// from it, and a borrowed value cannot outlive the mutation (issue
+/// #338). The client IP is the one value that has to be built
+/// anyway — an address has no borrowed form.
+fn pgl_header_values(pgl: &pangolin_core::PglHeaders<'_>) -> [(&'static str, HeaderValue); 4] {
+    let pairs = pgl.to_pairs();
+    std::array::from_fn(|index| {
+        let (name, value) = &pairs[index];
+        (*name, legal_header_value(name, value))
+    })
 }
 
 /// The header values already warned about.
@@ -2421,16 +2528,15 @@ fn classify_referer(
     ctx: &RequestState,
     current_site: &str,
     domain: &std::collections::HashMap<String, Arc<pangolin_core::Site>>,
+    sec_fetch_dest: Option<&str>,
+    accept: Option<&str>,
 ) -> Option<pangolin_core::RefererHit> {
     let raw = ctx.referer.as_deref()?;
     // Document-ness is checked first: it is a header lookup plus a
     // substring compare, while the parse allocates two `String`s. A
     // subresource request carries the same `Referer` as its parent
     // page, so most requests that reach this point fail here.
-    if !pangolin_core::referer::is_document_request(
-        ctx.sec_fetch_dest.as_deref(),
-        ctx.accept.as_deref(),
-    ) {
+    if !pangolin_core::referer::is_document_request(sec_fetch_dest, accept) {
         return None;
     }
     let hit = pangolin_core::referer::parse_referer(raw)?;
@@ -2484,8 +2590,9 @@ fn record_access_log(
         host: std::mem::take(&mut ctx.host),
         status,
         duration_ms,
-        backend: std::mem::take(&mut ctx.backend),
-        client_ip: std::mem::take(&mut ctx.log_client_ip),
+        backend: ctx.backend.to_string(),
+        client_ip: std::mem::take(&mut ctx.log_client_ip)
+            .unwrap_or_else(|| pangolin_core::client_ip::UNKNOWN.to_string()),
         // The only copy of the User-Agent on the request path: it is
         // read in place from the request headers and copied once,
         // here, into the entry. Consumed by `App::push_access_log`'s
@@ -2543,7 +2650,7 @@ fn record_tun_request(app: &Arc<App>, ctx: &RequestState, entry: &pangolin_core:
         status: Some(entry.status),
         duration_ms: Some(entry.duration_ms),
         client_ip: Some(entry.client_ip.clone()),
-        ..TunLogEntry::new(TunLogKind::Request, ctx.tun_name.clone())
+        ..TunLogEntry::new(TunLogKind::Request, ctx.tun_name.to_string())
     });
 }
 
@@ -2574,10 +2681,10 @@ fn record_tun_refusal(app: &Arc<App>, ctx: &RequestState, status: u16, reason: &
         host: Some(ctx.host.clone()),
         status: Some(status),
         duration_ms: Some(ctx.start.elapsed().as_millis() as u64),
-        client_ip: Some(ctx.log_client_ip.clone()),
+        client_ip: Some(access_log_client_ip(ctx)),
         error_kind: Some(error_kind::UNSUPPORTED_BACKEND.to_string()),
         error: Some(reason.to_string()),
-        ..TunLogEntry::new(TunLogKind::Error, ctx.tun_name.clone())
+        ..TunLogEntry::new(TunLogKind::Error, ctx.tun_name.to_string())
     });
 }
 

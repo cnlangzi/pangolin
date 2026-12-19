@@ -97,6 +97,20 @@ further work, because
 The pure value computation lives in `pangolin-core::pgl` so it can
 be unit-tested without pingora.
 
+**The values are borrowed, not copied** (issue #338). The country and
+the region are read out of the request headers, and the resolved
+values (`PglHeaders`) borrow them: a copy per request was an
+allocation per value. The four `(name, value)` pairs are a
+fixed-size array — the same four headers, every time — and the client
+IP is the only value that has to be built.
+
+The headers are written **after** the rate limiter has read the geo
+(it records the country and the region of a rejected client). A
+header map cannot be borrowed mutably while the values borrowed from
+it are alive, and the geo is the last consumer of them. A request the
+gateway rejects never reaches a backend, so its gateway headers are
+never seen by anybody.
+
 ## Client-IP resolution
 
 | provider | Authoritative client IP |

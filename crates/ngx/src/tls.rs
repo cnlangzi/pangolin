@@ -37,8 +37,8 @@
 //!     writes HTTP/1.1 into the tunnel stream.
 //!   - **WebSocket/TCP** — the fallback transport, which layers
 //!     `tokio-yamux` over the WebSocket — offers **HTTP/1.1 only**.
-//!     The `tokio-yamux 0.3.18` stream-state race breaks the h2 +
-//!     tunnel path (issue #66 / commit `0c35ede`).
+//!     The `tokio-yamux` stream-state race breaks the h2 + tunnel
+//!     path (issue #66 / commit `0c35ede`).
 //!   - **offline / unknown** — HTTP/1.1 only, conservatively: a tun
 //!     that comes back on the fallback must not be offered h2.
 //! - Otherwise the listener follows `config.tls.enable_h2`.
@@ -458,7 +458,7 @@ fn install_dynamic_alpn(settings: &mut pingora::listeners::tls::TlsSettings, app
 /// - Tunnel sites on the **WebSocket/TCP fallback** (or on no session at
 ///   all — offline, or the transport is unknown): `http/1.1` ONLY. If
 ///   the client doesn't offer it, return `NOACK`. Never fall back to
-///   `h2` — h2 + yamux tunnel trips tokio-yamux 0.3.18's stream-state
+///   `h2` — h2 + yamux tunnel trips the `tokio-yamux` stream-state
 ///   race (issue #66 / commit `0c35ede`), and pingora then emits
 ///   `400 Bad Request: missing required Host header`. Modern browsers
 ///   automatically retry with h1 when h2 isn't advertised, so NOACK is

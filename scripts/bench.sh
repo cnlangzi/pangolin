@@ -2,7 +2,7 @@
 # Reproducible local load-test baseline for the data plane (issue #324).
 #
 # One command starts an isolated backend, gateway, and tun in a temporary
-# directory, runs six fixed scenarios, and prints a copy-pasteable summary.
+# directory, runs seven fixed scenarios, and prints a copy-pasteable summary.
 # Every process and file it creates is cleaned up on exit, including on
 # failure or Ctrl-C. It never touches the repository's ngx.yml or pangolin.db,
 # and it needs neither root nor changes to /etc/hosts.
@@ -325,6 +325,12 @@ cache:
   dir: "${TMP_DIR}/cache"
   min_uses: 1
   ttl: 3600
+  # The memory tier's limits are written out, so the scenarios do not
+  # depend on the defaults: the 1 MiB asset of the cache-hit-big
+  # scenario has to stay in the memory tier for the scenario to
+  # measure what it says it measures.
+  memory_size: 67108864
+  memory_max_object_size: 2097152
 acme:
   cert_dir: "${TMP_DIR}/certs"
 log:
@@ -369,6 +375,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PLAIN_BODY = b"ok\n"
 CSS_BODY = b"body { margin: 0; }\n"
+# The big asset is exactly 1 MiB: the cache-hit-big scenario measures
+# what a hit costs when the body is worth copying.
+BIG_BODY_SIZE = 1024 * 1024
+BIG_CSS_BODY = (b".x{color:red}\n" * (BIG_BODY_SIZE // 14 + 1))[:BIG_BODY_SIZE]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -382,6 +392,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain")
         elif path == "/asset.css":
             body = CSS_BODY
+            self.send_response(200)
+            self.send_header("Content-Type", "text/css")
+            self.send_header("Cache-Control", "public, max-age=3600")
+        elif path == "/asset-big.css":
+            body = BIG_CSS_BODY
             self.send_response(200)
             self.send_header("Content-Type", "text/css")
             self.send_header("Cache-Control", "public, max-age=3600")
@@ -565,13 +580,16 @@ TUN_PID=$!
 wait_for_http "tun backend" "http://127.0.0.1:${HTTP_PORT}/plain" "tun.bench.test" "0" "$TUN_PID"
 log_msg "tun backend ready"
 
-# Warm the cache-hit asset before timing any scenario.
-warm_i=0
-while [ "$warm_i" -lt 3 ]; do
-    if ! http_probe "http://127.0.0.1:${HTTP_PORT}/asset.css" "cache.bench.test" "0"; then
-        fail "cache warm-up request failed"
-    fi
-    warm_i=$((warm_i + 1))
+# Warm the cache-hit assets before timing any scenario: the scenarios
+# measure hits, not the first request that fills the cache.
+for warm_path in /asset.css /asset-big.css; do
+    warm_i=0
+    while [ "$warm_i" -lt 3 ]; do
+        if ! http_probe "http://127.0.0.1:${HTTP_PORT}${warm_path}" "cache.bench.test" "0"; then
+            fail "cache warm-up request failed"
+        fi
+        warm_i=$((warm_i + 1))
+    done
 done
 
 # ── Gateway CPU sampling and result parsing ────────────────────────────────
@@ -770,6 +788,7 @@ run_scenario() {
 run_scenario "direct-http" "http://127.0.0.1:${HTTP_PORT}/plain" "direct.bench.test" "0"
 run_scenario "tun-backend" "http://127.0.0.1:${HTTP_PORT}/plain" "tun.bench.test" "0"
 run_scenario "cache-hit" "http://127.0.0.1:${HTTP_PORT}/asset.css" "cache.bench.test" "0"
+run_scenario "cache-hit-big" "http://127.0.0.1:${HTTP_PORT}/asset-big.css" "cache.bench.test" "0"
 run_scenario "tls-new-connection" "https://localhost:${HTTPS_PORT}/plain" "localhost" "1"
 run_scenario "rl-off" "http://127.0.0.1:${HTTP_PORT}/plain" "rl-off.bench.test" "0"
 run_scenario "rl-on" "http://127.0.0.1:${HTTP_PORT}/plain" "rl-on.bench.test" "0"

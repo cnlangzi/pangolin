@@ -77,6 +77,76 @@ fn the_provider_header_names_are_precomputed_into_the_revision() {
     assert_eq!(names.as_ref(), provider.first_level_headers());
 }
 
+/// The backend of a site is parsed **once**, with the routing
+/// revision (issue #338).
+///
+/// The request path used to parse the site's backend on every
+/// request — the target, the tunnel name, the access-log label and
+/// the backend's authority were all rebuilt per request.
+#[test]
+fn the_backend_is_parsed_into_the_revision() {
+    let sites = vec![make_site("app", "http://127.0.0.1:8080")];
+    let domains = vec![make_domain("app.example.com", "app")];
+    let idx = Indexes::build(sites, domains);
+
+    let backend = idx
+        .backends
+        .get("app")
+        .expect("every site carries its backend");
+    assert_eq!(&*backend.tun_name, "", "a direct backend has no tunnel");
+    assert_eq!(&*backend.label, "direct:127.0.0.1:8080");
+    assert_eq!(
+        backend.host_authority.as_deref(),
+        Some("127.0.0.1:8080"),
+        "the authority is the Host header of a `host_mode = Backend` request"
+    );
+    let target = backend.target.as_ref().expect("the backend parses");
+    assert!(
+        matches!(target.as_ref(), BackendTarget::Http { host, port, .. }
+        if host == "127.0.0.1" && *port == 8080)
+    );
+}
+
+/// A tunnelled backend carries the tunnel's name, and its label is
+/// the tunnel's — not the backend's authority.
+#[test]
+fn a_tunnelled_backend_carries_its_tun() {
+    let sites = vec![make_site("app", "office:http://10.0.0.1:9000")];
+    let domains = vec![make_domain("app.example.com", "app")];
+    let idx = Indexes::build(sites, domains);
+
+    let backend = idx
+        .backends
+        .get("app")
+        .expect("every site carries its backend");
+    assert_eq!(&*backend.tun_name, "office");
+    assert_eq!(&*backend.label, "tun:office");
+    assert_eq!(backend.host_authority.as_deref(), Some("10.0.0.1:9000"));
+}
+
+/// A backend that does not parse keeps its **error** in the revision:
+/// the request path answers it with a 502 and logs the very text the
+/// parse error produced (issue #338).
+#[test]
+fn a_backend_that_does_not_parse_keeps_its_error() {
+    let sites = vec![make_site("app", "office:mailto:foo@bar.com")];
+    let domains = vec![make_domain("app.example.com", "app")];
+    let idx = Indexes::build(sites, domains);
+
+    let backend = idx
+        .backends
+        .get("app")
+        .expect("every site carries its backend");
+    let error = backend
+        .target
+        .as_ref()
+        .expect_err("the backend does not parse");
+    assert!(
+        error.contains("unsupported URL scheme"),
+        "the error names the scheme the way the parse error did: {error}"
+    );
+}
+
 /// A `direct` site consults no first-level header at all — the
 /// list is empty, not a list of nothing-to-read.
 #[test]

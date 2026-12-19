@@ -8,13 +8,8 @@ fn cfg(provider: ProviderKey) -> SiteProviderConfig {
     }
 }
 
-fn headers(pairs: Vec<(&'static str, &'static str)>) -> impl Fn(&str) -> Option<String> {
-    move |name: &str| {
-        pairs
-            .iter()
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| (*v).to_string())
-    }
+fn headers(pairs: Vec<(&'static str, &'static str)>) -> impl Fn(&str) -> Option<&'static str> {
+    move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
 }
 
 fn peer(a: u8, b: u8, c: u8, d: u8) -> Option<SocketAddr> {
@@ -255,8 +250,8 @@ fn pairs_carry_the_canonical_names() {
             category: BotCategory::SearchEngine,
         }),
         client_ip: Some("203.0.113.7".parse().unwrap()),
-        country: Some("DE".into()),
-        region: Some("BE".into()),
+        country: Some("DE"),
+        region: Some("BE"),
     };
     let pairs = h.to_pairs();
     let names: Vec<&str> = pairs.iter().map(|(n, _)| *n).collect();
