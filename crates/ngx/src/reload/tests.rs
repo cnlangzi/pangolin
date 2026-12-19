@@ -130,6 +130,31 @@ fn a_dead_process_does_not_answer_the_existence_check() {
     assert!(process_is_alive(pid));
 }
 
+/// Arming the parent-death watchdog must not need a Tokio runtime.
+///
+/// The generation arms the watchdog **before** it builds its runtime
+/// (issue #354): a `tokio::spawn` there panics ("there is no reactor
+/// running") and the gateway dies before it binds a port.
+#[test]
+fn arm_parent_death_outside_a_runtime_does_not_panic() {
+    // The watchdog ends the process when the parent changes, so the
+    // test hands it the **real** parent — any other number would
+    // make the watchdog kill the test process.
+    let parent = unsafe { libc::getppid() } as u32;
+    arm_parent_death(parent).expect("the parent-death watchdog is armed");
+}
+
+/// The watchdog is a plain thread, so it starts without a runtime.
+///
+/// This is the part that panics when the watchdog is a Tokio task,
+/// and the Linux build is where the test can prove it: the platforms
+/// that need the watchdog compile it in their test build too.
+#[test]
+fn the_parent_death_watchdog_starts_without_a_runtime() {
+    let parent = unsafe { libc::getppid() } as u32;
+    spawn_parent_watchdog(parent).expect("the watchdog thread starts");
+}
+
 /// The admin's health URL is built from the listen address.
 ///
 /// A listen address of `0.0.0.0` is not a URL host — the status

@@ -575,6 +575,9 @@ pub fn require_supervisor() -> anyhow::Result<u32> {
 /// gateway ships a macOS binary too. Elsewhere the parent process
 /// number is watched instead: the kernel reparents an orphan to init,
 /// so the number changes.
+///
+/// The generation arms this **before** it builds its runtime, so
+/// arming may not need one (issue #354).
 pub fn arm_parent_death(supervisor: u32) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -590,22 +593,42 @@ pub fn arm_parent_death(supervisor: u32) -> anyhow::Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        tokio::spawn(async move {
+        spawn_parent_watchdog(supervisor).context("could not start the parent-death watchdog")?;
+    }
+    Ok(())
+}
+
+/// Watch the supervisor and end this process when it is gone.
+///
+/// A plain thread, not a Tokio task: the generation arms the watchdog
+/// **before** it builds its runtime, and `tokio::spawn` panics
+/// outside a runtime ("there is no reactor running") — the
+/// generation would die before it bound a port (issue #354).
+///
+/// The thread is compiled on every platform in the test build, so
+/// the test can prove that the watchdog needs no runtime everywhere
+/// (see `the_parent_death_watchdog_starts_without_a_runtime`).
+#[cfg(any(not(target_os = "linux"), test))]
+fn spawn_parent_watchdog(supervisor: u32) -> io::Result<()> {
+    // The handle is dropped on the spot: the watchdog has to outlive
+    // the call, and the thread ends the process itself.
+    std::thread::Builder::new()
+        .name("pangolin-parent-watch".to_string())
+        .spawn(move || {
             loop {
-                tokio::time::sleep(PARENT_WATCH_INTERVAL).await;
+                std::thread::sleep(PARENT_WATCH_INTERVAL);
                 if !supervisor_is_parent(supervisor) {
                     error!("the supervisor {supervisor} died — the generation exits");
                     std::process::exit(1);
                 }
             }
-        });
-    }
+        })?;
     Ok(())
 }
 
 /// How often the parent-death watcher looks on the platforms that
 /// have no parent-death signal.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), test))]
 const PARENT_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Whether the supervisor is still this process's parent.
