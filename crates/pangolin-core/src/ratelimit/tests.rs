@@ -2648,3 +2648,62 @@ fn a_configuration_change_clears_the_tracked_clients() {
         "a released state tracks no clients"
     );
 }
+
+/// A **blank** custom `429` body is not a page: the built-in default
+/// answers instead.
+///
+/// The rule used to live in the request path — it trimmed the raw
+/// string on every rejection — and it moved into
+/// [`ErrorPages::build`] with the pre-built pages (issue #338). This
+/// test pins it: a dropped filter would serve an empty `429` page to
+/// every throttled client.
+#[test]
+fn error_pages_blank_429_falls_back_to_default() {
+    let pages = ErrorPages::build(&RateLimitPolicy {
+        custom_429_body: Some("   \n\t ".to_string()),
+        ..Default::default()
+    });
+    assert!(
+        pages.custom_429.is_none(),
+        "a blank custom 429 body must fall back to the built-in page"
+    );
+
+    // A body with content is the site's own page.
+    let pages = ErrorPages::build(&RateLimitPolicy {
+        custom_429_body: Some("<html>too many</html>".to_string()),
+        ..Default::default()
+    });
+    assert_eq!(
+        pages.custom_429.as_deref(),
+        Some("<html>too many</html>".as_bytes()),
+        "the site's own 429 page must be served verbatim"
+    );
+}
+
+/// An **empty** custom `403` body is served **verbatim** — the
+/// operator wrote it, and a `403` is not the page that falls back to
+/// the default (only the `429` does).
+///
+/// The rule is the mirror of the `429` one, and it moved into
+/// [`ErrorPages::build`] with the pre-built pages (issue #338). This
+/// test pins it, so a filter that was added by mistake does not
+/// change the body a client receives.
+#[test]
+fn error_pages_empty_403_is_served_verbatim() {
+    let pages = ErrorPages::build(&RateLimitPolicy {
+        custom_403_body: Some(String::new()),
+        ..Default::default()
+    });
+    assert_eq!(
+        pages.custom_403.as_deref(),
+        Some("".as_bytes()),
+        "an empty custom 403 body is a page: it is served verbatim"
+    );
+
+    // A site without a page gets the built-in one.
+    let pages = ErrorPages::build(&RateLimitPolicy::default());
+    assert!(
+        pages.custom_403.is_none(),
+        "a site without a custom 403 page must fall back to the built-in one"
+    );
+}
