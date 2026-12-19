@@ -206,10 +206,15 @@ pub struct RequestState {
     /// log, so all three agree by construction.
     pub client_ip: Option<std::net::IpAddr>,
     /// The access-log `client_ip` value: the authoritative client
-    /// IP when there is one, otherwise the TCP peer, otherwise the
-    /// literal `"unknown"`. Resolved in `request_filter` from the
-    /// same snapshot as `client_ip`.
-    pub log_client_ip: String,
+    /// IP when there is one, otherwise the TCP peer.
+    ///
+    /// `None` until `request_filter` resolves it — and `None` for a
+    /// request that never got that far, whose entry carries the
+    /// literal `"unknown"` (issue #338). The value is **optional**
+    /// because the default used to be an owned `"unknown"` that the
+    /// routed path overwrote: an allocation per request for a string
+    /// nobody read.
+    pub log_client_ip: Option<String>,
     /// The TCP peer address, normalized (no port). This is the
     /// value appended to `X-Forwarded-For` — the hop path, not
     /// the visitor.
@@ -325,6 +330,24 @@ pub struct RequestState {
     pub tun_error_logged: bool,
 }
 
+/// The empty label every request starts with.
+///
+/// The request state carries an empty backend label and an empty
+/// tunnel name until the routing tells it otherwise. A fresh
+/// `Arc<str>` for either of them would be an allocation per request
+/// (issue #338) — the empty one is shared instead.
+static EMPTY_LABEL: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from(""));
+
+/// The client IP the access log carries for a request.
+///
+/// The resolved value when there is one, the literal `"unknown"`
+/// otherwise — the fallback the log has always carried.
+fn access_log_client_ip(ctx: &RequestState) -> String {
+    ctx.log_client_ip
+        .clone()
+        .unwrap_or_else(|| pangolin_core::client_ip::UNKNOWN.to_string())
+}
+
 impl Default for RequestState {
     fn default() -> Self {
         Self {
@@ -332,9 +355,9 @@ impl Default for RequestState {
             method: String::new(),
             path: String::new(),
             host: String::new(),
-            backend: Arc::from(""),
+            backend: EMPTY_LABEL.clone(),
             client_ip: None,
-            log_client_ip: pangolin_core::client_ip::UNKNOWN.to_string(),
+            log_client_ip: None,
             peer_ip: None,
             traffic_route: pangolin_core::TrafficRoute::Unknown,
             traffic_kind: pangolin_core::TrafficKind::Http,
@@ -344,7 +367,7 @@ impl Default for RequestState {
             site: None,
             target: None,
             host_authority: None,
-            tun_name: Arc::from(""),
+            tun_name: EMPTY_LABEL.clone(),
             bot: None,
             host_extractions: 0,
             upstream_attempt: 0,
@@ -595,7 +618,7 @@ impl ProxyHttp for AppProxy {
                 .filter(|_| cfg.pgl_headers_enabled),
         );
         ctx.client_ip = pgl.client_ip;
-        ctx.log_client_ip = pangolin_core::client_ip::log_value(pgl.client_ip, peer);
+        ctx.log_client_ip = Some(pangolin_core::client_ip::log_value(pgl.client_ip, peer));
         ctx.peer_ip = peer_ip.map(|ip| ip.to_string());
         // The gateway header values are built **before** the bot
         // identity is taken out of them: the country and the region
@@ -1610,7 +1633,7 @@ fn record_tun_error_row(app: &Arc<App>, session: &Session, ctx: &RequestState, e
             Some(ctx.method.clone()),
             Some(ctx.path.clone()),
             Some(ctx.host.clone()),
-            Some(ctx.log_client_ip.clone()),
+            Some(access_log_client_ip(ctx)),
         ),
     };
     app.push_tun_log(TunLogEntry {
@@ -2568,7 +2591,8 @@ fn record_access_log(
         status,
         duration_ms,
         backend: ctx.backend.to_string(),
-        client_ip: std::mem::take(&mut ctx.log_client_ip),
+        client_ip: std::mem::take(&mut ctx.log_client_ip)
+            .unwrap_or_else(|| pangolin_core::client_ip::UNKNOWN.to_string()),
         // The only copy of the User-Agent on the request path: it is
         // read in place from the request headers and copied once,
         // here, into the entry. Consumed by `App::push_access_log`'s
@@ -2657,7 +2681,7 @@ fn record_tun_refusal(app: &Arc<App>, ctx: &RequestState, status: u16, reason: &
         host: Some(ctx.host.clone()),
         status: Some(status),
         duration_ms: Some(ctx.start.elapsed().as_millis() as u64),
-        client_ip: Some(ctx.log_client_ip.clone()),
+        client_ip: Some(access_log_client_ip(ctx)),
         error_kind: Some(error_kind::UNSUPPORTED_BACKEND.to_string()),
         error: Some(reason.to_string()),
         ..TunLogEntry::new(TunLogKind::Error, ctx.tun_name.to_string())

@@ -378,8 +378,18 @@ impl BackendResolver {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(per_host) = inflight.get_mut(host) {
-            per_host.remove(&port);
+        // The host's entry goes with its last attempt: the registry
+        // holds the **live** attempts, not a trace of every host that
+        // was ever resolved (issue #338).
+        let empty = match inflight.get_mut(host) {
+            Some(per_host) => {
+                per_host.remove(&port);
+                per_host.is_empty()
+            }
+            None => return,
+        };
+        if empty {
+            inflight.remove(host);
         }
     }
 

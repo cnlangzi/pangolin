@@ -628,7 +628,7 @@ async fn the_access_log_entry_takes_ownership_of_the_request_strings() {
         path: "/api".to_string(),
         host: "site.example.com".to_string(),
         backend: Arc::from("direct:127.0.0.1:8080"),
-        log_client_ip: "203.0.113.7".to_string(),
+        log_client_ip: Some("203.0.113.7".to_string()),
         ..Default::default()
     };
     record_access_log(&app, &mut ctx, 200, Some("curl/8.0"));
@@ -637,7 +637,7 @@ async fn the_access_log_entry_takes_ownership_of_the_request_strings() {
     assert!(ctx.method.is_empty(), "the method was moved");
     assert!(ctx.path.is_empty(), "the path was moved");
     assert!(ctx.host.is_empty(), "the host was moved");
-    assert!(ctx.log_client_ip.is_empty(), "the client IP was moved");
+    assert!(ctx.log_client_ip.is_none(), "the client IP was moved");
     // … except the backend, which is a **shared** handle: the label
     // was computed with the routing revision, and the entry copies
     // it (issue #338).
@@ -697,7 +697,7 @@ fn tun_request_state() -> RequestState {
         path: "/api/widgets".into(),
         host: "widgets.example.com".into(),
         backend: "tun:office".into(),
-        log_client_ip: "203.0.113.42".into(),
+        log_client_ip: Some("203.0.113.42".into()),
         tun_name: "office".into(),
         target: Some(Arc::new(BackendTarget::Http {
             host: "10.0.0.7".into(),

@@ -45,6 +45,25 @@ fn the_header_policy_borries_its_values() {
     );
 }
 
+/// The request state starts **empty**, and starting empty costs
+/// nothing.
+///
+/// The state carries an empty backend label and an empty tunnel name
+/// until the routing tells it otherwise, and a client IP that is only
+/// resolved later. A fresh `Arc<str>` or an owned `"unknown"` for
+/// either of them was an allocation per request — for a value the
+/// routed path overwrites without ever reading it.
+#[test]
+fn the_request_state_starts_without_allocating() {
+    // The shared empty label is built **once**, by the first request
+    // that needs it; the requests after it pay nothing.
+    let _ = ngx::proxy::RequestState::default();
+    let allocations = common::allocations_of(|| {
+        let _ = ngx::proxy::RequestState::default();
+    });
+    assert_eq!(allocations, 0, "the empty request state must not allocate");
+}
+
 /// The `X-Forwarded-For` chain the client sent has to be **extended**,
 /// so that one value is built — and only that one.
 #[test]
