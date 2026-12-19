@@ -121,28 +121,38 @@ async fn the_settings_page_renders_every_panel() {
 
 /// The tab is decided on the server: the panel that is not the active
 /// one carries the `hidden` attribute.
+///
+/// The tabs are asked for by their **constant**, not by a literal:
+/// the template spells the same values out, and a rename that left
+/// the two apart would hide every panel — a blank page with no
+/// error.
 #[tokio::test]
 async fn the_tab_decides_which_panel_is_open() {
     let (app, _dir) = start().await;
 
-    let body = page_of(&app, Some("dashboard")).await;
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
     assert!(
-        !panel_is_hidden(&body, "dashboard"),
+        !panel_is_hidden(&body, TAB_DASHBOARD),
         "the dashboard panel must be open"
     );
     assert!(
-        panel_is_hidden(&body, "gateway"),
+        panel_is_hidden(&body, TAB_GATEWAY),
         "the gateway panel must be hidden"
     );
     assert!(
-        panel_is_hidden(&body, "reputation"),
+        panel_is_hidden(&body, TAB_REPUTATION),
         "the reputation panel must be hidden"
     );
 
-    let body = page_of(&app, Some("reputation")).await;
-    assert!(!panel_is_hidden(&body, "reputation"));
-    assert!(panel_is_hidden(&body, "gateway"));
-    assert!(panel_is_hidden(&body, "dashboard"));
+    let body = page_of(&app, Some(TAB_REPUTATION)).await;
+    assert!(!panel_is_hidden(&body, TAB_REPUTATION));
+    assert!(panel_is_hidden(&body, TAB_GATEWAY));
+    assert!(panel_is_hidden(&body, TAB_DASHBOARD));
+
+    let body = page_of(&app, Some(TAB_GATEWAY)).await;
+    assert!(!panel_is_hidden(&body, TAB_GATEWAY));
+    assert!(panel_is_hidden(&body, TAB_REPUTATION));
+    assert!(panel_is_hidden(&body, TAB_DASHBOARD));
 }
 
 /// An unknown tab falls back to the gateway panel: the page has to
@@ -216,7 +226,7 @@ async fn the_dashboard_panel_shows_the_token_in_cleartext() {
     .await
     .expect("the row is written");
 
-    let body = page_of(&app, Some("dashboard")).await;
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
     assert!(
         body.contains(r#"id="dashboard-token""#),
         "the token field must be on the page: {body}"
@@ -225,6 +235,35 @@ async fn the_dashboard_panel_shows_the_token_in_cleartext() {
         body.contains(r#"value="the-operator-token""#),
         "the token must be rendered in cleartext: {body}"
     );
+}
+
+/// The token is rendered only on the tab that shows it.
+///
+/// The three panels share one HTML document, so the credential would
+/// ride along in the response of a tab that does not display it — in
+/// the page source, in the browser's history, in a screenshot of the
+/// gateway tab. The panel is always there; the **value** is not.
+#[tokio::test]
+async fn the_token_is_not_rendered_on_the_other_tabs() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            "the-operator-token",
+            "https://dash.example.com/",
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    for tab in [None, Some(TAB_GATEWAY), Some(TAB_REPUTATION)] {
+        let body = page_of(&app, tab).await;
+        assert!(
+            !body.contains("the-operator-token"),
+            "the token must not be rendered on the {tab:?} tab: {body}"
+        );
+    }
 }
 
 /// An empty token field **clears** the stored token.
@@ -287,24 +326,85 @@ async fn a_form_without_a_token_field_keeps_the_stored_token() {
     );
 }
 
-/// A `+` in the token is a character of the token, not the form
-/// encoding's "space".
+/// A `+` in the token survives the round trip byte for byte.
+///
+/// The form's own encoding is what a browser sends: the
+/// `application/x-www-form-urlencoded` serializer percent-encodes
+/// everything but the unreserved characters, so a literal plus
+/// arrives as `%2B` and a space arrives as `+`.
 #[tokio::test]
 async fn a_token_with_a_plus_survives_the_round_trip() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
 
-    // The body carries a **literal** `+` — the browser's own encoding
-    // would send `%2B`, but a hand-written form (or a proxy that
-    // rewrites the body) sends the raw character.
-    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_token=ab+cd", Lang::En)
+    // What a browser sends for the value "ab+cd".
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_token=ab%2Bcd", Lang::En)
         .await
         .expect("the form is handled");
     assert_eq!(resp.status().as_u16(), 302);
     assert_eq!(
         stored_token(&app).await,
         "ab+cd",
-        "the `+` must not be turned into a space"
+        "the `+` must survive the round trip"
+    );
+}
+
+/// A token pasted with a stray space is trimmed, not rewritten into a
+/// different credential.
+///
+/// The browser sends the trailing space as a `+`, and the form
+/// encoding's rule turns it back into a space — which the trim drops.
+/// A token that keeps a space would be refused by
+/// `is_valid_token`, so a trim that did not happen would either
+/// refuse a good token or store a broken one.
+#[tokio::test]
+async fn a_token_pasted_with_a_trailing_space_is_trimmed() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    // What a browser sends for the value "ab+cd ".
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_token=ab%2Bcd+", Lang::En)
+        .await
+        .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(
+        stored_token(&app).await,
+        "ab+cd",
+        "the trailing space must be trimmed, not stored as a `+`"
+    );
+}
+
+/// A value that does not decode is refused — it is not an empty
+/// field, and treating it as one would wipe the stored credential
+/// over a malformed body.
+#[tokio::test]
+async fn a_token_that_does_not_decode_is_refused() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            "the-operator-token",
+            "https://dash.example.com/",
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    // `%FF` is not valid UTF-8, so the value does not decode.
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_token=%FF", Lang::En)
+        .await
+        .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 200, "the page is re-rendered");
+    let body = body_of(resp).await;
+    assert!(
+        body.contains(r#"data-testid="dashboard-error""#),
+        "the error must be shown in the dashboard panel: {body}"
+    );
+    assert_eq!(
+        stored_token(&app).await,
+        "the-operator-token",
+        "a value that does not decode must not clear the stored token"
     );
 }
 

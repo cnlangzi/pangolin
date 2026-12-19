@@ -141,29 +141,83 @@ pub fn require_param(body: &[u8], key: &str) -> Option<String> {
     form_param(body, key, /* plus_as_space */ false)
 }
 
+/// A form field's value, with the three cases a caller has to tell
+/// apart.
+///
+/// `Absent` and `Value("")` look alike to [`require_param`], but a
+/// handler that writes a credential has to tell them apart: an absent
+/// field means "keep what is stored", an empty one may mean "clear it".
+/// `Undecodable` is the third case — the field is there but its value
+/// is not valid percent-encoding, so there is no value to read at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormField {
+    /// The body does not carry the field.
+    Absent,
+    /// The field is there, but its value does not decode.
+    Undecodable,
+    /// The field's value. May be the empty string.
+    Value(String),
+}
+
+/// Read a form field, keeping the three cases of [`FormField`] apart.
+///
+/// A body may carry the same key more than once — a malformed form,
+/// or a client that appends an empty duplicate. The **first
+/// occurrence that carries a value** decides, exactly as
+/// [`require_param`] has always done; an occurrence that carries
+/// nothing is remembered only as "the field was there and empty".
+///
+/// `plus_as_space` selects the `application/x-www-form-urlencoded`
+/// rule for `+` (see [`require_form_param`] for why only some fields
+/// want it).
+pub fn form_field(body: &[u8], key: &str, plus_as_space: bool) -> FormField {
+    let Ok(body_str) = std::str::from_utf8(body) else {
+        return FormField::Absent;
+    };
+    let mut seen_empty = false;
+    for pair in body_str.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k != key {
+            continue;
+        }
+        let raw = if plus_as_space {
+            v.replace('+', " ")
+        } else {
+            v.to_string()
+        };
+        return match urlencoding::decode(&raw) {
+            Ok(decoded) => {
+                let decoded = decoded.into_owned();
+                if decoded.is_empty() {
+                    // An empty occurrence does not end the scan: the
+                    // body may carry a value further along.
+                    seen_empty = true;
+                    continue;
+                }
+                FormField::Value(decoded)
+            }
+            Err(_) => FormField::Undecodable,
+        };
+    }
+    if seen_empty {
+        FormField::Value(String::new())
+    } else {
+        FormField::Absent
+    }
+}
+
 /// Shared body of [`require_param`] and [`require_form_param`].
 ///
 /// `plus_as_space` selects the `application/x-www-form-urlencoded`
 /// rule for `+` (see [`require_form_param`] for why only some
 /// fields want it).
 fn form_param(body: &[u8], key: &str, plus_as_space: bool) -> Option<String> {
-    let body_str = std::str::from_utf8(body).ok()?;
-    for pair in body_str.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            let raw = if plus_as_space {
-                v.replace('+', " ")
-            } else {
-                v.to_string()
-            };
-            let decoded = urlencoding::decode(&raw).unwrap_or_default().to_string();
-            if !decoded.is_empty() {
-                return Some(decoded);
-            }
-        }
+    match form_field(body, key, plus_as_space) {
+        FormField::Value(value) if !value.is_empty() => Some(value),
+        _ => None,
     }
-    None
 }
 
 /// Pull a form-field value out of a form-encoded body, decoding

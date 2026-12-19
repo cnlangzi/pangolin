@@ -733,6 +733,14 @@ is cleaned with the tunnel's own rule — only `[A-Za-z0-9._-]`
 survives, cut at 64 characters — so a node and its tun spell a host
 the same way. A host that cannot name itself reports `unknown`.
 
+The hostname **follows the machine**: a renamed host reports its new
+name, and a container that is not given one reports its container id,
+which changes on every restart. The dashboard identifies a node by the
+**bearer token**, not by this id — the id is what an operator reads
+to tell two nodes apart, so a fleet that wants a stable name has to
+set the hostname (a container's `--hostname`, a Kubernetes
+`spec.hostname`).
+
 `dashboard_key_fingerprint` is the SHA-256 hex digest of the public
 key the node trusts — the dashboard shows it so an operator can tell
 at a glance which key the node has.
@@ -1107,7 +1115,9 @@ together still talk to each other — the dashboard simply reads a
 field that is no longer there.
 
 The `V19` migration drops the `api_config.instance_id` column. The
-row's `token`, `dash_api` and `updated_at` are untouched.
+row's `token`, `dash_api` and `updated_at` are untouched. There is no
+downgrade path: the column is gone, and the previous release selects
+it — a rollback has to restore the database from a backup.
 
 #### Additive changes that did not move the version
 

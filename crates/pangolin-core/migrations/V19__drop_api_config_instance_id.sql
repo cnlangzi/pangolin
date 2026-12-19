@@ -9,21 +9,8 @@
 -- The row keeps its `token`, its `dash_api` and its `updated_at`: the
 -- dashboard channel's own state does not change with the id.
 --
--- The table is rebuilt the way V16 rebuilt it (new table → copy the
--- row → drop the old one → rename), because SQLite's own `ALTER TABLE`
--- cannot drop a column before 3.35 and the gateway supports the
--- older runtimes.
+-- There is **no downgrade path**: the column is gone, and the previous
+-- release selects it. An operator who rolls back has to restore the
+-- database from a backup.
 
-CREATE TABLE api_config_v19 (
-    id          INTEGER PRIMARY KEY CHECK (id = 1),
-    token       TEXT    NOT NULL DEFAULT '',
-    dash_api    TEXT    NOT NULL DEFAULT '',
-    updated_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-);
-
-INSERT INTO api_config_v19 (id, token, dash_api, updated_at)
-    SELECT id, token, dash_api, updated_at FROM api_config WHERE id = 1;
-
-DROP TABLE api_config;
-
-ALTER TABLE api_config_v19 RENAME TO api_config;
+ALTER TABLE api_config DROP COLUMN instance_id;

@@ -22,7 +22,7 @@
       <div class="grid gap-6 lg:grid-cols-12 items-start">
         {# The left column carries the group: its title, what it is #}
         {# for, how fresh it is and the button that saves it.        #}
-        <div class="lg:col-span-4 space-y-4">
+        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
           <div>
             <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("settings.panel.gateway") }}</h2>
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -56,6 +56,18 @@
 
         {# The right column carries the controls. #}
         <div class="lg:col-span-8 space-y-6">
+          {# The message of a rejected save sits at the top of the
+             column: the save button is in the left one, so a message
+             at the bottom of a long form is a scroll away from the
+             button that produced it. #}
+          {% if let Some(e) = error %}
+          <div class="alert-error text-sm" role="alert" data-testid="settings-error">
+            <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
+            <span>{{ e }}</span>
+          </div>
+          {% endif %}
+
           <div>
             <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">
               {{ lang.t("settings.client_ip_resolution") }}
@@ -212,13 +224,6 @@
             </p>
           </div>
 
-          {% if let Some(e) = error %}
-          <div class="alert-error text-sm" role="alert" data-testid="settings-error">
-            <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
-            <span>{{ e }}</span>
-          </div>
-          {% endif %}
         </div>
       </div>
     </form>
@@ -232,7 +237,7 @@
     <form method="POST" action="/settings/badbots" data-testid="badbots-form">
       {% include "components/_csrf.html" %}
       <div class="grid gap-6 lg:grid-cols-12 items-start">
-        <div class="lg:col-span-4 space-y-4">
+        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
           <div>
             <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("settings.ip_reputation") }}</h2>
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -268,6 +273,16 @@
         </div>
 
         <div class="lg:col-span-8 space-y-6">
+          {# The message of a rejected save sits at the top of the
+             column, next to the save button of the left one. #}
+          {% if let Some(e) = badbots_error %}
+          <div class="alert-error text-sm" role="alert" data-testid="badbots-error">
+            <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
+            <span>{{ e }}</span>
+          </div>
+          {% endif %}
+
           <div>
             <label class="flex items-start gap-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors">
               {# Hidden field first: an unchecked checkbox is not submitted at all, so the
@@ -340,13 +355,6 @@
             </div>
           </div>
 
-          {% if let Some(e) = badbots_error %}
-          <div class="alert-error text-sm" role="alert" data-testid="badbots-error">
-            <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
-            <span>{{ e }}</span>
-          </div>
-          {% endif %}
         </div>
       </div>
     </form>
@@ -361,7 +369,7 @@
     <form method="POST" action="/settings/dashboard" data-testid="dashboard-form">
       {% include "components/_csrf.html" %}
       <div class="grid gap-6 lg:grid-cols-12 items-start">
-        <div class="lg:col-span-4 space-y-4">
+        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
           <div>
             <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("settings.dashboard.title") }}</h2>
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -444,10 +452,16 @@
 
           {# The token is shown in cleartext: the operator has to be able
              to read the credential the dashboard handed them, and to
-             correct it by hand. An empty field clears the token. #}
+             correct it by hand. An empty field clears the token.
+
+             The **value** is rendered only when the dashboard panel is
+             the open one: the panel itself is always in the HTML (the
+             three of them share one page), but a live credential has
+             no business riding along in the response of a tab that
+             does not show it. #}
           <div>
             <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-token">{{ lang.t("settings.dashboard.token") }}</label>
-            <input type="text" name="dashboard_token" id="dashboard-token" value="{{ dashboard.token }}"
+            <input type="text" name="dashboard_token" id="dashboard-token" value="{% if active_tab == "dashboard" %}{{ dashboard.token }}{% endif %}"
               autocomplete="off" spellcheck="false"
               class="w-full max-w-xl rounded-lg px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">

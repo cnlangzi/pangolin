@@ -759,8 +759,8 @@ impl DashboardService {
     pub fn new(app: Arc<App>) -> anyhow::Result<Self> {
         let key = api::protocol::signature::dashboard_key();
         // The fingerprint of the key the node trusts is published right
-        // away: the settings page shows it, and it does not change
-        // while the process lives.
+        // away: the API reports it in `GET /api/v1/instance`, and it
+        // does not change while the process lives.
         app.set_dashboard_status(DashboardStatus {
             key_fingerprint: key.fingerprint(),
             ..DashboardStatus::default()
@@ -778,9 +778,9 @@ impl Service for DashboardService {
     }
 
     async fn run(&self, ctx: ServiceContext) -> anyhow::Result<()> {
-        // The row is created on the first boot: a fresh instance id and
-        // an empty token — a gateway that was never configured does
-        // not dial the dashboard at all.
+        // The row is created on the first boot: an empty token — a
+        // gateway that was never configured does not dial the
+        // dashboard at all.
         seed_api_config(&ctx.app).await;
         self.client.run(ctx.shutdown).await
     }

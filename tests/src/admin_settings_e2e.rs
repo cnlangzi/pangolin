@@ -655,11 +655,32 @@ async fn settings_post_dashboard_saves_the_row_and_shows_the_token_back() {
         "the dash API must be stored"
     );
 
-    // And the page renders it back in cleartext.
+    // And the page renders it back in cleartext — on the tab that
+    // shows it.
+    let body = client
+        .get("/settings?tab=dashboard")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    let selector = Selector::parse("#dashboard-token").expect("the selector");
+    let field = doc
+        .select(&selector)
+        .next()
+        .expect("the token field is on the page");
+    assert_eq!(
+        field.value().attr("value"),
+        Some("the-operator-token"),
+        "the token must be rendered in cleartext"
+    );
+
+    // The other tabs do not carry the credential.
     let body = client.get("/settings").await.unwrap().text().await.unwrap();
     assert!(
-        body.contains("the-operator-token"),
-        "the token must be rendered in cleartext: {body}"
+        !body.contains("the-operator-token"),
+        "the token must not ride along on a tab that does not show it: {body}"
     );
 }
 

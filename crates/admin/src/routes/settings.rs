@@ -210,13 +210,16 @@ async fn dashboard_view(app: &Arc<App>) -> DashboardApiView {
 /// * an empty field → the token is **cleared**;
 /// * no field at all → the stored token is kept.
 ///
-/// The token is read with `require_param`, which keeps a `+` literal:
-/// the `+` is a character of the token, not the form encoding's
-/// "space". A token that carries one has to survive the round trip
-/// byte for byte — the browser sends it percent-encoded (`%2B`), and a
-/// client that sends it raw gets the same value back. The price is
-/// that a space submitted through a form arrives as a `+`; a real
-/// space (`%20`) is what `is_valid_token` refuses.
+/// The token is read with the **form encoding's own rule** for `+`:
+/// a `+` in the body is a space, and a literal plus arrives
+/// percent-encoded (`%2B`). That is what a browser sends — the
+/// `application/x-www-form-urlencoded` serializer percent-encodes
+/// everything but the unreserved characters and writes a space as a
+/// `+` — so a token that carries a plus round-trips byte for byte,
+/// and a token pasted with a stray space is trimmed instead of being
+/// silently rewritten into a different credential. A client that
+/// wants a literal plus in a non-browser body has to write `%2B`,
+/// exactly as the content type says.
 pub async fn handle_update_dashboard(
     app: &Arc<App>,
     csrf: &str,
@@ -239,19 +242,13 @@ pub async fn handle_update_dashboard(
     };
 
     // The token: present-and-empty clears it, present-and-filled
-    // replaces it, absent keeps it.
-    let token = if super::helpers::form_has_param(body, "dashboard_token") {
-        let submitted = super::helpers::require_param(body, "dashboard_token")
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if submitted.is_empty() {
-            String::new()
-        } else {
-            // The token travels in an HTTP header on every request, so it
-            // has to be a value a header can carry. A token that is not
-            // would kill the channel on its first request.
-            if !pangolin_core::credential::is_valid_token(&submitted) {
+    // replaces it, absent keeps it. A value that does not decode is
+    // refused — it is not an empty field, and treating it as one
+    // would wipe the stored credential over a malformed body.
+    let token =
+        match super::helpers::form_field(body, "dashboard_token", /* plus_as_space */ true) {
+            super::helpers::FormField::Absent => row.token.clone(),
+            super::helpers::FormField::Undecodable => {
                 return render_with_dashboard_error(
                     app,
                     csrf,
@@ -260,11 +257,27 @@ pub async fn handle_update_dashboard(
                 )
                 .await;
             }
-            submitted
-        }
-    } else {
-        row.token.clone()
-    };
+            super::helpers::FormField::Value(value) => {
+                let submitted = value.trim();
+                if submitted.is_empty() {
+                    String::new()
+                } else {
+                    // The token travels in an HTTP header on every request, so it
+                    // has to be a value a header can carry. A token that is not
+                    // would kill the channel on its first request.
+                    if !pangolin_core::credential::is_valid_token(submitted) {
+                        return render_with_dashboard_error(
+                            app,
+                            csrf,
+                            &lang.t("settings.dashboard.bad_token"),
+                            lang,
+                        )
+                        .await;
+                    }
+                    submitted.to_string()
+                }
+            }
+        };
 
     // The dashboard's API base address. An empty field clears it, so
     // the built-in default is in force again; a form that does not

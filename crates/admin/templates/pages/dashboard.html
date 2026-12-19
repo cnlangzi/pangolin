@@ -106,9 +106,16 @@
   </div>
 
   {# The main area — the live counters on the left, the activity feed on
-     the right. #}
+     the right. With no activity yet there is no right column, so the
+     left one takes the whole width rather than leaving a blank
+     third.
+
+     The two spans are whole class names on purpose: Tailwind scans
+     the templates as text, so a class that is cut in half by a
+     template expression (`lg:col-span-{% if … %}12{% endif %}`)
+     never reaches the stylesheet. #}
   <div class="grid gap-6 lg:grid-cols-12 items-start">
-    <div class="lg:col-span-8 space-y-6">
+    <div class="{% if activity.is_empty() %}lg:col-span-12{% else %}lg:col-span-8{% endif %} space-y-6">
       <a href="/traffic" class="card p-4 md:p-5 flex flex-wrap items-center gap-6 hover:border-accent-500 transition-colors">
         <div>
           <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">RPS</div>

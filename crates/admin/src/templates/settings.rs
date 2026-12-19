@@ -142,7 +142,7 @@ pub struct BadbotsSettingsView {
 /// be able to read the credential the dashboard handed them, and to
 /// correct it by hand. The page that carries it is served with
 /// `Cache-Control: no-store`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DashboardApiView {
     /// The id this node is known by in the dashboard: the machine's
     /// hostname, read at runtime.
@@ -166,4 +166,24 @@ pub struct DashboardApiView {
     /// The last error the channel ran into. Empty when there was
     /// none.
     pub last_error: String,
+}
+
+/// The view without the credential.
+///
+/// The bearer token is in cleartext in this view, so a `{:?}` must not
+/// put it into a log line: every field but the token is printed, and
+/// the token is reported as present or not.
+impl std::fmt::Debug for DashboardApiView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DashboardApiView")
+            .field("node_id", &self.node_id)
+            .field("dash_api", &self.dash_api)
+            .field("effective_dash_api", &self.effective_dash_api)
+            .field("token", &"<redacted>")
+            .field("has_token", &self.has_token)
+            .field("online", &self.online)
+            .field("last_handshake_at", &self.last_handshake_at)
+            .field("last_error", &self.last_error)
+            .finish()
+    }
 }
