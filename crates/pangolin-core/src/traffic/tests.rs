@@ -1,5 +1,65 @@
 use super::*;
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+/// Counts the allocations of the measured section.
+///
+/// The counter is **thread local** and off by default, so the rest
+/// of the binary — and every other thread — is unaffected.
+///
+/// The allocator is process wide, and it lives here because
+/// [`Inner::record`] is private: an integration-test binary cannot
+/// reach it, so the counting allocator has to sit in the crate's own
+/// unit-test binary.
+struct CountingAllocator;
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count_one() {
+    let _ = COUNTING.try_with(|counting| {
+        if counting.get() {
+            let _ = ALLOCATIONS.try_with(|allocs| allocs.set(allocs.get() + 1));
+        }
+    });
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_one();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count_one();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count_one();
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// The allocations of `f`, and nothing else.
+fn allocations_of(f: impl FnOnce()) -> usize {
+    ALLOCATIONS.with(|allocs| allocs.set(0));
+    COUNTING.with(|counting| counting.set(true));
+    f();
+    COUNTING.with(|counting| counting.set(false));
+    ALLOCATIONS.with(|allocs| allocs.get())
+}
+
 impl TrafficHub {
     fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
@@ -246,8 +306,116 @@ fn path_cap_increments_dropped_paths() {
         s.path = Some(format!("/p{i}"));
         inner.record(s, Instant::now());
     }
-    assert_eq!(inner.top_paths.len(), MAX_PATHS);
+    assert_eq!(inner.top_paths_len, MAX_PATHS);
     assert_eq!(inner.dropped_paths, 3);
+}
+
+/// The cap counts **pairs**, not hosts: a host with many paths
+/// spends the budget faster than a host with one, and a pair that
+/// does not fit is counted once.
+#[test]
+fn path_cap_counts_pairs_across_hosts() {
+    let mut inner = Inner::new(Instant::now());
+    for i in 0..MAX_PATHS {
+        let host = if i % 2 == 0 {
+            "a.example.com"
+        } else {
+            "b.example.com"
+        };
+        let mut s = sample(host, 200, 1);
+        s.path = Some(format!("/p{i}"));
+        inner.record(s, Instant::now());
+    }
+    assert_eq!(inner.top_paths_len, MAX_PATHS, "the pairs are capped");
+    assert_eq!(inner.top_paths.len(), 2, "two hosts hold the pairs");
+    assert_eq!(inner.dropped_paths, 0);
+
+    // One more pair does not fit.
+    let mut s = sample("c.example.com", 200, 1);
+    s.path = Some("/overflow".into());
+    inner.record(s, Instant::now());
+    assert_eq!(inner.top_paths_len, MAX_PATHS);
+    assert_eq!(inner.dropped_paths, 1);
+}
+
+/// The aggregator publishes at most one snapshot per tick.
+///
+/// Publishing clones every host and path row and sorts them, so a
+/// snapshot per batch costs more than the aggregation it follows: on
+/// a busy gateway the aggregator fell behind, the side channel
+/// filled up and samples were dropped (issue #336).
+///
+/// The samples are fed one at a time through a rendezvous channel:
+/// the producer's `send` only returns once the aggregator has taken
+/// the sample, so the aggregator really does wake up once per
+/// sample — the shape a busy gateway produces. With a long interval
+/// exactly one snapshot is due: the first one, which must not wait
+/// for the interval.
+#[test]
+fn traffic_aggregator_publishes_at_most_once_per_tick() {
+    let (tx, rx) = mpsc::sync_channel(0);
+    let published = Arc::new(parking_lot::RwLock::new(Arc::new(
+        TrafficSnapshot::default(),
+    )));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicU64::new(0));
+    let active = Arc::new(AtomicU64::new(0));
+
+    let handle = std::thread::spawn(move || {
+        aggregator_loop(
+            rx,
+            Instant::now(),
+            published,
+            shutdown,
+            dropped,
+            active,
+            Duration::from_secs(3600),
+        )
+    });
+
+    for i in 0..10_000 {
+        tx.send(Msg::Sample(sample(&format!("h{i}.example.com"), 200, 1)))
+            .unwrap();
+    }
+    // Closing the channel ends the loop: the aggregator sees the
+    // disconnect instead of waiting for the next sample.
+    drop(tx);
+
+    let publishes = handle.join().expect("aggregator thread");
+    assert!(
+        publishes <= 2,
+        "10 000 samples must not turn into a snapshot storm (published {publishes})"
+    );
+    assert_eq!(
+        publishes, 1,
+        "with a long interval only the first snapshot is due"
+    );
+}
+
+/// A known `(host, path)` pair costs no allocation.
+///
+/// The aggregator's hot path runs once per request; copying the host
+/// and the path for every sample is what made the side channel
+/// allocate at a rate the proxy pays for (issue #336).
+#[test]
+fn traffic_record_existing_key_does_not_allocate() {
+    let mut inner = Inner::new(Instant::now());
+
+    // The first sighting pays for the pair. The sample is built
+    // outside the measured section — its own strings are the
+    // caller's, not the aggregator's.
+    let first_sample = sample("a.example.com", 200, 12);
+    let first = allocations_of(|| {
+        inner.record(first_sample, Instant::now());
+    });
+    assert!(first > 0, "the first sighting has to store the pair");
+
+    // The second sighting finds the pair: there is nothing to copy.
+    let second_sample = sample("a.example.com", 200, 12);
+    let second = allocations_of(|| {
+        inner.record(second_sample, Instant::now());
+    });
+    assert_eq!(second, 0, "a known pair must not touch the allocator");
 }
 
 #[test]

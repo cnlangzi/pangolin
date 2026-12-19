@@ -272,11 +272,6 @@ pub struct TrafficHub {
     started_at: Instant,
     published: Arc<parking_lot::RwLock<Arc<TrafficSnapshot>>>,
     shutdown: Arc<AtomicBool>,
-    /// How many snapshots the aggregator has published. Private: it
-    /// is the throttle's evidence (issue #336), not part of the
-    /// hub's surface — the admin UI reads the snapshot, not the
-    /// count.
-    publishes: Arc<AtomicU64>,
     thread: parking_lot::Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -294,19 +289,17 @@ impl TrafficHub {
         let started_at = Instant::now();
         let dropped = Arc::new(AtomicU64::new(0));
         let active = Arc::new(AtomicU64::new(0));
-        let publishes = Arc::new(AtomicU64::new(0));
 
         let thread = if enabled {
             let published_t = Arc::clone(&published);
             let shutdown_t = Arc::clone(&shutdown);
             let dropped_t = Arc::clone(&dropped);
             let active_t = Arc::clone(&active);
-            let publishes_t = Arc::clone(&publishes);
             Some(
                 std::thread::Builder::new()
                     .name("pangolin-traffic".into())
                     .spawn(move || {
-                        aggregator_loop(
+                        let publishes = aggregator_loop(
                             rx,
                             started_at,
                             published_t,
@@ -314,8 +307,8 @@ impl TrafficHub {
                             dropped_t,
                             active_t,
                             AGGREGATOR_TICK,
-                            publishes_t,
                         );
+                        log::debug!("traffic: aggregator published {publishes} snapshots");
                     })
                     .expect("spawn pangolin-traffic thread"),
             )
@@ -332,7 +325,6 @@ impl TrafficHub {
             started_at,
             published,
             shutdown,
-            publishes,
             thread: parking_lot::Mutex::new(thread),
         })
     }
@@ -728,33 +720,7 @@ impl Inner {
                 self.dropped_hosts += 1;
             }
             if let Some(path) = s.path.as_ref() {
-                // A known pair costs two hash lookups and nothing
-                // else: the strings are borrowed, not copied
-                // (issue #336). Only a **new** pair allocates — the
-                // host's inner map, the path, and the host key.
-                match self.top_paths.get_mut(s.host.as_str()) {
-                    Some(paths) => match paths.get_mut(path.as_str()) {
-                        Some(hits) => *hits += 1,
-                        None => {
-                            if self.top_paths_len < MAX_PATHS {
-                                paths.insert(path.clone(), 1);
-                                self.top_paths_len += 1;
-                            } else {
-                                self.dropped_paths += 1;
-                            }
-                        }
-                    },
-                    None => {
-                        if self.top_paths_len < MAX_PATHS {
-                            let mut paths = HashMap::new();
-                            paths.insert(path.clone(), 1);
-                            self.top_paths.insert(s.host.clone(), paths);
-                            self.top_paths_len += 1;
-                        } else {
-                            self.dropped_paths += 1;
-                        }
-                    }
-                }
+                self.record_path(s.host.as_str(), path.as_str());
             }
         }
 
@@ -778,6 +744,37 @@ impl Inner {
             self.ring_1s.add(sec, 1, s.bytes_out, s5xx);
             self.ring_1m.add(min, 1, s.bytes_out, s5xx);
         }
+    }
+
+    /// Count one `(host, path)` pair in the top-paths table.
+    ///
+    /// A **known** pair costs two hash lookups and nothing else: the
+    /// strings are borrowed, not copied (issue #336). Only a new
+    /// pair allocates — the path, the host key, and the host's
+    /// inner table.
+    ///
+    /// The cap ([`MAX_PATHS`]) counts pairs, not hosts: a host with
+    /// a hundred paths is a hundred pairs. A pair that does not fit
+    /// is counted in `dropped_paths`.
+    fn record_path(&mut self, host: &str, path: &str) {
+        if let Some(paths) = self.top_paths.get_mut(host) {
+            if let Some(hits) = paths.get_mut(path) {
+                *hits += 1;
+                return;
+            }
+            if self.top_paths_len < MAX_PATHS {
+                paths.insert(path.to_owned(), 1);
+                self.top_paths_len += 1;
+                return;
+            }
+        } else if self.top_paths_len < MAX_PATHS {
+            let mut paths = HashMap::new();
+            paths.insert(path.to_owned(), 1);
+            self.top_paths.insert(host.to_owned(), paths);
+            self.top_paths_len += 1;
+            return;
+        }
+        self.dropped_paths += 1;
     }
 
     fn publish(
@@ -940,8 +937,9 @@ fn quantile(buckets: &[u64; 13], q: f64) -> Option<f64> {
 
 /// Decides when the aggregator may publish a snapshot.
 ///
-/// The first snapshot goes out at once — a process that has just
-/// started must not serve an empty page — and after that at most one
+/// The first snapshot goes out with the first batch — the snapshot
+/// an operator sees right after start-up is then a real one, not the
+/// zeroed default the hub seeded — and after that at most one
 /// snapshot per interval (issue #336).
 ///
 /// The interval also bounds the **idle** publish: the 1s and 1min
@@ -975,6 +973,11 @@ impl PublishThrottle {
     }
 }
 
+/// The aggregator's loop. Returns how many snapshots it published.
+///
+/// The publish interval is a parameter so a test can drive the loop
+/// with a long interval and count the publishes without waiting for
+/// the wall clock (issue #336).
 fn aggregator_loop(
     rx: mpsc::Receiver<Msg>,
     started_at: Instant,
@@ -983,10 +986,10 @@ fn aggregator_loop(
     dropped: Arc<AtomicU64>,
     active: Arc<AtomicU64>,
     publish_interval: Duration,
-    publishes: Arc<AtomicU64>,
-) {
+) -> u64 {
     let mut inner = Inner::new(started_at);
     let mut throttle = PublishThrottle::new(publish_interval);
+    let mut publishes = 0u64;
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
@@ -1010,17 +1013,22 @@ fn aggregator_loop(
         // batch costs more than the aggregation it follows — and the
         // aggregator is the thread the side channel depends on
         // (issue #336).
-        if throttle.due(Instant::now()) {
+        //
+        // The clock is read once: the throttle's interval and the
+        // epoch the rings advance to have to agree.
+        let now = Instant::now();
+        if throttle.due(now) {
             inner.publish(
-                Instant::now(),
+                now,
                 &published,
                 active.load(Ordering::Relaxed),
                 dropped.load(Ordering::Relaxed),
                 true,
             );
-            publishes.fetch_add(1, Ordering::Relaxed);
+            publishes += 1;
         }
     }
+    publishes
 }
 
 // ── Human-readable helpers for the admin templates ───────────────────
