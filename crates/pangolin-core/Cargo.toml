@@ -36,6 +36,9 @@ async-trait.workspace = true
 # Cargo.toml — so this repository no longer carries a second copy of
 # the protocol that could drift away from it.
 pangolin-tun.workspace = true
+# The machine's own name — the node id (issue #364). See the root
+# Cargo.toml.
+gethostname.workspace = true
 # rustls stays: this crate installs the process-level crypto provider
 # (`install_crypto_provider`), and nothing here builds a TLS config
 # without one.

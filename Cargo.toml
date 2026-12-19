@@ -252,6 +252,13 @@ badbots = { version = "0.1.4", features = ["full"] }
 # pull request.
 pangolin-tun = { version = "0.4.1" }
 
+# The machine's own name — the node id the dashboard knows this node
+# by (issue #364). The crate is already in the tree: `pangolin-tun`
+# depends on it for the hostname its own handshake carries, so
+# declaring it here adds a dependency edge and not a second copy of
+# the crate.
+gethostname = "1.1"
+
 log = "0.4"
 env_logger = "0.11"
 anyhow = "1"

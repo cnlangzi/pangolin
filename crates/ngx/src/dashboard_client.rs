@@ -788,14 +788,16 @@ impl Service for DashboardService {
 
 /// Seed the `api_config` singleton.
 ///
-/// The row is created on the first boot: a fresh instance id and an
-/// empty token. The operator fills in the token on the settings page.
+/// The row is created on the first boot with an empty token. The
+/// operator fills in the token on the settings page. The node's id is
+/// **not** stored: it is the machine's hostname, read at runtime
+/// (issue #364).
 async fn seed_api_config(app: &Arc<App>) {
     // The whole seeding runs on the blocking pool: it is synchronous
     // SQLite work, and the sequence belongs to one connection
     // (issue #254).
     app.with_db_or(|db| {
-        if let Err(e) = pangolin_core::db::ensure_api_config(db, &api::generate_instance_id()) {
+        if let Err(e) = pangolin_core::db::ensure_api_config(db) {
             log::warn!("dashboard: seeding the dashboard configuration failed: {e}");
         }
     })

@@ -1613,12 +1613,14 @@ pub const DEFAULT_DASH_API: &str = "https://dash.kynocdn.com/api/v1/";
 /// the operator may need to change without restarting the gateway.
 /// The listen address is *not* here — there is none: since issue
 /// #262 the node dials **out** to the dashboard.
+///
+/// The id this node is known by is **not** here either: since issue
+/// #364 it is the machine's hostname, read at runtime — see
+/// [`crate::node_id`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiConfigRow {
     /// Always 1 — the table is a singleton.
     pub id: i64,
-    /// The stable id this node is known by in the dashboard.
-    pub instance_id: String,
     /// The bearer token, **in cleartext**.
     ///
     /// The token is the shared secret of the channel: the node signs
@@ -1659,18 +1661,16 @@ impl ApiConfigRow {
 /// does not dial at all.
 pub fn get_api_config(conn: &Connection) -> rusqlite::Result<Option<ApiConfigRow>> {
     conn.query_row(
-        "SELECT id, instance_id, token, dash_api, updated_at
+        "SELECT id, token, dash_api, updated_at
          FROM api_config WHERE id = 1",
         [],
         |row| {
             let id: i64 = row.get(0)?;
-            let instance_id: String = row.get(1)?;
-            let token: String = row.get(2)?;
-            let dash_api: String = row.get(3)?;
-            let updated_at: String = row.get(4)?;
+            let token: String = row.get(1)?;
+            let dash_api: String = row.get(2)?;
+            let updated_at: String = row.get(3)?;
             Ok(ApiConfigRow {
                 id,
-                instance_id,
                 token,
                 dash_api,
                 updated_at,
@@ -1687,14 +1687,13 @@ pub fn get_api_config(conn: &Connection) -> rusqlite::Result<Option<ApiConfigRow
 /// "the one row".
 pub fn upsert_api_config(conn: &Connection, row: &ApiConfigRow) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO api_config (id, instance_id, token, dash_api, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4)
+        "INSERT INTO api_config (id, token, dash_api, updated_at)
+         VALUES (1, ?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET
-            instance_id = excluded.instance_id,
             token = excluded.token,
             dash_api = excluded.dash_api,
             updated_at = excluded.updated_at",
-        params![row.instance_id, row.token, row.dash_api, row.updated_at,],
+        params![row.token, row.dash_api, row.updated_at,],
     )?;
     Ok(())
 }
@@ -1705,15 +1704,14 @@ pub fn upsert_api_config(conn: &Connection, row: &ApiConfigRow) -> rusqlite::Res
 /// The first boot of a fresh database has no `api_config` row, so the
 /// node has no token and does not dial the dashboard until an
 /// operator configures one. This helper makes that first boot
-/// explicit: it seeds the row with the instance id and leaves an
+/// explicit: it seeds the row with an empty token and leaves an
 /// already-configured row alone.
-pub fn ensure_api_config(conn: &Connection, instance_id: &str) -> rusqlite::Result<ApiConfigRow> {
+pub fn ensure_api_config(conn: &Connection) -> rusqlite::Result<ApiConfigRow> {
     if let Some(existing) = get_api_config(conn)? {
         return Ok(existing);
     }
     let row = ApiConfigRow {
         id: 1,
-        instance_id: instance_id.to_string(),
         token: String::new(),
         dash_api: String::new(),
         updated_at: Utc::now().to_rfc3339(),
@@ -1724,8 +1722,7 @@ pub fn ensure_api_config(conn: &Connection, instance_id: &str) -> rusqlite::Resu
 
 /// Write the operator's dashboard settings.
 ///
-/// **Only the two columns the settings form owns are touched**, so a
-/// concurrent write of the instance id is not reverted.
+/// **Only the two columns the settings form owns are touched.**
 pub fn update_api_settings(conn: &Connection, token: &str, dash_api: &str) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE api_config

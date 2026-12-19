@@ -194,10 +194,14 @@ it is the one that opens the connection. See
 [apis/dash.md](apis/dash.md) for the protocol.
 
 Everything the channel needs is **runtime state** in the `api_config`
-table — the bearer token, the dashboard's API base address and the
-instance id — so an operator changes them from the node's `/settings`
-page without restarting the gateway; see
+table — the bearer token and the dashboard's API base address — so an
+operator changes them from the node's `/settings` page (the
+"Dashboard" tab) without restarting the gateway; see
 [schema.md](schema.md#api_config).
+
+The id this node is known by is **not** configuration and not state:
+it is the machine's hostname, read at runtime (issue #364). A renamed
+host reports its new name.
 
 A configuration that still carries an `api:` section is **ignored**:
 the gateway reads no key from it.

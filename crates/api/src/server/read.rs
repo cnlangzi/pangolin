@@ -27,16 +27,12 @@ pub async fn instance(ctx: &Ctx<'_>) -> ApiResponse {
         .await;
     // The node dials the dashboard, so the address the dashboard has
     // to reach is the one the node dials **out** to — the dash API.
-    let (instance_id, dash_api) = match runtime {
+    let dash_api = match runtime {
         Some(row) => {
             // The effective address is read before the row is moved.
-            let dash_api = row.effective_dash_api().to_string();
-            (row.instance_id, dash_api)
+            row.effective_dash_api().to_string()
         }
-        None => (
-            String::new(),
-            pangolin_core::db::DEFAULT_DASH_API.to_string(),
-        ),
+        None => pangolin_core::db::DEFAULT_DASH_API.to_string(),
     };
     let tunnel_nodes = ctx
         .state
@@ -54,7 +50,9 @@ pub async fn instance(ctx: &Ctx<'_>) -> ApiResponse {
         })
         .await;
     let view = InstanceView {
-        instance_id,
+        // The node id is the machine's hostname, read at runtime
+        // (issue #364) — it is not stored anywhere.
+        node_id: pangolin_core::node_id(),
         version: pangolin_core::VERSION,
         uptime_seconds: ctx.state.app.ratelimit_snapshot().uptime_secs,
         dashboard_key_fingerprint: ctx.state.dashboard_key.fingerprint(),

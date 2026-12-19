@@ -79,17 +79,3 @@ pub fn state_with_key(
 ) -> ApiState {
     ApiState::new(app, dashboard_key)
 }
-
-/// A fresh instance id: 16 random bytes as 32 lower-case hex
-/// characters.
-///
-/// The id is how the dashboard knows this node; it is generated once,
-/// on the first boot, and never changes.
-pub fn generate_instance_id() -> String {
-    use ring::rand::SecureRandom;
-    let mut bytes = [0u8; 16];
-    ring::rand::SystemRandom::new()
-        .fill(&mut bytes)
-        .expect("the system RNG is available");
-    hex::encode(bytes)
-}

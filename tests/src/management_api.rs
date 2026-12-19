@@ -16,8 +16,11 @@ use std::sync::Arc;
 use api::server::{ApiRequest, ApiState};
 use pangolin_core::{App, CertManager};
 
-/// The instance id the suite's gateway is known by.
-const INSTANCE_ID: &str = "test-instance";
+/// The node id the suite's gateway is known by — the machine's
+/// hostname, read at runtime (issue #364).
+fn node_id() -> String {
+    pangolin_core::node_id()
+}
 
 /// A running gateway behind the router.
 struct ApiServer {
@@ -68,7 +71,6 @@ async fn start_api() -> ApiServer {
             &db,
             &pangolin_core::db::ApiConfigRow {
                 id: 1,
-                instance_id: INSTANCE_ID.into(),
                 token: "the-test-token".into(),
                 dash_api: "https://dash.example.com/api/v1/".into(),
                 updated_at: chrono::Utc::now().to_rfc3339(),
@@ -525,7 +527,11 @@ async fn the_instance_describes_the_node() {
     let server = start_api().await;
     let (status, json) = server.call("GET", "/api/v1/instance", b"").await;
     assert_eq!(status, 200, "{json}");
-    assert_eq!(json["instance_id"], INSTANCE_ID);
+    assert_eq!(json["node_id"], node_id());
+    assert!(
+        json.get("instance_id").is_none(),
+        "the instance id is gone — the node id is the hostname: {json}"
+    );
     assert_eq!(json["version"], pangolin_core::VERSION);
     assert!(json["uptime_seconds"].is_number(), "{json}");
     assert_eq!(
