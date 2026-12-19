@@ -7,6 +7,8 @@ use super::*;
 use clap::CommandFactory;
 use tempfile::tempdir;
 
+use crate::test_env::with_clean_env;
+
 /// The configuration of two gateways that share a tun name — the
 /// case the multi-gateway support exists for.
 const TWO_GATEWAYS: &str = r#"
@@ -26,8 +28,7 @@ const TWO_GATEWAYS: &str = r#"
 /// gateways have nothing to do with it.
 #[test]
 fn a_held_lock_skips_only_that_gateway() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let dir = tempdir().expect("a temporary directory");
         let config = TunConfig::from_str(TWO_GATEWAYS).expect("the configuration loads");
         let _holder = instance_lock::acquire(dir.path(), &config.gateways[0].lock_key())
@@ -54,8 +55,7 @@ fn a_held_lock_skips_only_that_gateway() {
 /// non-zero code.
 #[test]
 fn every_gateway_held_stops_the_process() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let dir = tempdir().expect("a temporary directory");
         let config = TunConfig::from_str(TWO_GATEWAYS).expect("the configuration loads");
         let _first =
@@ -78,8 +78,7 @@ fn every_gateway_held_stops_the_process() {
 /// working tunnel down.
 #[test]
 fn a_system_failure_does_not_stop_the_gateway() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let dir = tempdir().expect("a temporary directory");
         let config = TunConfig::from_str(TWO_GATEWAYS).expect("the configuration loads");
         // A regular file cannot be a directory, so the lock
@@ -110,8 +109,7 @@ fn a_system_failure_does_not_stop_the_gateway() {
 /// explicit path that points at another entry's file.
 #[test]
 fn two_gateways_may_not_share_one_pin_file() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let dir = tempdir().expect("a temporary directory");
         let config_path = Path::new("/etc/pangolin/tun.yml");
         let mut config = TunConfig::from_str(TWO_GATEWAYS).expect("the configuration loads");
@@ -136,8 +134,7 @@ fn two_gateways_may_not_share_one_pin_file() {
 /// files of two gateways that share a tun name stay apart.
 #[test]
 fn every_gateway_gets_its_own_settings() {
-    figment::Jail::expect_with(|jail| {
-        jail.clear_env();
+    with_clean_env(|_jail| {
         let dir = tempdir().expect("a temporary directory");
         let config = TunConfig::from_str(TWO_GATEWAYS).expect("the configuration loads");
 
