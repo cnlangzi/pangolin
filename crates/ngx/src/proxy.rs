@@ -62,7 +62,7 @@ use pangolin_core::{
 use crate::App;
 use crate::backend_resolver::BackendResolver;
 use crate::cache::{self, EdgeCache};
-use crate::tunnel::connector::{TunnelConnector, tun_error_kind, tunnel_group_key};
+use crate::tunnel::connector::{TunnelConnectorCache, tun_error_kind, tunnel_group_key};
 
 /// Longest `Referer` header value the gateway will look at.
 ///
@@ -392,6 +392,12 @@ pub struct AppProxy {
     /// `None` when the operator turned the cache off — then the
     /// request path never touches it and pays nothing for it.
     pub cache: Option<Arc<EdgeCache>>,
+    /// The tunnel connectors, one per backend (issue #347).
+    ///
+    /// The cache belongs to the proxy, so it dies with the
+    /// generation and needs no invalidation logic — see
+    /// [`TunnelConnectorCache`].
+    pub tunnel_connectors: TunnelConnectorCache,
 }
 
 #[async_trait]
@@ -1268,7 +1274,7 @@ impl ProxyHttp for AppProxy {
         _session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
-        upstream_peer_for(&self.app, &self.resolver, ctx).await
+        upstream_peer_for(&self.app, &self.resolver, &self.tunnel_connectors, ctx).await
     }
 
     /// Rewrite the upstream request's headers per the site's
@@ -1363,8 +1369,9 @@ impl ProxyHttp for AppProxy {
         // the cache was wired up for, so the responses it never had a
         // hand in stay untouched (issue #259).
         if ctx.cache_enabled {
+            let phase = session.cache.phase();
             let hit = matches!(
-                session.cache.phase(),
+                phase,
                 pingora::cache::CachePhase::Hit
                     | pingora::cache::CachePhase::Stale
                     | pingora::cache::CachePhase::StaleUpdating
@@ -1373,6 +1380,16 @@ impl ProxyHttp for AppProxy {
             upstream_response
                 .insert_header("X-Cache", if hit { "HIT" } else { "MISS" })
                 .ok();
+            // A request the **predictor** bypassed never reaches the
+            // storage: it went to the origin, and the storage did not
+            // see it. The counter is the operator's window on the
+            // traffic the cache did not serve, so the miss is counted
+            // here (issue #334).
+            if phase == pingora::cache::CachePhase::Bypass
+                && let Some(cache) = self.cache.as_ref()
+            {
+                cache.counters().record_miss();
+            }
         }
         // Issue #73: construct AccessLogEntry and push to App
         let status = upstream_response.status.as_u16();
@@ -1423,9 +1440,13 @@ impl ProxyHttp for AppProxy {
             if !cache.types.allows(request.uri.path()) {
                 return Ok(());
             }
-            session
-                .cache
-                .enable(cache.storage, None, None, Some(cache.lock), None);
+            session.cache.enable(
+                cache.storage,
+                None,
+                Some(cache.predictor),
+                Some(cache.lock),
+                None,
+            );
             return Ok(());
         }
         // Only `GET` is cacheable: a `HEAD` answers with the same
@@ -1446,9 +1467,17 @@ impl ProxyHttp for AppProxy {
             return Ok(());
         }
         ctx.cache_enabled = true;
-        session
-            .cache
-            .enable(cache.storage, None, None, Some(cache.lock), None);
+        // The **predictor** is the engine's own: it remembers the keys
+        // whose response turned out to be uncacheable, and the next
+        // request for one of them bypasses the cache — and with it
+        // the cache lock (issue #334).
+        session.cache.enable(
+            cache.storage,
+            None,
+            Some(cache.predictor),
+            Some(cache.lock),
+            None,
+        );
         session.cache.set_admission_policy(cache.admission);
         session.cache.set_max_file_size_bytes(
             usize::try_from(cache.config.max_object_size).unwrap_or(usize::MAX),
@@ -1773,7 +1802,12 @@ fn request_user_agent(req_header: &RequestHeader) -> Option<&str> {
 /// the group key, so two backends that differ only by host must not
 /// share a pooled connection — a stream opened for one backend would
 /// otherwise be handed to a request for another.
-fn tunnel_peer(app: &Arc<App>, tun_name: &str, target: &BackendTarget) -> Result<HttpPeer> {
+fn tunnel_peer(
+    app: &Arc<App>,
+    connectors: &TunnelConnectorCache,
+    tun_name: &str,
+    target: &BackendTarget,
+) -> Result<HttpPeer> {
     let (host, port, tls) = match target {
         BackendTarget::Http { host, port, .. } => (host.clone(), *port, false),
         BackendTarget::Https { host, port, .. } => (host.clone(), *port, true),
@@ -1804,13 +1838,13 @@ fn tunnel_peer(app: &Arc<App>, tun_name: &str, target: &BackendTarget) -> Result
     // it for a plain-HTTP backend would be an accident, not a
     // contract. The key is derived from everything that identifies
     // the backend, so it holds whatever the hash happens to include.
-    peer.group_key = tunnel_group_key(tun_name, &host, port, tls);
-    peer.options.custom_l4 = Some(Arc::new(TunnelConnector::new(
-        app.clone(),
-        tun_name,
-        &host,
-        port,
-    )));
+    let group_key = tunnel_group_key(tun_name, &host, port, tls);
+    peer.group_key = group_key;
+    // The connector comes from the cache: one per
+    // `(tun, host, port, scheme)`, for the life of the generation
+    // (issue #347). The key is the group key the peer computed
+    // anyway, so the lookup costs no extra hashing.
+    peer.options.custom_l4 = Some(connectors.connector(app, tun_name, &host, port, tls, group_key));
     Ok(peer)
 }
 
@@ -1836,6 +1870,7 @@ fn tunnel_peer(app: &Arc<App>, tun_name: &str, target: &BackendTarget) -> Result
 async fn upstream_peer_for(
     app: &Arc<App>,
     resolver: &Arc<BackendResolver>,
+    connectors: &TunnelConnectorCache,
     ctx: &mut RequestState,
 ) -> Result<Box<HttpPeer>> {
     // pingora re-enters this hook when it retries. The attempt
@@ -1850,7 +1885,7 @@ async fn upstream_peer_for(
     };
     let tun_name: &str = &ctx.tun_name;
     if !tun_name.is_empty() {
-        return Ok(Box::new(tunnel_peer(app, tun_name, &target)?));
+        return Ok(Box::new(tunnel_peer(app, connectors, tun_name, &target)?));
     }
     match &*target {
         BackendTarget::Http { host, port, .. } => {

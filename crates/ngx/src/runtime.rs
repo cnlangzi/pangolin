@@ -5,16 +5,25 @@
 //! an `Arc<App>`:
 //!
 //! * `AcmeService`   — periodic cert renewal + initial scan
-//! * `TunnelService` — WebSocket listener for tun nodes
 //! * `AdminService`  — the admin UI's own HTTP listener (issue #261)
 //! * `DashboardService` — the outbound channel to the dashboard
+//! * `TunnelService` — WebSocket listener for tun nodes
+//! * `QuicService`   — the QUIC tunnel endpoint (the primary transport)
 //! * pingora (driven by `run_pingora` in `main.rs`) — the HTTP proxy.
 //!   pingora owns its own tokio runtime, so it lives on a dedicated
 //!   `std::thread` rather than the host runtime.
 //!
-//! All non-pingora services run on a single host tokio runtime and
-//! observe a shared [`CancellationToken`] for coordinated shutdown.
-//! The same token is plugged into pingora via
+//! The services run on **two** of the gateway's own runtimes:
+//!
+//! * the **host runtime** carries the ACME service, the admin UI, the
+//!   outbound dashboard channel and the signal handlers. Its work is
+//!   dominated by network I/O, so two worker threads are plenty.
+//! * the **tunnel runtime** carries the tunnel's accept loop and the
+//!   QUIC endpoint (issue #347). The tunnel's traffic is what a
+//!   request waits for, and it must not queue behind the admin UI's.
+//!
+//! All of them observe a shared [`CancellationToken`] for coordinated
+//! shutdown. The same token is plugged into pingora via
 //! [`TokenShutdownSignalWatch`] so a single signal stops the whole
 //! process.
 
@@ -89,11 +98,14 @@ pub trait Service: Send + Sync + 'static {
 /// Build the host runtime and run `f` to completion on it.
 ///
 /// The host runtime drives the long-lived non-pingora services (the
-/// ACME renewal loop, the tunnel accept loop, the admin UI's
-/// listener, the outbound dashboard channel) plus a couple of signal
-/// handler tasks. The work is dominated by network I/O, so two worker
-/// threads is plenty — `num_cpus` (the `new_multi_thread` default)
-/// would just park a herd of idle OS threads.
+/// ACME renewal loop, the admin UI's listener, the outbound dashboard
+/// channel) plus a couple of signal handler tasks. The work is
+/// dominated by network I/O, so two worker threads is plenty —
+/// `num_cpus` (the `new_multi_thread` default) would just park a herd
+/// of idle OS threads.
+///
+/// The tunnel's services are **not** among them — they have their own
+/// runtime (see [`build_tunnel_runtime`]).
 ///
 /// The admin UI's requests are the one thing here that is not pure
 /// I/O: rendering a page reads the database. That work runs on the
@@ -110,6 +122,38 @@ where
         .build()
         .expect("failed to build host tokio runtime");
     rt.block_on(f)
+}
+
+/// Build the runtime the **tunnel services** run on (issue #347).
+///
+/// The tunnel's accept loop and the QUIC endpoint used to share the
+/// host runtime's two worker threads with the admin UI, the ACME
+/// service and the dashboard channel. The tunnel's traffic is what a
+/// request waits for, so it must not queue behind a page render.
+///
+/// The thread count **follows pingora's**: the caller passes the
+/// worker plan's thread count, so the operator sizes the thread
+/// budget once (the `workers` configuration key). The tunnel runtime
+/// is the gateway's own — not a second pingora service — because the
+/// generation switch depends on the bind failing the process, on the
+/// readiness handshake and on the drain's order; see
+/// `docs/design/tunnel.md`.
+///
+/// The runtime is dropped when the generation is done with it; the
+/// services' join handles are awaited by the host runtime's drain, so
+/// nothing is left running when it goes.
+pub fn build_tunnel_runtime(threads: usize) -> tokio::runtime::Runtime {
+    // The worker plan never yields zero: the configuration refuses
+    // `workers: 0`, and the CPUs the process may use are at least one.
+    // A zero here would be a bug, so it fails loudly rather than
+    // silently running a one-thread tunnel runtime.
+    debug_assert!(threads > 0, "the tunnel runtime needs a worker thread");
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .thread_name("pangolin-tunnel")
+        .build()
+        .expect("failed to build the tunnel tokio runtime")
 }
 
 /// How long to wait for graceful drain before giving up on a service.
@@ -252,10 +296,26 @@ pub fn spawn_service(
     svc: Box<dyn Service>,
     ctx: ServiceContext,
 ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    spawn_service_on(&tokio::runtime::Handle::current(), svc, ctx)
+}
+
+/// Spawn `svc.run(ctx)` on **another** runtime and return the join
+/// handle (issue #347).
+///
+/// The handle is awaited by the host runtime's drain, across the
+/// runtime boundary: a `JoinHandle` is a plain future, and the task
+/// that completes it wakes the waiter wherever it waits. The order
+/// the drain relies on therefore holds — the tunnel's accept loops
+/// have stopped before the sessions are closed.
+pub fn spawn_service_on(
+    handle: &tokio::runtime::Handle,
+    svc: Box<dyn Service>,
+    ctx: ServiceContext,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
     let name = svc.name();
     info!("starting service: {name}");
     let shutdown = ctx.shutdown.clone();
-    tokio::spawn(async move {
+    handle.spawn(async move {
         // The error is **returned**, not only logged: a service that
         // could not bind its listener is a failure of the process,
         // and the process has to say so with a non-zero exit code.

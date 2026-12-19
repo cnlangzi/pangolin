@@ -118,12 +118,28 @@ needed. A failure to bind the UDP port is **not** fatal: the gateway
 logs a warning and keeps serving the WebSocket/TCP fallback, because
 refusing to start would turn a degraded mode into an outage.
 
+The UDP socket asks for **4 MiB** of receive and of send buffer
+(`SO_RCVBUF` / `SO_SNDBUF`). The system default is a few hundred
+kilobytes, and a QUIC connection in flight drops packets on a buffer
+that small: the tunnel is the path a request's bytes take, and a
+dropped packet is a retransmission the client waits for. A kernel that
+**refuses** the size, or caps it — Linux truncates the request at
+`net.core.rmem_max`, which is a few hundred kilobytes on a default
+host — is not a failure: the gateway logs a warning and takes what the
+system grants.
+
 ### WebSocket over TCP (fallback)
 
 The transport that existed before issue #153: a WebSocket upgrade on
 the tunnel port carrying a yamux session, with the streams carrying
 bytes instead of frames. The token stays in the WebSocket upgrade
 request, and the gateway's existing token validation is unchanged.
+
+The listener asks for a **backlog of 1024** (the default is 128). A
+fleet whose gateway restarted reconnects all at once — every tun in
+the fleet opens its connection in the same second — and the ones that
+do not fit in the accept queue are dropped and retried. The backlog
+belongs to the **TCP** listener only: a UDP socket has no backlog.
 
 ### How many streams a session carries
 
@@ -206,6 +222,44 @@ is the only identity (see [the session registry](#the-session-registry)).
 
 The remote address is **not** reported by the tun: the gateway
 records the address it saw the connection come from.
+
+## The tunnel's runtime
+
+The tunnel's two services — the WebSocket/TCP accept loop and the QUIC
+endpoint — run on a **runtime of their own**, which the gateway builds
+for them (issue #347).
+
+They used to share the **host runtime** with the ACME service, the
+admin UI, the outbound dashboard channel and the signal handlers — a
+runtime with **two** worker threads, because that work is dominated by
+network I/O and a herd of idle OS threads would be worse than two
+live ones. The tunnel did not fit that budget: a yamux session pumps
+its own streams, every accepted connection is a task of its own, and
+the QUIC endpoint drives its connections from a task of its own. Two
+threads had to carry the tunnel's traffic **and** the admin UI's, and
+the tunnel's traffic is the one a request is waiting for.
+
+The tunnel runtime's thread count follows pingora's: the `workers`
+configuration key when it is set, the CPUs the process may use
+otherwise (`available_parallelism`, which honours a cgroup quota) — the
+same number the worker plan derives, so the operator sizes the thread
+budget **once**. No new configuration key: `workers` already means "how
+many threads the gateway may use to carry traffic", and the tunnel's
+threads are traffic threads.
+
+The runtime is the gateway's **own**, not a second pingora service.
+pingora builds one runtime per service, so a tunnel service would be a
+second runtime anyway — and it would cost the three things the
+generation switch depends on (see
+[`graceful-reload.md`](graceful-reload.md)): a bind that fails has to
+fail the **process**, the readiness handshake has to see every
+listener bound, and the drain has to run in a defined order.
+
+The shutdown token is the one the host runtime observes, and the
+services' join handles are awaited by the host runtime's drain across
+the runtime boundary. The order the drain relies on therefore holds:
+the tunnel's accept loops have stopped **before** the sessions are
+closed, and the QUIC endpoint goes down with them.
 
 ## Authentication
 
@@ -635,6 +689,44 @@ changed:
   carries are the same ones a direct request carries, and the tun
   applies nothing to the bytes it forwards.
 
+### The connector is cached per backend
+
+The peer of a tun backend carries a `custom_l4` connector, and the
+connector is the thing that opens the tunnel stream. Building one per
+request allocated two strings and an `Arc` on every request — for a
+connector that never changes.
+
+The gateway therefore keeps one connector per
+`(tun, host, port, scheme)` in a cache that belongs to the proxy
+(`AppProxy`) and dies with the generation. The cache needs **no
+invalidation logic**, and that is a property of what a connector
+holds: a connector holds the tun's **name**, not a session. The
+active session is looked up when the connector **connects**, so a
+cached connector is exactly as fresh as a new one — a tun that goes
+offline and comes back is picked up by the next connect.
+
+That is also why the cache cannot be keyed by the session: an active
+session can be replaced by something outside the gateway's tunnel
+code — an operator sets a node to *Active* in the admin UI — and a
+cache that invalidated on a session change would have to reconcile
+with the registry on **every** request to notice it, and would still
+have a window in which the reconciliation is late. The cache holds the
+backend's identity and an immutable connector: nothing the database
+owns, and no session handle.
+
+The lookup allocates nothing: the bucket is found with the peer group
+key the peer computes anyway, and the bucket is compared entry by
+entry against the four-tuple, so a hash collision cannot hand a
+request another backend's connector.
+
+The cache's **size** is bounded by the operator's configuration, not
+by the traffic: the four fields come from the site's backend in the
+routing index, never from the request's `Host`. A client cannot make
+it grow, and it dies with the generation. Within a generation an
+entry is never evicted, so re-pointing a site leaves the old entry
+behind — a handful of strings each, which is why no invalidation
+logic earns its keep.
+
 ### Why the tunnel stream is bridged onto a socket pair
 
 pingora identifies a connection by its **file descriptor**
@@ -727,6 +819,27 @@ order, because `connect` parks the task while it waits.
   `check_fd_match` and the socket-status probe in `Stream`'s drop —
   both have a Unix branch.
 
+### Nagle on the tunnel's own connection
+
+The bridge's socket has no Nagle to disable: an `AF_UNIX` socket has
+neither the algorithm nor the delayed acknowledgement, so the
+gateway's two writes — a request's header and its body — go out as
+they are made. The loopback pair needed `TCP_NODELAY` on both ends
+for exactly that reason (issue #347), and the option went with the
+TCP pair.
+
+The tunnel's **own** connection still has Nagle disabled on the
+gateway's end: the tun writes the upgrade request and the tunnel's
+bytes after it, and the second write would otherwise wait for the
+first one's acknowledgement.
+
+The tun's **own** end of that connection still has Nagle on: the
+`tun` crate turns the option off on the tun's connection to the
+**backend** (0.4.1), not on the tunnel connection to the gateway. So
+the tun→gateway direction of the fallback transport can still wait
+for a delayed acknowledgement. Turning it off there is a change in
+the published `pangolin-tun` crate, not in the gateway.
+
 ### The bridge is a userspace copy
 
 The bridge copies the tunnel's bytes: it reads them out of the tunnel
@@ -742,6 +855,12 @@ configuration key because the configuration keys are a published
 contract and a buffer size is not an operator's decision. The cost is
 memory: a tunnel connection holds two of them, so a thousand
 concurrent tunnel connections hold about 128 MiB of buffer.
+
+The buffer is **not zeroed** (issue #347): it is a `BytesMut` whose
+length is zero and whose capacity is 64 KiB, so the bridge reads into
+the spare capacity of an allocation nobody ever wrote. A zeroed
+buffer costs 64 KiB of memory traffic per connection per direction,
+before a single byte is copied.
 
 ### What the splice cannot carry
 
