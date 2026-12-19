@@ -191,8 +191,8 @@ fn bench_script_caches_a_one_mebibyte_asset_next_to_the_small_one() {
         "the small asset's scenario must stay"
     );
     assert!(
-        text.contains("for warm_path in /asset.css /asset-big.css;"),
-        "both cached assets must be warmed up before the scenarios run"
+        text.contains("for warm_path in /asset.css /asset-big.css /revalidate.css;"),
+        "every cached asset must be warmed up before the scenarios run"
     );
 }
 

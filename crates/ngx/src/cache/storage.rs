@@ -1316,16 +1316,16 @@ impl DiskTier {
                 self.remove_leftover(&path, &name);
                 continue;
             }
-            if let Some(digest) = name.strip_suffix(".meta") {
-                if is_digest(digest) {
-                    metas.insert(digest.to_string(), path);
-                }
+            if let Some(digest) = name.strip_suffix(".meta")
+                && is_digest(digest)
+            {
+                metas.insert(digest.to_string(), path);
                 continue;
             }
-            if let Some(digest) = name.strip_suffix(".body") {
-                if is_digest(digest) {
-                    bodies.insert(digest.to_string(), path);
-                }
+            if let Some(digest) = name.strip_suffix(".body")
+                && is_digest(digest)
+            {
+                bodies.insert(digest.to_string(), path);
             }
         }
         for (digest, meta_path) in &metas {
@@ -1603,7 +1603,7 @@ impl DiskTier {
         let Ok(bytes) = fs::read(meta_path_for(root, digest)) else {
             return Ok(false);
         };
-        let Some((_, _, body_len)) = decode_meta(&bytes) else {
+        let Some((_, _, _)) = decode_meta(&bytes) else {
             return Ok(false);
         };
         // The body must be there: an entry whose body was removed is

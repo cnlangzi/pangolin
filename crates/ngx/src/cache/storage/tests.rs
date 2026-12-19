@@ -110,21 +110,22 @@ fn entry_paths(dir: &Path, key: &CacheKey) -> (PathBuf, PathBuf) {
 /// changes: the inode on unix, the modification time elsewhere.
 fn identity(path: &Path) -> String {
     let meta = fs::metadata(path).expect("stat");
+    // The identity is a `let` on each side of the `cfg`: a `cfg` on
+    // the tail expression of a function would leave the function
+    // without one on the other platform.
     #[cfg(unix)]
-    {
+    let id = {
         use std::os::unix::fs::MetadataExt;
-        format!("{}:{}", meta.ino(), meta.len())
-    }
+        meta.ino()
+    };
     #[cfg(not(unix))]
-    {
-        let mtime = meta
-            .modified()
-            .unwrap_or(SystemTime::UNIX_EPOCH)
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!("{mtime}:{}", meta.len())
-    }
+    let id = meta
+        .modified()
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{id}:{}", meta.len())
 }
 
 #[tokio::test]
