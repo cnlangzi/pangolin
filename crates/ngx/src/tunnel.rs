@@ -503,6 +503,13 @@ async fn handle_client(
     mut tcp_stream: tokio::net::TcpStream,
     client_addr: SocketAddr,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Nagle is off on the tunnel's own connection too (issue #347):
+    // the tun writes the upgrade request and the tunnel's bytes
+    // afterwards, and the second write would otherwise wait for the
+    // first one's acknowledgement.
+    if let Err(e) = tcp_stream.set_nodelay(true) {
+        warn!("tunnel: could not turn Nagle off on {client_addr}: {e}");
+    }
     // Read the WS upgrade request and validate it.
     let req = read_ws_upgrade_request(&mut tcp_stream).await?;
     let token = match bearer_token(req.authorization.as_deref()) {
