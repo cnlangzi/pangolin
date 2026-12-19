@@ -321,6 +321,10 @@ impl EdgeCacheStorage {
                 counters.record_error();
                 warn!("cache: the cache writer died: {e}");
             }
+            // The tiers' occupancy is published again: the spill
+            // changed the disk tier's counters, and the card the
+            // operator reads is fed by them.
+            storage.publish_usage();
         });
     }
 }
