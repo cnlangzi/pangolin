@@ -47,6 +47,27 @@ The aggregator is a dedicated OS thread, not a tokio task on the
 2-worker host runtime. Idle RPS is kept honest by a 200 ms
 `recv_timeout` that advances the 1s ring on wall clock.
 
+### One snapshot per tick
+
+A snapshot is not cheap: it clones every host row and every path
+row and sorts them. Publishing one per **batch** turned a busy
+gateway into a snapshot storm — thousands of publishes a second —
+and the aggregator, the thread the whole side channel depends on,
+could not keep up: the channel filled and samples were dropped.
+
+So the aggregator publishes **at most one snapshot per tick**
+(200 ms). The first snapshot goes out with the first batch, so the
+admin page is never served the zeroed default.
+
+An idle gateway keeps publishing at the same rate. The 1s and 1min
+rings advance inside `publish()`, and no sample arrives to advance
+them, so an aggregator that stopped publishing would freeze `rps`
+at the last non-zero value — the "RPS frozen after idle" row of the
+failure-mode table. The publish interval *is* the tick, so an idle
+gateway publishes five snapshots a second and the rings keep
+ageing. A snapshot is therefore up to one tick (200 ms) stale, and
+`POST /traffic/reset` takes effect on the next publish.
+
 ## Sample
 
 Built in `ngx/src/proxy.rs::traffic_sample`:
@@ -97,8 +118,20 @@ the latency distribution.
 | --- | ----- | ----------- |
 | Side-channel | 8192 samples | Drop new sample, `dropped_samples++` |
 | by-host | 4096 | `dropped_hosts++`, existing keys still update |
-| top-paths | 2000 | `dropped_paths++` |
+| top-paths | 2000 `(host, path)` pairs | `dropped_paths++` |
 | exact status | 256 | further codes ignored |
+
+The top-paths cap counts **pairs**, not hosts: a host with a
+hundred paths spends a hundred pairs of the budget, and a pair that
+does not fit is counted once in `dropped_paths`.
+
+The table is nested — host → path → hits — rather than keyed by a
+joined `(host, path)` string. A pair that is already known is then
+found with two lookups by `&str`, and the aggregator's hot path
+copies nothing: only a **new** pair copies its host and its path.
+Joining the two into one key would be just as fast, but it would
+need an escaping rule, and no separator is safe here — a configured
+host may be a wildcard (`*.example.com`).
 
 ## Admin
 
@@ -123,7 +156,7 @@ not spawned and `on_start` / `on_finish` are no-ops.
 | Amber "dropped N samples" | Aggregator behind or channel full | Stats undercount; proxy is fine |
 | p95 shows "—" | Fewer than 50 HTTP samples | Expected |
 | Inflight stuck > 0 after idle | A `logging` path was skipped | Bug — pingora always calls `logging`; file an issue |
-| RPS frozen after idle | Must not happen — tick advances rings | Bug in `recv_timeout` publish |
+| RPS frozen after idle | Must not happen — the idle aggregator publishes every tick, and the publish advances the rings | Bug in `recv_timeout` publish |
 
 ## References
 

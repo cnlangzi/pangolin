@@ -33,6 +33,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -263,12 +265,27 @@ pub const MAX_BOT_LOG_BUFFER: usize = 10_000;
 /// 2. `BotLogWriter::enqueue` is called from the request hot path
 ///    (inside `App::push_access_log`); it pushes into the shared
 ///    queue + notifies the background task.
-/// 3. The background task drains the queue in batches, rotates
-///    when the UTC date changes, and `write_all`s the JSONL
-///    payload.
+/// 3. The background task coalesces the wake-ups into batches,
+///    rotates when the UTC date changes, and writes the JSONL
+///    payload through a buffered writer.
 /// 4. On graceful shutdown, `App::shutdown_bot_writer` is called
 ///    (called from `main` after pingora's drain). It signals the
 ///    task, which performs a final flush and exits.
+///
+/// ## Batching, flushing and fsync
+///
+/// The writer buffers the rows and lets the clock decide how big a
+/// batch is (issue #336):
+///
+///   - A wake-up waits [`COALESCE_WINDOW`] before it drains, so the
+///     entries that arrive in that window become **one** batch. The
+///     batch count is decided by the clock, not by the arrival rate.
+///   - Every batch is flushed when it is written: one write syscall
+///     per batch, and the file lags by at most the window.
+///   - The open file is fdatasync'd every [`FSYNC_INTERVAL`], on
+///     rotation and on shutdown. A crash therefore loses at most
+///     five seconds of rows — the contract the design document
+///     already promised.
 ///
 /// ## Locking discipline
 ///
@@ -278,10 +295,9 @@ pub const MAX_BOT_LOG_BUFFER: usize = 10_000;
 ///     held across an await.
 ///   - `current_date` / `current_size` (parking_lot): metadata;
 ///     read/written in short critical sections.
-///   - `file` (`tokio::sync::Mutex`): the open `tokio::fs::File`
-///     is awaited on, so its guard must be async-aware. Using
-///     `parking_lot` here would make `run` `!Send`, which
-///     `tokio::spawn` rejects.
+///   - `file` (`tokio::sync::Mutex`): the open writer is awaited on,
+///     so its guard must be async-aware. Using `parking_lot` here
+///     would make `run` `!Send`, which `tokio::spawn` rejects.
 pub struct BotLogWriter {
     /// Shared queue. `parking_lot::Mutex<VecDeque<_>>` because the
     /// hot-path push must not pay for an async lock; the queue is
@@ -304,21 +320,61 @@ pub struct BotLogWriter {
     dir: PathBuf,
     /// Currently-open file's UTC date. `None` ⇒ no file open yet.
     current_date: parking_lot::Mutex<Option<NaiveDate>>,
-    /// Size in bytes of the currently-open file. Tracked so we
-    /// can rotate by size (currently disabled in v1 but the field
-    /// is kept for a future commit that re-enables it).
+    /// The size of the currently-open file: what it held when it
+    /// was opened plus what has been written since. Tracked so we
+    /// can rotate by size (currently disabled in v1 but the field is
+    /// kept for a future commit that re-enables it).
     current_size: parking_lot::Mutex<u64>,
-    /// Tokio file handle for the currently-open file. `None` when
-    /// the writer is between rotations. Async-aware mutex because
-    /// `&mut File::write_all` is awaited on inside `drain_and_write`
-    /// and `sync_all` is awaited on inside `run`.
-    file: tokio::sync::Mutex<Option<tokio::fs::File>>,
+    /// The open file and its buffers. `None` when the writer is
+    /// between rotations. Async-aware mutex because the write is
+    /// awaited on inside `drain_and_write` and the fdatasync is
+    /// awaited on inside `run`.
+    file: tokio::sync::Mutex<Option<JsonlFile>>,
     /// Process-lifetime count of entries the hot path had to
     /// drop because the queue was at [`MAX_QUEUE`]. Atomic so
     /// the read on the admin UI / metrics endpoint doesn't have
     /// to take the queue lock.
-    dropped_total: std::sync::atomic::AtomicU64,
+    dropped_total: AtomicU64,
+    /// How many batches the writer has written. Private: it is the
+    /// coalescing window's evidence (issue #336), not part of the
+    /// writer's surface.
+    batches: AtomicU64,
+    /// How many times the writer has fdatasync'd the open file.
+    /// Private: it is the fsync policy's evidence (issue #336).
+    fsync_count: AtomicU64,
 }
+
+/// The open JSONL file and the buffers the rows go through.
+///
+/// Both live under the writer's `file` lock: the scratch buffer is
+/// only useful while the file is being written.
+struct JsonlFile {
+    /// The buffered file. The rows accumulate here and leave it in
+    /// one write per batch.
+    writer: tokio::io::BufWriter<tokio::fs::File>,
+    /// The buffer a row is serialised into. It is reused for every
+    /// row of every batch, so a row costs no allocation — and a row
+    /// that fails to serialise never reaches the file, because the
+    /// half-written JSON stays in the scratch buffer.
+    scratch: Vec<u8>,
+}
+
+/// How much the writer buffers before it writes to the file. 64 KiB
+/// holds a batch of rows in one write syscall.
+const WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
+/// How long a wake-up waits before it drains the queue.
+///
+/// The window decouples the batch count from the arrival rate: a
+/// burst of entries becomes one batch, and a steady trickle of
+/// entries becomes one batch every window. The file lags by at most
+/// this much.
+const COALESCE_WINDOW: Duration = Duration::from_millis(20);
+
+/// How often the open file is flushed and fdatasync'd.
+///
+/// A crash loses at most this much of the day's rows.
+const FSYNC_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Maximum queue depth before `enqueue` starts dropping the
 /// oldest entries. Sized so a saturated writer can fall ~50
@@ -343,7 +399,9 @@ impl BotLogWriter {
             current_date: parking_lot::Mutex::new(None),
             current_size: parking_lot::Mutex::new(0),
             file: tokio::sync::Mutex::new(None),
-            dropped_total: std::sync::atomic::AtomicU64::new(0),
+            dropped_total: AtomicU64::new(0),
+            batches: AtomicU64::new(0),
+            fsync_count: AtomicU64::new(0),
         })
     }
 
@@ -429,24 +487,34 @@ impl BotLogWriter {
     /// [`App::new`](crate::app::App::new). Returns when `shutdown`
     /// is signalled.
     pub async fn run(self: Arc<Self>) {
+        // The fdatasync tick. `Delay` rather than `Burst`: a
+        // stalled disk must not turn into a burst of syncs when it
+        // recovers.
+        let mut fsync_tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + FSYNC_INTERVAL, FSYNC_INTERVAL);
+        fsync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = self.notify.notified() => {
+                    // Coalesce: the entries that arrive inside the
+                    // window become one batch. The batch count is
+                    // then decided by the clock and not by the
+                    // arrival rate.
+                    tokio::time::sleep(COALESCE_WINDOW).await;
                     self.drain_and_write().await;
                 }
+                _ = fsync_tick.tick() => {
+                    // Periodic fdatasync: a crash loses at most
+                    // FSYNC_INTERVAL of rows.
+                    self.sync_file().await;
+                }
                 _ = self.shutdown.notified() => {
-                    // Final flush.
+                    // Final drain, flush and fdatasync. The
+                    // async-aware lock is held only across the
+                    // awaits, which is permitted (the whole `run`
+                    // future is therefore `Send`).
                     self.drain_and_write().await;
-                    // Close the file so the OS flushes its buffers.
-                    // The async-aware lock is held only across the
-                    // `sync_all().await`, which is permitted (the
-                    // whole `run` future is therefore `Send`).
-                    let mut guard = self.file.lock().await;
-                    if let Some(f) = guard.as_mut()
-                        && let Err(e) = f.sync_all().await
-                    {
-                        log::warn!("bot_log: shutdown sync_all failed: {e}");
-                    }
+                    self.sync_file().await;
                     break;
                 }
             }
@@ -476,59 +544,66 @@ impl BotLogWriter {
             return;
         }
 
-        // 3) Serialise the batch. Each entry is one JSON line + `\n`.
+        // 3) Append. Every entry is serialised into the writer's
+        //    scratch buffer and then written into the buffered
+        //    file: a row that fails to serialise leaves nothing
+        //    behind, so the file keeps its "one line per request"
+        //    promise (a half-written line would break it).
+        //
         //    The entry is shared (`Arc`), so the line is serialised
         //    from the inner value — the JSONL row format is the one
         //    it has always been.
-        let mut bytes = Vec::with_capacity(batch.len() * 256);
-        for entry in &batch {
-            match serde_json::to_string(&**entry) {
-                Ok(line) => {
-                    bytes.extend_from_slice(line.as_bytes());
-                    bytes.push(b'\n');
-                }
-                Err(e) => {
-                    log::warn!("bot_log: serialise entry failed: {e}");
-                }
-            }
-        }
-        if bytes.is_empty() {
-            return;
-        }
-
-        // 4) Append. The async-aware lock is held across the
-        //    `write_all().await` (which is permitted) and released
-        //    before updating `current_size` so a slow disk write
-        //    doesn't stall the metadata path.
-        let write_result = {
+        let mut written = 0usize;
+        {
             let mut guard = self.file.lock().await;
-            match guard.as_mut() {
-                Some(f) => {
-                    // `write_all` returns Ok as soon as the kernel
-                    // accepts the bytes; `sync_all` forces them to
-                    // the backing storage so a concurrent reader
-                    // (e.g. a parallel test process) sees them
-                    // without depending on the page-cache flush
-                    // schedule.
-                    let r = f.write_all(&bytes).await;
-                    if r.is_ok() {
-                        let _ = f.sync_all().await;
-                    }
-                    r
+            let Some(open) = guard.as_mut() else {
+                log::warn!("bot_log: file handle disappeared mid-write");
+                return;
+            };
+            for entry in &batch {
+                open.scratch.clear();
+                if let Err(e) = serde_json::to_writer(&mut open.scratch, &**entry) {
+                    log::warn!("bot_log: serialise entry failed: {e}");
+                    continue;
                 }
-                None => {
-                    log::warn!("bot_log: file handle disappeared mid-write");
+                open.scratch.push(b'\n');
+                if let Err(e) = open.writer.write_all(&open.scratch).await {
+                    log::warn!("bot_log: write failed: {e}");
                     return;
                 }
+                written += open.scratch.len();
             }
-        };
-        match write_result {
-            Ok(()) => {
-                *self.current_size.lock() += bytes.len() as u64;
+            // One write syscall per batch: the buffer holds the
+            // rows until the batch is done.
+            if let Err(e) = open.writer.flush().await {
+                log::warn!("bot_log: flush failed: {e}");
             }
-            Err(e) => {
-                log::warn!("bot_log: write failed: {e}");
-            }
+        }
+        *self.current_size.lock() += written as u64;
+        self.batches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Flush the open file and force its bytes to the storage.
+    ///
+    /// The fdatasync covers the bytes the flush pushed out — a sync
+    /// before the flush would not cover them at all.
+    async fn sync_open(&self, open: &mut JsonlFile) {
+        if let Err(e) = open.writer.flush().await {
+            log::warn!("bot_log: flush failed: {e}");
+            return;
+        }
+        if let Err(e) = open.writer.get_ref().sync_data().await {
+            log::warn!("bot_log: fdatasync failed: {e}");
+            return;
+        }
+        self.fsync_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Flush and fdatasync the open file, if there is one.
+    async fn sync_file(&self) {
+        let mut guard = self.file.lock().await;
+        if let Some(open) = guard.as_mut() {
+            self.sync_open(open).await;
         }
     }
 
@@ -540,14 +615,12 @@ impl BotLogWriter {
             return Ok(());
         }
 
-        // Rotate: close the old file (if any). The async-aware
-        // guard lets us `sync_all().await` while holding it.
+        // Rotate: the old file is flushed and fdatasync'd before it
+        // is closed, so the day that ends is on the storage.
         {
             let mut guard = self.file.lock().await;
-            if let Some(old) = guard.as_mut()
-                && let Err(e) = old.sync_all().await
-            {
-                log::warn!("bot_log: pre-rotate sync_all failed: {e}");
+            if let Some(old) = guard.as_mut() {
+                self.sync_open(old).await;
             }
             *guard = None;
         }
@@ -577,11 +650,12 @@ impl BotLogWriter {
 
         let size = f.metadata().await.map(|m| m.len()).unwrap_or(0);
 
-        // Final sync_all before declaring the file open — gives us
-        // a clean baseline size if the file was pre-existing.
-        let _ = f.sync_all().await;
-
-        *self.file.lock().await = Some(f);
+        // The new file is not fdatasync'd: it holds no rows yet, and
+        // the periodic sync covers it from here on.
+        *self.file.lock().await = Some(JsonlFile {
+            writer: tokio::io::BufWriter::with_capacity(WRITE_BUFFER_BYTES, f),
+            scratch: Vec::with_capacity(4096),
+        });
         *self.current_date.lock() = Some(today);
         *self.current_size.lock() = size;
         log::info!(
@@ -809,7 +883,7 @@ pub fn query_history(dir: &Path, q: &BotHistoryQuery) -> std::io::Result<BotHist
     // Parse + filter + collect. Skipping a corrupt line is cheaper
     // than failing the whole page — the writer is append-only and a
     // partial last line is the realistic failure mode (process kill
-    // between `write_all` and `sync_all`).
+    // between the write and the fdatasync).
     let mut all: Vec<BotLogEntry> = Vec::with_capacity(1024);
     for line in body.lines() {
         if line.is_empty() {
