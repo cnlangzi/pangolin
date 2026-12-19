@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::{lock_entry, lock_packages, parse_toml, repo_root};
+use crate::common::{lock_entry, lock_packages, parse_toml, repo_root, workspace_dependencies};
 
 /// The dependency the gateway and the tun consume.
 const CRATE: &str = "pangolin-tun";
@@ -34,12 +34,12 @@ const CRATE: &str = "pangolin-tun";
 /// The published artefact's checksum — the `sha256` of the `.crate`
 /// file on crates.io.
 ///
-/// A re-publish of 0.4.0 under different content would not resolve to
+/// A re-publish of 0.4.1 under different content would not resolve to
 /// the same checksum, and cargo would refuse the lockfile.
-const CHECKSUM: &str = "ab7348f4d0c0997c33c4c2e1d985c6613bfadeb80719c02eb66d722a0c17c8bd";
+const CHECKSUM: &str = "b76964c0ac24b3d19631737316c67288622a195cbbc6673fef02e422f7474ad7";
 
 /// The version the lockfile must resolve.
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.4.1";
 
 /// Every Rust file under `dir`, recursively.
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
@@ -168,6 +168,36 @@ fn the_workspace_depends_on_the_published_crate() {
     assert!(
         version.starts_with("0.4"),
         "the {CRATE} dependency must ask for the 0.4 line, got {version:?}"
+    );
+}
+
+/// The requirement must not admit a release that carries the
+/// high-concurrency defects of issue #339.
+///
+/// 0.4.0 dropped streams on the yamux fallback channel, deadlocked
+/// `relay_bidirectional` under full duplex and carried quinn's
+/// default limit of 100 concurrent QUIC streams.  A requirement of
+/// `"0.4"` admits 0.4.0, so a re-resolution that fell back to it
+/// would put the defects back; the manifest names 0.4.1 as the
+/// floor instead.
+///
+/// The check is `semver`'s: a hand-rolled comparator would have to
+/// reimplement the caret rules, and the requirement is a caret.
+#[test]
+fn the_requirement_does_not_admit_the_buggy_release() {
+    let dependencies = workspace_dependencies();
+    let version = dependencies
+        .get(CRATE)
+        .and_then(|d| d.as_table())
+        .and_then(|d| d.get("version"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("the workspace must manage the {CRATE} dependency"));
+    let requirement = semver::VersionReq::parse(version)
+        .unwrap_or_else(|e| panic!("{version} is not a semver requirement: {e}"));
+    assert!(
+        !requirement.matches(&semver::Version::new(0, 4, 0)),
+        "the {CRATE} requirement {version} admits 0.4.0 — that release carries the \
+         stream-limit and relay defects of issue #339"
     );
 }
 
