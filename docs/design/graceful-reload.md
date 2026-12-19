@@ -497,7 +497,11 @@ the same time:
   with;
 - for the length of the switch window the two generations' threads
   coexist: the outgoing generation's threads plus the incoming
-  generation's, plus the host runtime's threads of both.
+  generation's, plus the host runtime's threads of both, plus the
+  **tunnel runtime's** threads of both — the tunnel's accept loop and
+  the QUIC endpoint run on a runtime of their own, with the worker
+  count's threads (issue #347, see
+  [`tunnel.md`](tunnel.md#the-tunnels-runtime)).
 
 That window is the drain budget plus pingora's five seconds, and it
 is the one moment where the gateway holds more threads than it does
