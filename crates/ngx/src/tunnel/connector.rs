@@ -96,7 +96,12 @@ impl std::fmt::Debug for TunnelConnector {
 
 impl TunnelConnector {
     /// Build a connector for one (tun, backend) pair.
-    pub fn new(app: Arc<App>, tun_name: &str, host: &str, port: u16) -> Self {
+    ///
+    /// **Private on purpose**: a connector is built by
+    /// [`TunnelConnectorCache`] and nowhere else — a caller that made
+    /// one per request would reintroduce the allocation the cache
+    /// removes.
+    fn new(app: Arc<App>, tun_name: &str, host: &str, port: u16) -> Self {
         Self {
             app,
             tun_name: tun_name.to_string(),
@@ -130,6 +135,14 @@ impl TunnelConnector {
 /// The cache belongs to the proxy (`AppProxy`) and dies with the
 /// generation, so a backend that is re-pointed gets a fresh connector
 /// with the next generation.
+///
+/// Its **size** is bounded by the operator's configuration, not by
+/// the traffic: the four fields come from the site's backend in the
+/// routing index, never from the request's `Host`, so a client cannot
+/// make the cache grow. Within a generation an entry is never
+/// evicted, so re-pointing a site leaves the old one behind — a
+/// handful of strings each, which is why no invalidation logic earns
+/// its keep.
 #[derive(Default)]
 pub struct TunnelConnectorCache {
     /// The connectors, bucketed by the peer group key.

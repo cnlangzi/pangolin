@@ -98,11 +98,14 @@ pub trait Service: Send + Sync + 'static {
 /// Build the host runtime and run `f` to completion on it.
 ///
 /// The host runtime drives the long-lived non-pingora services (the
-/// ACME renewal loop, the tunnel accept loop, the admin UI's
-/// listener, the outbound dashboard channel) plus a couple of signal
-/// handler tasks. The work is dominated by network I/O, so two worker
-/// threads is plenty — `num_cpus` (the `new_multi_thread` default)
-/// would just park a herd of idle OS threads.
+/// ACME renewal loop, the admin UI's listener, the outbound dashboard
+/// channel) plus a couple of signal handler tasks. The work is
+/// dominated by network I/O, so two worker threads is plenty —
+/// `num_cpus` (the `new_multi_thread` default) would just park a herd
+/// of idle OS threads.
+///
+/// The tunnel's services are **not** among them — they have their own
+/// runtime (see [`build_tunnel_runtime`]).
 ///
 /// The admin UI's requests are the one thing here that is not pure
 /// I/O: rendering a page reads the database. That work runs on the
@@ -140,10 +143,13 @@ where
 /// services' join handles are awaited by the host runtime's drain, so
 /// nothing is left running when it goes.
 pub fn build_tunnel_runtime(threads: usize) -> tokio::runtime::Runtime {
+    // The worker plan never yields zero: the configuration refuses
+    // `workers: 0`, and the CPUs the process may use are at least one.
+    // A zero here would be a bug, so it fails loudly rather than
+    // silently running a one-thread tunnel runtime.
+    debug_assert!(threads > 0, "the tunnel runtime needs a worker thread");
     tokio::runtime::Builder::new_multi_thread()
-        // A runtime with no worker thread would serve nothing, and the
-        // worker plan never yields zero (the configuration refuses it).
-        .worker_threads(threads.max(1))
+        .worker_threads(threads)
         .enable_all()
         .thread_name("pangolin-tunnel")
         .build()
