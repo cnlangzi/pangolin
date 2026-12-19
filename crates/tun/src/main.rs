@@ -21,6 +21,9 @@ use clap::Parser;
 
 mod config;
 
+#[cfg(test)]
+mod test_env;
+
 use config::TunConfig;
 use pangolin_core::init_logger;
 use pangolin_tun::{TunSettings, TunnelClient};
