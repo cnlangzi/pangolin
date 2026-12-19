@@ -1854,7 +1854,7 @@ impl App {
     /// Max time [`App::shutdown_bot_writer`] waits for the writer
     /// task to exit. Short enough that a wedged disk doesn't hold
     /// up the process; long enough that a healthy writer can
-    /// finish its drain_and_write + sync_all cycle.
+    /// finish its drain_and_write + flush + fdatasync cycle.
     fn writer_shutdown_timeout() -> std::time::Duration {
         std::time::Duration::from_secs(5)
     }

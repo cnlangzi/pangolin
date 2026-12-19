@@ -135,12 +135,27 @@ JSONL writer + ring buffer + (stage-3) history reader.
   (`enqueue`) and the spawned background task (`run`). Three locks:
   - `queue: parking_lot::Mutex<VecDeque<BotLogEntry>>` — hot-path push.
   - `current_date` / `current_size` — `parking_lot`, short critical sections.
-  - `file: tokio::sync::Mutex<Option<tokio::fs::File>>` — async-aware
-    because `&mut File::write_all` is awaited on; `parking_lot` here
+  - `file: tokio::sync::Mutex<Option<JsonlFile>>` — async-aware
+    because the write is awaited on; `parking_lot` here
     would make the `run` future `!Send` (rejected by `tokio::spawn`).
-- `run_periodic_sync` — companion task that `sync_all`s the open file
-  every `fsync_interval_secs` (default 5 s) so a crash loses at most
-  ~5 seconds of bot data.
+- **Batching** — `run()` waits a 20 ms window after a wake-up before
+  it drains the queue, so the entries that arrive inside the window
+  become **one** batch. The batch count is decided by the clock, not
+  by the arrival rate: a burst of a thousand rows is one batch, and a
+  steady trickle is one batch per window. The file lags by at most
+  the window (20 ms).
+- **Buffering** — the rows go through a 64 KiB `BufWriter`, so a
+  batch costs one write syscall instead of one per row. Each row is
+  serialised into a reused scratch buffer first: a row that fails to
+  serialise must not leave half a line in the file, and "one line per
+  request" is a published contract.
+- **Flushing** — every batch is flushed when it is written.
+- **fdatasync** — the open file is fdatasync'd every 5 s by a
+  `tokio::time::interval` branch of `run()`'s `select!`, and on
+  rotation and on shutdown. A crash therefore loses at most **five
+  seconds** of the day's rows. There is no companion task for it:
+  the file handle has one owner, and the shutdown signal has exactly
+  one consumer.
 - **stage-3** history reader — read-only path that powers
   `/logs/bots/history`. No new dependencies.
   - `list_dates(dir)` — `read_dir` + parse `bot-YYYY-MM-DD.jsonl`
@@ -506,8 +521,8 @@ the writer task, not the traffic. They stay server-rendered.
 | The writer task panics | The supervisor restarts it after a 100 ms backoff — the same `Arc`, so the queue the writer had not drained yet is still there, and the day's file is appended to as before. (A batch that was already being written when the panic hit is lost: it had left the queue and had not reached the disk.) The panic and the restart counter are logged; the `/logs/bots` panel shows "Restarted N time(s)". |
 | The writer task panics again after 5 restarts | The supervisor gives up: the JSONL side channel is dead until the gateway restarts. One `error!` line says so, and the `/logs/bots` panel shows "Stopped: automatic repair failed after 5 restart(s)" — the count is the repair attempts that failed, not every restart since the process started. The request path is untouched — a side-channel failure never reaches the forwarding decision. |
 | `tokio::fs::OpenOptions::open` fails on first write | `log::warn!` and drop the batch. The generic access log keeps working. Retry on the next batch. |
-| Disk fills mid-day | `write_all` returns `Err`; `log::warn!`; current batch is dropped. Next `drain_and_write` retries. The `sync_all` after `write_all` surfaces the error before `current_size` is updated. |
-| Process crash mid-write | At most `fsync_interval_secs` (5 s default) of unflushed bytes lost. JSONL's "one line per request" format means a partial line at EOF is silently skipped by `jq` / DuckDB on recovery. |
+| Disk fills mid-day | `write_all` returns `Err`; `log::warn!`; current batch is dropped. Next `drain_and_write` retries. |
+| Process crash mid-write | At most 5 s of rows lost — the fdatasync interval. JSONL's "one line per request" format means a partial line at EOF is silently skipped by `jq` / DuckDB on recovery. |
 | Official IP list refresh fails on a cold install | URL-based bots stay unverified until retry backoff succeeds (5s → 5min). Prior non-empty `ips.txt` is never wiped by an empty/failed refresh. |
 
 ## Operator workflow
@@ -595,7 +610,7 @@ duckdb -c "
 | Layer | Where | What's pinned |
 | ----- | ----- | ------------- |
 | Unit | `bot::tests::*` | All 5 categories detected, case-insensitive, more-specific patterns shadow generic ones, no duplicate needles, every category has at least one rule |
-| Unit | `bot_log::tests::*` | Ring-buffer eviction, `from_access_log` field copy, JSONL wire format (flat, snake_case, `referer` present only when the request carried one and omitted otherwise), `from_access_log` inheriting the access entry's `referer` verbatim (issue #228), `drain_and_write` appends the full batch, daily rotation closes yesterday and opens today. **Stage-3** additions: `list_dates` filters non-matching files + sorts newest-first, `file_size_for` missing → 0, `query_history` paginates newest-first + applies every filter dimension + skips corrupt lines + reports file bytes, display helpers (`timestamp_local` / `status_class` / `category_class` / `duration_ms_human`) match the live-tail page's JS formatters |
+| Unit | `bot_log::tests::*` | Ring-buffer eviction, `from_access_log` field copy, JSONL wire format (flat, snake_case, `referer` present only when the request carried one and omitted otherwise), `from_access_log` inheriting the access entry's `referer` verbatim (issue #228), `drain_and_write` appends the full batch, daily rotation closes yesterday and opens today, a burst of rows becoming **one** batch (the coalescing window) and a batch costing no disk barrier while the shutdown fdatasyncs once (issue #336). **Stage-3** additions: `list_dates` filters non-matching files + sorts newest-first, `file_size_for` missing → 0, `query_history` paginates newest-first + applies every filter dimension + skips corrupt lines + reports file bytes, display helpers (`timestamp_local` / `status_class` / `category_class` / `duration_ms_human`) match the live-tail page's JS formatters |
 | Unit | `bot_stats::tests::*` | Per-(bot, host) keying, hit count aggregation, top-N sort order (`hits` desc → `host` asc → `bot_name` asc) and its tie-break, the summary describing the whole table rather than the returned rows, the cap dropping rows and counting the drops, `last_seen` updates |
 | Unit | `app::tests::*` (new stage-1 block) | Googlebot entry reaches all four sinks; non-bot UA touches none of them; missing UA short-circuits; the side-channel is always on (issue #117); multi-bot stats aggregation |
 | Unit | `admin::routes::logs::tests::*` (stage-3) | `parse_history_params` round-trips every filter, drops invalid status, decodes URL escapes, ignores unknown keys; `build_history_url` preserves all filters + omits empty ones; `render_bots_history` renders filter values back into the form + only matched rows in the table; date sidebar and pagination are full-page `/logs/bots/history` links (no HTMX fragment); `BotHistorySummary` row range + `file_size_human` bucketing |

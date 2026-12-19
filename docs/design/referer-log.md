@@ -260,6 +260,30 @@ the supervisor. The shutdown signal has exactly one consumer — the writer
 itself — because `Notify::notify_one` stores a single permit and a second
 consumer would race for it.
 
+## How the writer writes
+
+The writer buffers the rows and lets the clock decide how big a batch is
+(issue #336):
+
+- **Coalescing window.** A wake-up waits 20 ms before it drains the
+  queue, so the rows that arrive inside the window are written
+  together. The batch count is decided by the clock, not by the
+  arrival rate: a burst of a thousand rows is one batch, and a steady
+  trickle is one batch per window. The file lags by at most the window
+  (20 ms).
+- **Buffering.** The rows go through a 64 KiB `BufWriter`, so a batch
+  costs one write syscall instead of one per row. Each row is
+  serialised into a reused scratch buffer first: a row that fails to
+  serialise must not leave half a line in the file, and "one line per
+  request" is a published contract.
+- **Flushing.** Every batch is flushed when it is written.
+- **fdatasync.** The open file is fdatasync'd every 5 s by a
+  `tokio::time::interval` branch of the writer's `select!`, and on
+  rotation and on shutdown. A crash therefore loses at most **five
+  seconds** of the day's rows. There is no companion task for it: the
+  file handle has one owner, and the shutdown signal has exactly one
+  consumer.
+
 ## Admin surface
 
 | Page | What it shows |
@@ -407,6 +431,7 @@ and placement knobs, not switches, and they are unchanged.
 | The writer task panics | The supervisor restarts it after a 100 ms backoff — the same `Arc`, so the queue the writer had not drained yet is still there, and the day's file is appended to as before. (A batch that was already being written when the panic hit is lost: it had left the queue and had not reached the disk.) The panic and the restart counter are logged; the `/logs/referers` panel shows "Restarted N time(s)". |
 | The writer task panics again after 5 restarts | The supervisor gives up: the JSONL side channel is dead until the gateway restarts. One `error!` line says so, and the `/logs/referers` panel shows "Stopped: automatic repair failed after 5 restart(s)" — the count is the repair attempts that failed, not every restart since the process started. The request path is untouched — a side-channel failure never reaches the forwarding decision. |
 | The JSONL file cannot be created (bad `dir`) | The batch is dropped with a warning; the gateway keeps serving traffic. The directory is created lazily on first write. |
+| The process crashes mid-write | At most 5 s of rows lost — the fdatasync interval. The rows that were written are complete lines: a row is serialised into a scratch buffer before it reaches the file, so a half-written line never reaches the disk. |
 | A site's domains are later re-pointed to a different site | Historical rows are re-grouped under the current mapping when queried. The rows carry the host, not the site. |
 | The configuration still carries the retired `log.referer.enabled: false` | The key is ignored: the capture runs, the rows are recorded, the JSONL is written. The loader logs a warning naming the key. |
 
@@ -415,7 +440,7 @@ and placement knobs, not switches, and they are unchanged.
 | Tier | Where | What it pins |
 | ---- | ----- | ------------ |
 | Unit (core) | `crates/pangolin-core/src/referer.rs` | Referer parsing (userinfo / port / case / non-absolute / `about:blank`), the document-navigation rule, the site-boundary rule |
-| Unit (core) | `crates/pangolin-core/src/referer_log.rs` | The JSONL wire format and its exact key set, the ring buffer's eviction, the writer's append + daily rotation, the history reader's filters and pagination, the statistics rollup |
+| Unit (core) | `crates/pangolin-core/src/referer_log.rs` | The JSONL wire format and its exact key set, the ring buffer's eviction, the writer's append + daily rotation, a burst of rows becoming **one** batch (the coalescing window) and a batch costing no disk barrier while the shutdown fdatasyncs once (issue #336), the history reader's filters and pagination, the statistics rollup |
 | Unit (core) | `crates/pangolin-core/src/referer_stats.rs` | Per-pair keying, hit aggregation, last-seen updates, the distinct-pair cap; the top-N query's sort order (`hits` desc → `referer_host` asc → `host` asc) and its tie-break, the scope predicate keeping a row out of the result *and* out of the summary, and the summary describing the scoped rows rather than the returned ones (issue #221) |
 | Unit (core) | `crates/pangolin-core/src/config.rs` | The `log.referer` keys, their defaults, the `NGX_LOG__REFERER__DIR` override, that the shipped `ngx.yml` parses, and that the retired `log.referer.enabled` key still parses (issue #227) |
 | Unit (core) | `crates/pangolin-core/src/app.rs` | The fan-out to all four referer sinks, the writer lifecycle, and that the retired `log.referer.enabled` key does not silence the side-channel (issue #227) |

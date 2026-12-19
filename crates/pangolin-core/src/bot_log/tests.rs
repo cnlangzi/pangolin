@@ -304,6 +304,109 @@ async fn rotation_opens_new_file_on_date_change() {
     assert!(body.contains("/after-rotation"), "{body}");
 }
 
+/// The writer does not fsync per batch, and the shutdown leaves the
+/// file complete.
+///
+/// The old writer fdatasync'd every batch: at the arrival rate of a
+/// busy gateway that is thousands of disk barriers a second, and the
+/// writer could not keep up with the queue (issue #336). Now a batch
+/// is flushed when it is written, and the fdatasync happens on a
+/// timer, on rotation and on shutdown.
+#[tokio::test]
+async fn jsonl_writer_flushes_on_shutdown_without_per_batch_fsync() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = BotLogWriter::new(dir.path().to_path_buf());
+
+    // Five batches, written without the background task: every
+    // batch is one drain, and a batch must not cost a disk barrier.
+    for i in 0..5 {
+        writer.enqueue(bot_entry("Googlebot", &format!("/p{i}")));
+        writer.drain_and_write().await;
+    }
+    assert_eq!(
+        writer.batches.load(Ordering::Relaxed),
+        5,
+        "one batch per drain"
+    );
+    assert_eq!(
+        writer.fsync_count.load(Ordering::Relaxed),
+        0,
+        "a batch must not cost a disk barrier"
+    );
+
+    // The rows are on disk: a batch is flushed when it is written.
+    let today = Utc::now().date_naive();
+    let path = file_path_for(dir.path(), today);
+    let body = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(body.lines().count(), 5, "{body}");
+
+    // The shutdown drains what is left, flushes it and fdatasyncs
+    // the file once.
+    let task = tokio::spawn(writer.clone().run());
+    writer.enqueue(bot_entry("Googlebot", "/last"));
+    writer.shutdown();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+
+    assert_eq!(
+        writer.fsync_count.load(Ordering::Relaxed),
+        1,
+        "the shutdown fdatasyncs once — not once per batch"
+    );
+    let body = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(body.lines().count(), 6, "{body}");
+    for line in body.lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["bot_name"], "Googlebot");
+    }
+}
+
+/// A burst of entries becomes **one** batch.
+///
+/// The writer waits a short window after a wake-up, so the entries
+/// that arrive inside it are written together: the batch count is
+/// decided by the clock and not by the arrival rate (issue #336).
+#[tokio::test]
+async fn jsonl_writer_coalesces_a_burst_into_one_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = BotLogWriter::new(dir.path().to_path_buf());
+    let task = tokio::spawn(writer.clone().run());
+
+    for i in 0..100 {
+        writer.enqueue(bot_entry("Googlebot", &format!("/p{i}")));
+    }
+
+    // Inside the window nothing is on disk yet.
+    tokio::task::yield_now().await;
+    let today = Utc::now().date_naive();
+    assert_eq!(
+        writer.batches.load(Ordering::Relaxed),
+        0,
+        "the coalescing window has not elapsed yet"
+    );
+    assert_eq!(
+        file_size_for(dir.path(), today).unwrap_or(0),
+        0,
+        "nothing is written before the window elapses"
+    );
+
+    // After the window the burst is one batch.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while writer.batches.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        writer.batches.load(Ordering::Relaxed),
+        1,
+        "the burst is one batch, not one batch per entry"
+    );
+
+    let body = std::fs::read_to_string(file_path_for(dir.path(), today)).unwrap();
+    assert_eq!(body.lines().count(), 100, "{body}");
+
+    writer.shutdown();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+}
+
 // ── History reader (stage-3) ──────────────────────────────────────
 //
 // Coverage matrix:
