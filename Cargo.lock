@@ -2572,6 +2572,7 @@ dependencies = [
  "dashmap 6.2.1",
  "env_logger",
  "figment",
+ "gethostname",
  "httpdate",
  "ipnet",
  "knownbots",

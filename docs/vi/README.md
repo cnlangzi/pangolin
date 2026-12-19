@@ -258,7 +258,6 @@ crates/admin/templates/
 | Legacy | 位置 | 处置 |
 | ------ | ---- | ---- |
 | `@apply` 组件类(`.btn-*` `.card` `.input` `.alert` `.table` `.badge-*` `.nav-link*` `.spinner`) | `assets/tailwindcss.css`(顶部已标 `@deprecated`) | 只删,不加;新增组件直接 utility |
-| `text-gray-*` | `pages/dashboard.html` | 替换为 `text-slate-*` |
 | `text-orange-500` | `views/dns/_form_fields.html`("阿"字头像) | 替换为 `text-amber-500` |
 | 重复加载 `app.js` | `pages/domains/site_domains.html` 末尾 | 删除 — `base.html` 已加载 |
 

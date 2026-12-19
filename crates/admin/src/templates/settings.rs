@@ -31,6 +31,12 @@ pub struct ProviderOption {
 
 /// `/settings` page — operator-facing editor for the system_config
 /// singleton (fix-client-ip).
+///
+/// The page carries three panels — the gateway settings, the IP
+/// reputation settings and the dashboard channel's — and shows one of
+/// them at a time. The tab is a **link** (`/settings?tab=…`), not a
+/// client-side switch, so a deep link, a refresh and the back button
+/// all work without any JavaScript.
 #[derive(Template)]
 #[template(path = "pages/settings/edit.html")]
 pub struct SettingsTemplate<'a> {
@@ -79,14 +85,24 @@ pub struct SettingsTemplate<'a> {
     pub badbots: BadbotsSettingsView,
     /// The dashboard API's connection settings (issue #185).
     pub dashboard: DashboardApiView,
-    /// `Some(msg)` when the page is re-rendered after a failed POST;
-    /// `None` on the initial GET and on successful POST (which 302s
-    /// back to this URL).
+    /// The tab the page shows: `"gateway"`, `"reputation"` or
+    /// `"dashboard"`.
+    ///
+    /// The value is decided on the server — the tab bar is a set of
+    /// links, so the page that comes back is the one the operator
+    /// asked for.
+    pub active_tab: &'a str,
+    /// `Some(msg)` when the **gateway** panel is re-rendered after a
+    /// failed POST; `None` on the initial GET and on a successful
+    /// POST (which 302s back to this URL).
     pub error: Option<&'a str>,
-    /// The error of the **dashboard** card, when its own form was
-    /// rejected. The first card's error is `error` — a page with
-    /// three forms needs one slot per form, or the message ends up
-    /// in a card the operator did not submit.
+    /// The error of the **IP reputation** panel, when its own form
+    /// was rejected. A page with three forms needs one slot per
+    /// form, or the message ends up in a panel the operator did not
+    /// submit.
+    pub badbots_error: Option<&'a str>,
+    /// The error of the **dashboard** panel, when its own form was
+    /// rejected.
     pub dashboard_error: Option<&'a str>,
     /// Active-nav tag, always `"settings"`.
     pub active_nav: &'a str,
@@ -120,25 +136,28 @@ pub struct BadbotsSettingsView {
 }
 
 /// The dashboard channel's settings as the settings page renders them
-/// (issue #185, reworked by issue #262).
+/// (issue #185, reworked by issue #262, reworked again by issue #364).
 ///
-/// The bearer token is **not** part of this view: the form shows
-/// whether one is configured and takes a new one to replace it. The
-/// stored token is never rendered back.
-#[derive(Clone, Debug)]
+/// The bearer token is rendered **in cleartext**: the operator has to
+/// be able to read the credential the dashboard handed them, and to
+/// correct it by hand. The page that carries it is served with
+/// `Cache-Control: no-store`.
+#[derive(Clone)]
 pub struct DashboardApiView {
-    /// The id this node is known by in the dashboard.
-    pub instance_id: String,
+    /// The id this node is known by in the dashboard: the machine's
+    /// hostname, read at runtime.
+    pub node_id: String,
     /// The dashboard's API base address, as the operator configured
     /// it. Empty means "the built-in default is in force".
     pub dash_api: String,
     /// The dashboard's API base address in force — the configured one,
     /// or the built-in default.
     pub effective_dash_api: String,
+    /// The bearer token, in cleartext — the very value the node
+    /// signs its requests with.
+    pub token: String,
     /// Whether a bearer token is configured.
     pub has_token: bool,
-    /// The fingerprint of the dashboard key this node trusts.
-    pub key_fingerprint: String,
     /// Whether the channel is up.
     pub online: bool,
     /// When the last successful handshake happened. Empty when there
@@ -147,4 +166,24 @@ pub struct DashboardApiView {
     /// The last error the channel ran into. Empty when there was
     /// none.
     pub last_error: String,
+}
+
+/// The view without the credential.
+///
+/// The bearer token is in cleartext in this view, so a `{:?}` must not
+/// put it into a log line: every field but the token is printed, and
+/// the token is reported as present or not.
+impl std::fmt::Debug for DashboardApiView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DashboardApiView")
+            .field("node_id", &self.node_id)
+            .field("dash_api", &self.dash_api)
+            .field("effective_dash_api", &self.effective_dash_api)
+            .field("token", &"<redacted>")
+            .field("has_token", &self.has_token)
+            .field("online", &self.online)
+            .field("last_handshake_at", &self.last_handshake_at)
+            .field("last_error", &self.last_error)
+            .finish()
+    }
 }

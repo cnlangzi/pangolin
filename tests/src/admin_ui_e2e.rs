@@ -3512,6 +3512,74 @@ async fn dashboard_activity_panel_shows_recent_events() {
     assert!(badge.text().any(|t| t.contains("1")));
 }
 
+/// The overview keeps every module it had and speaks one colour
+/// palette (issue #364).
+///
+/// The re-layout moved the modules around — the quick links into the
+/// header, the live counters into a 12-column grid — but the page
+/// still carries the six modules, the same anchors and the same
+/// wording, and it no longer mixes `text-gray-*` into the slate
+/// palette the rest of the UI uses.
+#[tokio::test]
+async fn the_overview_keeps_its_modules_and_its_palette() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    // The cert badges only render when there is something to report.
+    let conn = rusqlite::Connection::open(ngx.db_path()).unwrap();
+    conn.execute(
+        "INSERT INTO certs (domain, cert_file, key_file, sans, source, issued_at, status, last_error)
+         VALUES (?1, '/tmp/f.pem', '/tmp/f.key', '[]', 'acme', 0, 'failed', 'mock failure')",
+        rusqlite::params!["palette.example.com"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO certs (domain, cert_file, key_file, sans, source, issued_at, status)
+         VALUES (?1, '/tmp/p.pem', '/tmp/p.key', '[]', 'acme', 0, 'pending')",
+        rusqlite::params!["palette-pending.example.com"],
+    )
+    .unwrap();
+    drop(conn);
+
+    let body = client.get("/").await.unwrap().text().await.unwrap();
+    let doc = Html::parse_document(&body);
+
+    // The modules.
+    for anchor in [
+        "#dashboard-cache",
+        "#dashboard-blocked",
+        "#cert-failed-badge",
+        "#cert-inflight-badge",
+    ] {
+        let selector = Selector::parse(anchor).unwrap();
+        assert!(
+            doc.select(&selector).next().is_some(),
+            "the {anchor} module must stay on the page"
+        );
+    }
+    // The traffic bar and the quick links.
+    assert!(
+        body.contains(r#"href="/traffic""#),
+        "the traffic link must stay on the page"
+    );
+    for href in ["/sites", "/domains", "/tun", "/certs"] {
+        assert!(
+            body.contains(&format!(r#"href="{href}""#)),
+            "the {href} quick link must stay on the page"
+        );
+    }
+    // The wording.
+    for text in ["Overview", "Blocked clients"] {
+        assert!(body.contains(text), "the {text} wording must not change");
+    }
+    // The palette.
+    assert!(
+        !body.contains("text-gray-"),
+        "the overview must not mix text-gray-* into the slate palette"
+    );
+}
+
 // ── §issue-48 — Unified hx-delete endpoint tests ────────────────────────────
 //
 // Issue #48 unifies all "delete" actions on a single mechanism: the

@@ -342,7 +342,11 @@ pub async fn handle(
             routes::system::handle_update_system_config(&app, &merged_params).await?
         }
         ("settings", "GET") => {
-            routes::settings::handle_render_settings(&app, &csrf_token, lang).await?
+            // The tab is a query parameter: the settings page shows
+            // one of its three panels at a time (issue #364).
+            let tab = query_param_opt(&merged_params, "tab");
+            routes::settings::handle_render_settings(&app, &csrf_token, tab.as_deref(), lang)
+                .await?
         }
         ("settings", "POST") => {
             routes::settings::handle_update_settings(&app, &csrf_token, &merged_params, lang)

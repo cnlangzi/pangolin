@@ -136,8 +136,9 @@ pub struct TunnelNodeView {
 /// What this node tells about itself.
 #[derive(Debug, Clone, Serialize)]
 pub struct InstanceView {
-    /// The stable id this node is known by in the dashboard.
-    pub instance_id: String,
+    /// The id this node is known by in the dashboard: the machine's
+    /// hostname, read at runtime (issue #364).
+    pub node_id: String,
     /// The gateway's version.
     pub version: &'static str,
     /// How long the process has been running, in seconds.

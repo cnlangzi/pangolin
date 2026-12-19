@@ -71,7 +71,6 @@ async fn start_node(dash_api: &str, token: &str) -> Node {
             &db,
             &pangolin_core::db::ApiConfigRow {
                 id: 1,
-                instance_id: "e2e-instance".into(),
                 token: token.into(),
                 dash_api: dash_api.into(),
                 updated_at: chrono::Utc::now().to_rfc3339(),
@@ -541,8 +540,8 @@ async fn a_dashboard_outage_does_not_affect_forwarding() {
         // from the first attempt on.
         let now = chrono::Utc::now().to_rfc3339();
         conn.execute(
-            "INSERT INTO api_config (id, instance_id, token, dash_api, updated_at)
-             VALUES (1, 'e2e-instance', 'the-e2e-token', 'http://127.0.0.1:1/api/v1/', ?1)",
+            "INSERT INTO api_config (id, token, dash_api, updated_at)
+             VALUES (1, 'the-e2e-token', 'http://127.0.0.1:1/api/v1/', ?1)",
             rusqlite::params![now],
         )
         .expect("seed the api_config row");
