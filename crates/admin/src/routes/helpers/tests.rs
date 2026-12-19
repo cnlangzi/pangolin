@@ -22,3 +22,68 @@ fn parse_form_handles_a_missing_value() {
     assert!(!params.contains_key("b"));
     assert_eq!(params.get("c").map(String::as_str), Some(""));
 }
+
+/// The three cases a handler that writes a credential has to tell
+/// apart.
+#[test]
+fn a_form_field_tells_absent_empty_and_undecodable_apart() {
+    assert_eq!(
+        form_field(b"a=1", "token", false),
+        FormField::Absent,
+        "a body without the field"
+    );
+    assert_eq!(
+        form_field(b"token=", "token", false),
+        FormField::Value(String::new()),
+        "a field that is there and empty"
+    );
+    assert_eq!(
+        form_field(b"token=%FF", "token", false),
+        FormField::Undecodable,
+        "a value that is not valid UTF-8"
+    );
+    assert_eq!(
+        form_field(b"token=abc", "token", false),
+        FormField::Value("abc".to_string())
+    );
+}
+
+/// A body that carries the key twice is malformed, but it must not
+/// change the answer: the first occurrence that carries a value
+/// decides — the rule `require_param` has always used.
+#[test]
+fn a_duplicated_field_yields_the_first_value() {
+    assert_eq!(
+        form_field(b"token=&token=abc", "token", false),
+        FormField::Value("abc".to_string())
+    );
+    assert_eq!(
+        require_param(b"token=&token=abc", "token"),
+        Some("abc".to_string())
+    );
+    assert_eq!(
+        require_param(b"token=abc&token=", "token"),
+        Some("abc".to_string())
+    );
+}
+
+/// The `+` rule is the content type's: a space arrives as a `+`, a
+/// literal plus as `%2B`.
+#[test]
+fn a_form_field_decodes_the_content_types_plus() {
+    assert_eq!(
+        form_field(b"token=ab%2Bcd", "token", true),
+        FormField::Value("ab+cd".to_string()),
+        "a literal plus survives"
+    );
+    assert_eq!(
+        form_field(b"token=ab%2Bcd+", "token", true),
+        FormField::Value("ab+cd ".to_string()),
+        "a trailing space arrives as a `+`"
+    );
+    assert_eq!(
+        form_field(b"token=ab+cd", "token", false),
+        FormField::Value("ab+cd".to_string()),
+        "without the rule a raw `+` is a plus"
+    );
+}

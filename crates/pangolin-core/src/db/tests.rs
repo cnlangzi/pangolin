@@ -18,7 +18,9 @@ fn dt(s: &str) -> DateTime<Utc> {
 }
 
 /// The `api_config` table carries exactly the columns of the
-/// outbound dashboard channel (issue #262, R10).
+/// outbound dashboard channel (issue #262, R10) — and no instance id
+/// any more (issue #364): the node id is the hostname, read at
+/// runtime.
 #[test]
 fn the_api_config_table_has_the_outbound_channel_columns() {
     let conn = make_conn();
@@ -28,10 +30,7 @@ fn the_api_config_table_has_the_outbound_channel_columns() {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(
-        columns,
-        vec!["id", "instance_id", "token", "dash_api", "updated_at"]
-    );
+    assert_eq!(columns, vec!["id", "token", "dash_api", "updated_at"]);
 }
 
 /// The V16 migration keeps the instance id and drops the old
@@ -40,6 +39,11 @@ fn the_api_config_table_has_the_outbound_channel_columns() {
 /// The old `token_hash` was a one-way hash: it cannot become the
 /// token again, so the migration leaves the token empty and the
 /// operator has to paste a new one into the "Dashboard" card.
+///
+/// The instance id is read from the column rather than through
+/// [`get_api_config`]: V19 drops the column, so the row type no
+/// longer carries it — but the migration itself is applied and may
+/// not be edited.
 #[test]
 fn the_api_config_migration_keeps_the_instance_id_and_drops_the_hash() {
     let mut conn = Connection::open_in_memory().unwrap();
@@ -54,10 +58,54 @@ fn the_api_config_migration_keeps_the_instance_id_and_drops_the_hash() {
 
     crate::embedded_migrations::run_migrations_up_to(&mut conn, 16).unwrap();
 
+    let instance_id: String = conn
+        .query_row(
+            "SELECT instance_id FROM api_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the row survived");
+    assert_eq!(instance_id, "the-instance");
     let row = get_api_config(&conn).unwrap().expect("the row survived");
-    assert_eq!(row.instance_id, "the-instance");
     assert_eq!(row.token, "", "the old hash cannot become the token");
     assert_eq!(row.dash_api, "", "the dash API is set by the operator");
+}
+
+/// The V19 migration drops the instance id and keeps the channel's
+/// own state (issue #364).
+///
+/// The node id is the hostname now, so the column has nothing left to
+/// store. The token, the dash API and the timestamp of the last
+/// change are the channel's state and must survive the upgrade.
+#[test]
+fn the_api_config_migration_drops_the_instance_id_and_keeps_the_channel_state() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 18).unwrap();
+    conn.execute(
+        "INSERT INTO api_config (id, instance_id, token, dash_api, updated_at)
+         VALUES (1, 'the-instance', 'the-token', 'https://dash.example.com/api/v1/',
+                 '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 19).unwrap();
+
+    let mut stmt = conn.prepare("PRAGMA table_info(api_config)").unwrap();
+    let columns: Vec<String> = stmt
+        .query_map([], |row| row.get(1))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        !columns.contains(&"instance_id".to_string()),
+        "the instance id column is gone: {columns:?}"
+    );
+
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert_eq!(row.token, "the-token");
+    assert_eq!(row.dash_api, "https://dash.example.com/api/v1/");
+    assert_eq!(row.updated_at, "2026-01-01T00:00:00Z");
 }
 
 /// The per-site bot list round trips: what was written is what
@@ -149,15 +197,16 @@ fn schema_version_table_tracks_applied_migrations() {
     // adds the api_config singleton for issue #185; V16 rewrites it
     // for the outbound dashboard channel of issue #262; V17 adds the
     // revision counters of the two global singletons for issue #273;
-    // V18 adds the tun row's last connection error for issue #285.)
+    // V18 adds the tun row's last connection error for issue #285;
+    // V19 drops the api_config instance id for issue #364.)
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM refinery_schema_history", [], |r| {
             r.get(0)
         })
         .expect("refinery_schema_history must exist after migrate()");
     assert_eq!(
-        count, 18,
-        "expected V1 + V2 + V3 + V4 + V5 + V6 + V7 + V8 + V9 + V10 + V11 + V12 + V13 + V14 + V15 + V16 + V17 + V18 to be applied"
+        count, 19,
+        "expected V1 + V2 + V3 + V4 + V5 + V6 + V7 + V8 + V9 + V10 + V11 + V12 + V13 + V14 + V15 + V16 + V17 + V18 + V19 to be applied"
     );
 
     // Verify V2 is recorded.

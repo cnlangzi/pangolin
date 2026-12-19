@@ -123,15 +123,6 @@
     @apply dark:bg-gray-800 dark:border-gray-700;
   }
 
-  .card-hover {
-    @apply card hover:shadow-md hover:-translate-y-0.5;
-  }
-
-  .card-interactive {
-    @apply card-hover cursor-pointer;
-    @apply hover:border-accent-500;
-  }
-
   /* 状态指示器 */
   .status-dot {
     @apply inline-block w-2 h-2 rounded-full flex-shrink-0;

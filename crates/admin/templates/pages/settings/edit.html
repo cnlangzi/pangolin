@@ -3,428 +3,475 @@
 {% block title %}{{ lang.t("settings.page_title") }} — Pangolin{% endblock %}
 
 {% block content %}
-<main class="px-4 py-6 md:px-6 lg:px-8 max-w-2xl mx-auto">
+<main class="px-4 py-6 md:px-6 lg:px-8 max-w-7xl mx-auto">
   <h1 class="text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">{{ lang.t("settings.title") }}</h1>
   <p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
     {{ lang.t("settings.subtitle") }}
   </p>
 
-  <form method="POST" action="/settings" class="card p-6 mt-6 space-y-6">
-    {% include "components/_csrf.html" %}
+  {% include "views/settings/_subnav.html" %}
 
-    <div>
-      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">
-        {{ lang.t("settings.client_ip_resolution") }}
-      </label>
-      <p class="text-xs text-slate-500 dark:text-slate-400 mb-3">
-        {{ lang.t("settings.client_ip_resolution_hint_1") }} <code class="font-mono">client_ip</code> {{ lang.t("settings.client_ip_resolution_hint_2") }}
-      </p>
-      <div class="space-y-2">
-        {%- for p in providers %}
-        <label class="flex items-start gap-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors">
-          <input type="radio" name="provider" value="{{ p.key }}" {% if provider == p.key %}checked{% endif %}
-            class="mt-1 h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
+  {# ── The gateway panel ────────────────────────────────────────────── #}
+  {# All three panels are rendered into the same HTML; the ones that  #}
+  {# are not the active tab carry the `hidden` attribute, so a deep  #}
+  {# link, a refresh and the back button all work without any      #}
+  {# client-side JavaScript.                                          #}
+  <section id="settings-panel-gateway" {% if active_tab != "gateway" %}hidden{% endif %} class="card p-6 mt-6">
+    <form method="POST" action="/settings">
+      {% include "components/_csrf.html" %}
+      <div class="grid gap-6 lg:grid-cols-12 items-start">
+        {# The left column carries the group: its title, what it is #}
+        {# for, how fresh it is and the button that saves it.        #}
+        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
           <div>
-            <div class="text-sm font-medium text-slate-900 dark:text-slate-100">{{ p.label }}</div>
-            <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              {{ p.description }}
+            <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("settings.panel.gateway") }}</h2>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              {{ lang.t("settings.panel.gateway_hint") }}
+            </p>
+          </div>
+
+          <div class="space-y-1">
+            <div class="text-xs text-slate-500 dark:text-slate-400">
+              {{ lang.t("settings.last_updated") }} <span class="font-mono">{{ updated_at }}</span>
+            </div>
+            {# The two version counters (issue #273). They differ once the
+               configuration was changed locally: the dashboard's next
+               sync overwrites the local change. #}
+            <div class="text-xs text-slate-500 dark:text-slate-400" data-testid="system-config-revision">
+              {{ lang.t("settings.revision") }} <span class="font-mono">{{ revision }}</span>
+              · {{ lang.t("settings.synced_revision") }} <span class="font-mono">{{ synced_revision }}</span>
+            </div>
+            {% if revision != synced_revision %}
+            <p class="text-xs text-amber-600 dark:text-amber-400" data-testid="system-config-drift">
+              {{ lang.t("settings.dashboard_overwrites_local") }}
+            </p>
+            {% endif %}
+          </div>
+
+          <div class="flex gap-2">
+            <a href="/" class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors">{{ lang.t("common.cancel") }}</a>
+            <button type="submit" class="inline-flex items-center justify-center rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition">{{ lang.t("common.save") }}</button>
+          </div>
+        </div>
+
+        {# The right column carries the controls. #}
+        <div class="lg:col-span-8 space-y-6">
+          {# The message of a rejected save sits at the top of the
+             column: the save button is in the left one, so a message
+             at the bottom of a long form is a scroll away from the
+             button that produced it. #}
+          {% if let Some(e) = error %}
+          <div class="alert-error text-sm" role="alert" data-testid="settings-error">
+            <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
+            <span>{{ e }}</span>
+          </div>
+          {% endif %}
+
+          <div>
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">
+              {{ lang.t("settings.client_ip_resolution") }}
+            </label>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mb-3">
+              {{ lang.t("settings.client_ip_resolution_hint_1") }} <code class="font-mono">client_ip</code> {{ lang.t("settings.client_ip_resolution_hint_2") }}
+            </p>
+            <div class="space-y-2">
+              {%- for p in providers %}
+              <label class="flex items-start gap-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors">
+                <input type="radio" name="provider" value="{{ p.key }}" {% if provider == p.key %}checked{% endif %}
+                  class="mt-1 h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
+                <div>
+                  <div class="text-sm font-medium text-slate-900 dark:text-slate-100">{{ p.label }}</div>
+                  <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    {{ p.description }}
+                  </div>
+                </div>
+              </label>
+              {%- endfor %}
+            </div>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-3">
+              {{ lang.t("settings.override_hint") }}
+            </p>
+          </div>
+
+          <div>
+            <label class="flex items-start gap-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors">
+              {# Hidden field first: an unchecked checkbox is not submitted at all, so the
+                 form always carries an explicit value. #}
+              <input type="hidden" name="origin_guard_enabled" value="false">
+              <input type="checkbox" name="origin_guard_enabled" value="true" {% if origin_guard_enabled %}checked{% endif %}
+                class="mt-1 h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
+              <div>
+                <div class="text-sm font-medium text-slate-900 dark:text-slate-100">{{ lang.t("settings.origin_guard") }}</div>
+                <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {{ lang.t("settings.origin_guard_hint_1") }} <strong>TCP peer</strong> {{ lang.t("settings.origin_guard_hint_2") }}
+                  <code class="font-mono">403</code> {{ lang.t("settings.origin_guard_hint_3") }}
+                </div>
+              </div>
+            </label>
+          </div>
+
+          <div>
+            <label class="flex items-start gap-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors">
+              {# Hidden field first: an unchecked checkbox is not submitted at all, so the
+                 form always carries an explicit value. #}
+              <input type="hidden" name="pgl_headers_enabled" value="false">
+              <input type="checkbox" name="pgl_headers_enabled" value="true" {% if pgl_headers_enabled %}checked{% endif %}
+                class="mt-1 h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
+              <div>
+                <div class="text-sm font-medium text-slate-900 dark:text-slate-100">{{ lang.t("settings.gateway_headers") }}</div>
+                <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {{ lang.t("settings.gateway_headers_hint_1") }} <code class="font-mono">P-Known-Bot</code>{{ lang.t("settings.gateway_headers_hint_2") }}<code class="font-mono">P-Client-Ip</code>,
+                  <code class="font-mono">P-Client-Country</code>{{ lang.t("settings.gateway_headers_hint_3") }}<code class="font-mono">P-Client-Region</code>
+                  {{ lang.t("settings.gateway_headers_hint_4") }}
+                </div>
+              </div>
+            </label>
+          </div>
+
+          <div>
+            <div class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">
+              {{ lang.t("settings.first_level_headers") }}
+              <span class="text-xs font-normal text-slate-400 ml-1">{{ lang.t("settings.custom_lb_only") }}</span>
+            </div>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mb-3">
+              {{ lang.t("settings.first_level_headers_hint") }}
+            </p>
+            <div class="space-y-3">
+              <div>
+                <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1" for="client-ip-header">
+                  {{ lang.t("settings.client_ip") }}
+                  <span class="text-xs font-normal text-slate-400 ml-1">{{ lang.t("settings.custom_lb_provider") }}</span>
+                </label>
+                <input type="text" name="client_ip_header" id="client-ip-header"
+                  value="{{ client_ip_header }}"
+                  placeholder="X-Client-IP"
+                  spellcheck="false"
+                  class="w-full max-w-xl border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1" for="client-country-header">
+                  {{ lang.t("settings.client_country") }}
+                  <span class="text-xs font-normal text-slate-400 ml-1">{{ lang.t("settings.custom_lb_provider") }}</span>
+                </label>
+                <input type="text" name="client_country_header" id="client-country-header"
+                  value="{{ client_country_header }}"
+                  placeholder="X-Client-Country"
+                  spellcheck="false"
+                  class="w-full max-w-xl border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1" for="client-region-header">
+                  {{ lang.t("settings.client_region") }}
+                  <span class="text-xs font-normal text-slate-400 ml-1">{{ lang.t("settings.custom_lb_provider") }}</span>
+                </label>
+                <input type="text" name="client_region_header" id="client-region-header"
+                  value="{{ client_region_header }}"
+                  placeholder="X-Client-Region"
+                  spellcheck="false"
+                  class="w-full max-w-xl border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+              </div>
             </div>
           </div>
-        </label>
-        {%- endfor %}
-      </div>
-      <p class="text-xs text-slate-500 dark:text-slate-400 mt-3">
-        {{ lang.t("settings.override_hint") }}
-      </p>
-    </div>
 
-    <div>
-      <label class="flex items-start gap-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors">
-        {# Hidden field first: an unchecked checkbox is not submitted at all, so the
-           form always carries an explicit value. #}
-        <input type="hidden" name="origin_guard_enabled" value="false">
-        <input type="checkbox" name="origin_guard_enabled" value="true" {% if origin_guard_enabled %}checked{% endif %}
-          class="mt-1 h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
-        <div>
-          <div class="text-sm font-medium text-slate-900 dark:text-slate-100">{{ lang.t("settings.origin_guard") }}</div>
-          <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            {{ lang.t("settings.origin_guard_hint_1") }} <strong>TCP peer</strong> {{ lang.t("settings.origin_guard_hint_2") }}
-            <code class="font-mono">403</code> {{ lang.t("settings.origin_guard_hint_3") }}
+          <div>
+            <div class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">
+              {{ lang.t("settings.provider_ranges") }}
+            </div>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mb-3">
+              {{ lang.t("settings.provider_ranges_hint") }}
+            </p>
+            <div class="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-700">
+              <table class="min-w-full text-sm">
+                <thead class="bg-slate-50 dark:bg-slate-800 text-xs uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  <tr>
+                    <th class="px-3 py-2 text-left font-medium">{{ lang.t("common.provider") }}</th>
+                    <th class="px-3 py-2 text-left font-medium">{{ lang.t("settings.ranges") }}</th>
+                    <th class="px-3 py-2 text-left font-medium">{{ lang.t("settings.last_fetch") }}</th>
+                    <th class="px-3 py-2 text-left font-medium">{{ lang.t("common.status") }}</th>
+                    <th class="px-3 py-2 text-left font-medium">{{ lang.t("common.rejections") }}</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-200 dark:divide-slate-700">
+                  {%- for r in provider_ranges %}
+                  <tr>
+                    <td class="px-3 py-2 font-medium text-slate-900 dark:text-slate-100">{{ r.label }}</td>
+                    <td class="px-3 py-2 font-mono text-slate-700 dark:text-slate-300">{{ r.range_count }}</td>
+                    <td class="px-3 py-2 font-mono text-xs text-slate-500 dark:text-slate-400">
+                      {%- if let Some(t) = r.fetched_at %}{{ t }}{%- else %}{{ lang.t("common.never") }}{%- endif %}
+                      {%- if r.stale %} <span class="text-amber-600 dark:text-amber-400">{{ lang.t("settings.stale") }}</span>{% endif %}
+                    </td>
+                    <td class="px-3 py-2">
+                      {%- if r.status == "error" %}
+                      <span class="text-red-600 dark:text-red-400">{{ lang.t("settings.status_error") }}</span>
+                      {%- if let Some(e) = r.last_error %}
+                      <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5 break-words">{{ e }}</div>
+                      {%- endif %}
+                      {%- else if r.status == "ok" %}
+                      <span class="text-emerald-600 dark:text-emerald-400">{{ lang.t("settings.status_ok") }}</span>
+                      {%- else %}
+                      <span class="text-slate-500 dark:text-slate-400">{{ lang.t("settings.status_not_fetched") }}</span>
+                      {%- endif %}
+                    </td>
+                    <td class="px-3 py-2 font-mono text-slate-700 dark:text-slate-300">{{ r.rejections }}</td>
+                  </tr>
+                  {%- endfor %}
+                </tbody>
+              </table>
+            </div>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-2">
+              {{ lang.t("settings.total_guard_rejections") }} <span class="font-mono">{{ guard_rejections }}</span>
+            </p>
+          </div>
+
+        </div>
+      </div>
+    </form>
+  </section>
+
+  {# ── The IP reputation panel ──────────────────────────────────────── #}
+  {# The IP reputation settings (issue #141). A separate form: the #}
+  {# settings live in the database, not in `ngx.yml`, and a failure #}
+  {# to save them must not block the gateway settings above.        #}
+  <section id="settings-panel-reputation" {% if active_tab != "reputation" %}hidden{% endif %} class="card p-6 mt-6">
+    <form method="POST" action="/settings/badbots" data-testid="badbots-form">
+      {% include "components/_csrf.html" %}
+      <div class="grid gap-6 lg:grid-cols-12 items-start">
+        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
+          <div>
+            <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("settings.ip_reputation") }}</h2>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              {{ lang.t("settings.ip_reputation_hint_1") }}
+              <code class="font-mono">429</code>{{ lang.t("settings.ip_reputation_hint_2") }}
+              <code class="font-mono">403</code> {{ lang.t("settings.ip_reputation_hint_3") }}
+            </p>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-2">
+              {{ lang.t("settings.ip_reputation_db_hint_1") }} <strong>database</strong>{{ lang.t("settings.ip_reputation_db_hint_2") }}
+              <code class="font-mono">ngx.yml</code> {{ lang.t("settings.ip_reputation_db_hint_3") }}
+            </p>
+          </div>
+
+          <div class="space-y-1">
+            <div class="text-xs text-slate-500 dark:text-slate-400">
+              {{ lang.t("settings.last_updated") }} <span class="font-mono">{{ badbots.updated_at }}</span>
+            </div>
+            {# The two version counters (issue #273). #}
+            <div class="text-xs text-slate-500 dark:text-slate-400" data-testid="badbots-revision">
+              {{ lang.t("settings.revision") }} <span class="font-mono">{{ badbots.revision }}</span>
+              · {{ lang.t("settings.synced_revision") }} <span class="font-mono">{{ badbots.synced_revision }}</span>
+            </div>
+            {% if badbots.revision != badbots.synced_revision %}
+            <p class="text-xs text-amber-600 dark:text-amber-400" data-testid="badbots-drift">
+              {{ lang.t("settings.dashboard_overwrites_local_except_keys") }}
+            </p>
+            {% endif %}
+          </div>
+
+          <div class="flex gap-2">
+            <button type="submit" class="inline-flex items-center justify-center rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition">{{ lang.t("common.save") }}</button>
           </div>
         </div>
-      </label>
-    </div>
 
-    <div>
-      <label class="flex items-start gap-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors">
-        {# Hidden field first: an unchecked checkbox is not submitted at all, so the
-           form always carries an explicit value. #}
-        <input type="hidden" name="pgl_headers_enabled" value="false">
-        <input type="checkbox" name="pgl_headers_enabled" value="true" {% if pgl_headers_enabled %}checked{% endif %}
-          class="mt-1 h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
-        <div>
-          <div class="text-sm font-medium text-slate-900 dark:text-slate-100">{{ lang.t("settings.gateway_headers") }}</div>
-          <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            {{ lang.t("settings.gateway_headers_hint_1") }} <code class="font-mono">P-Known-Bot</code>{{ lang.t("settings.gateway_headers_hint_2") }}<code class="font-mono">P-Client-Ip</code>,
-            <code class="font-mono">P-Client-Country</code>{{ lang.t("settings.gateway_headers_hint_3") }}<code class="font-mono">P-Client-Region</code>
-            {{ lang.t("settings.gateway_headers_hint_4") }}
+        <div class="lg:col-span-8 space-y-6">
+          {# The message of a rejected save sits at the top of the
+             column, next to the save button of the left one. #}
+          {% if let Some(e) = badbots_error %}
+          <div class="alert-error text-sm" role="alert" data-testid="badbots-error">
+            <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
+            <span>{{ e }}</span>
+          </div>
+          {% endif %}
+
+          <div>
+            <label class="flex items-start gap-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors">
+              {# Hidden field first: an unchecked checkbox is not submitted at all, so the
+                 form always carries an explicit value. #}
+              <input type="hidden" name="badbots_enabled" value="false">
+              <input type="checkbox" name="badbots_enabled" value="true" {% if badbots.enabled %}checked{% endif %}
+                class="mt-1 h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
+              <div>
+                <div class="text-sm font-medium text-slate-900 dark:text-slate-100">{{ lang.t("settings.enable_reputation") }}</div>
+                <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {{ lang.t("settings.enable_reputation_hint") }}
+                </div>
+              </div>
+            </label>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="badbots-evidence-policy">{{ lang.t("settings.evidence_policy") }}</label>
+              <select name="badbots_evidence_policy" id="badbots-evidence-policy"
+                class="w-full max-w-xl border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+                {% if badbots.evidence_policy == "lenient" %}
+                <option value="lenient" selected>{{ lang.t("settings.policy_lenient") }}</option>
+                <option value="strict">{{ lang.t("settings.policy_strict") }}</option>
+                {% else %}
+                <option value="lenient">{{ lang.t("settings.policy_lenient") }}</option>
+                <option value="strict" selected>{{ lang.t("settings.policy_strict") }}</option>
+                {% endif %}
+              </select>
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                {{ lang.t("settings.evidence_policy_hint_1") }} <code class="font-mono">lenient</code> {{ lang.t("settings.evidence_policy_hint_2") }}
+              </p>
+            </div>
+            <div>
+              <p class="text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">{{ lang.t("settings.list_refresh_cadence") }}</p>
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                {{ lang.t("settings.list_refresh_cadence_hint") }}
+              </p>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="badbots-abuseipdb-key">{{ lang.t("settings.abuseipdb_key") }}</label>
+              <input type="password" name="badbots_abuseipdb_api_key" id="badbots-abuseipdb-key"
+                autocomplete="off" placeholder="{% if badbots.abuseipdb_key_configured %}{{ lang.t("settings.key_configured") }}{% else %}{{ lang.t("settings.key_not_configured") }}{% endif %}"
+                class="w-full max-w-xl rounded-lg px-3 py-2 text-sm border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+              <label class="flex items-center gap-2 mt-2 text-xs text-slate-500 dark:text-slate-400">
+                <input type="checkbox" name="badbots_abuseipdb_clear" value="true"
+                  class="h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
+                {{ lang.t("settings.remove_key") }}
+              </label>
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                {{ lang.t("settings.key_hint") }}
+              </p>
+            </div>
+            <div>
+              <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="badbots-crowdsec-key">{{ lang.t("settings.crowdsec_key") }}</label>
+              <input type="password" name="badbots_crowdsec_api_key" id="badbots-crowdsec-key"
+                autocomplete="off" placeholder="{% if badbots.crowdsec_key_configured %}{{ lang.t("settings.key_configured") }}{% else %}{{ lang.t("settings.key_not_configured") }}{% endif %}"
+                class="w-full max-w-xl rounded-lg px-3 py-2 text-sm border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+              <label class="flex items-center gap-2 mt-2 text-xs text-slate-500 dark:text-slate-400">
+                <input type="checkbox" name="badbots_crowdsec_clear" value="true"
+                  class="h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
+                {{ lang.t("settings.remove_key") }}
+              </label>
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                {{ lang.t("settings.key_hint") }}
+              </p>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </form>
+  </section>
+
+  {# ── The dashboard panel ──────────────────────────────────────────── #}
+  {# The dashboard channel's settings (issue #185, reworked by issue #}
+  {# #262). A separate form: the token and the dash API live in the #}
+  {# database, not in `ngx.yml`, and a failure to save them must not #}
+  {# block the other panels.                                           #}
+  <section id="settings-panel-dashboard" {% if active_tab != "dashboard" %}hidden{% endif %} class="card p-6 mt-6">
+    <form method="POST" action="/settings/dashboard" data-testid="dashboard-form">
+      {% include "components/_csrf.html" %}
+      <div class="grid gap-6 lg:grid-cols-12 items-start">
+        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
+          <div>
+            <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("settings.dashboard.title") }}</h2>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              {{ lang.t("settings.dashboard.intro_1") }} <code class="font-mono">/api/v1/</code> {{ lang.t("settings.dashboard.intro_2") }}
+            </p>
+          </div>
+
+          <div class="text-xs text-slate-500 dark:text-slate-400">
+            {{ lang.t("settings.dashboard.database_hint") }}
+          </div>
+
+          <div class="flex gap-2">
+            <button type="submit" class="inline-flex items-center justify-center rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition">{{ lang.t("common.save") }}</button>
           </div>
         </div>
-      </label>
-    </div>
 
-    <div>
-      <div class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">
-        {{ lang.t("settings.first_level_headers") }}
-        <span class="text-xs font-normal text-slate-400 ml-1">{{ lang.t("settings.custom_lb_only") }}</span>
-      </div>
-      <p class="text-xs text-slate-500 dark:text-slate-400 mb-3">
-        {{ lang.t("settings.first_level_headers_hint") }}
-      </p>
-      <div class="space-y-3">
-        <div>
-          <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1" for="client-ip-header">
-            {{ lang.t("settings.client_ip") }}
-            <span class="text-xs font-normal text-slate-400 ml-1">{{ lang.t("settings.custom_lb_provider") }}</span>
-          </label>
-          <input type="text" name="client_ip_header" id="client-ip-header"
-            value="{{ client_ip_header }}"
-            placeholder="X-Client-IP"
-            spellcheck="false"
-            class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        </div>
-        <div>
-          <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1" for="client-country-header">
-            {{ lang.t("settings.client_country") }}
-            <span class="text-xs font-normal text-slate-400 ml-1">{{ lang.t("settings.custom_lb_provider") }}</span>
-          </label>
-          <input type="text" name="client_country_header" id="client-country-header"
-            value="{{ client_country_header }}"
-            placeholder="X-Client-Country"
-            spellcheck="false"
-            class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        </div>
-        <div>
-          <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1" for="client-region-header">
-            {{ lang.t("settings.client_region") }}
-            <span class="text-xs font-normal text-slate-400 ml-1">{{ lang.t("settings.custom_lb_provider") }}</span>
-          </label>
-          <input type="text" name="client_region_header" id="client-region-header"
-            value="{{ client_region_header }}"
-            placeholder="X-Client-Region"
-            spellcheck="false"
-            class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        </div>
-      </div>
-    </div>
+        <div class="lg:col-span-8 space-y-6">
+          {% if let Some(e) = dashboard_error %}
+          <div class="alert-error text-sm" role="alert" data-testid="dashboard-error">
+            <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
+            <span>{{ e }}</span>
+          </div>
+          {% endif %}
 
-    <div>
-      <div class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">
-        {{ lang.t("settings.provider_ranges") }}
-      </div>
-      <p class="text-xs text-slate-500 dark:text-slate-400 mb-3">
-        {{ lang.t("settings.provider_ranges_hint") }}
-      </p>
-      <div class="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-700">
-        <table class="min-w-full text-sm">
-          <thead class="bg-slate-50 dark:bg-slate-800 text-xs uppercase tracking-wide text-slate-500 dark:text-slate-400">
-            <tr>
-              <th class="px-3 py-2 text-left font-medium">{{ lang.t("common.provider") }}</th>
-              <th class="px-3 py-2 text-left font-medium">{{ lang.t("settings.ranges") }}</th>
-              <th class="px-3 py-2 text-left font-medium">{{ lang.t("settings.last_fetch") }}</th>
-              <th class="px-3 py-2 text-left font-medium">{{ lang.t("common.status") }}</th>
-              <th class="px-3 py-2 text-left font-medium">{{ lang.t("common.rejections") }}</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-slate-200 dark:divide-slate-700">
-            {%- for r in provider_ranges %}
-            <tr>
-              <td class="px-3 py-2 font-medium text-slate-900 dark:text-slate-100">{{ r.label }}</td>
-              <td class="px-3 py-2 font-mono text-slate-700 dark:text-slate-300">{{ r.range_count }}</td>
-              <td class="px-3 py-2 font-mono text-xs text-slate-500 dark:text-slate-400">
-                {%- if let Some(t) = r.fetched_at %}{{ t }}{%- else %}{{ lang.t("common.never") }}{%- endif %}
-                {%- if r.stale %} <span class="text-amber-600 dark:text-amber-400">{{ lang.t("settings.stale") }}</span>{% endif %}
-              </td>
-              <td class="px-3 py-2">
-                {%- if r.status == "error" %}
-                <span class="text-red-600 dark:text-red-400">{{ lang.t("settings.status_error") }}</span>
-                {%- if let Some(e) = r.last_error %}
-                <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5 break-words">{{ e }}</div>
-                {%- endif %}
-                {%- else if r.status == "ok" %}
-                <span class="text-emerald-600 dark:text-emerald-400">{{ lang.t("settings.status_ok") }}</span>
-                {%- else %}
-                <span class="text-slate-500 dark:text-slate-400">{{ lang.t("settings.status_not_fetched") }}</span>
-                {%- endif %}
-              </td>
-              <td class="px-3 py-2 font-mono text-slate-700 dark:text-slate-300">{{ r.rejections }}</td>
-            </tr>
-            {%- endfor %}
-          </tbody>
-        </table>
-      </div>
-      <p class="text-xs text-slate-500 dark:text-slate-400 mt-2">
-        {{ lang.t("settings.total_guard_rejections") }} <span class="font-mono">{{ guard_rejections }}</span>
-      </p>
-    </div>
+          {# The node id and the state of the channel, side by side. #}
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-node-id">{{ lang.t("settings.dashboard.node_id") }}</label>
+              <input type="text" id="dashboard-node-id" value="{{ dashboard.node_id }}"
+                readonly spellcheck="false"
+                class="w-full max-w-xl border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                {{ lang.t("settings.dashboard.node_id_hint") }}
+              </p>
+            </div>
+            <div>
+              <div class="text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">{{ lang.t("settings.dashboard.status") }}</div>
+              <p class="text-xs text-slate-500 dark:text-slate-400" data-testid="dashboard-status">
+                {% if !dashboard.has_token %}
+                {{ lang.t("settings.dashboard.status_not_configured") }}
+                {% else %}
+                {% if dashboard.online %}
+                {{ lang.t("settings.dashboard.status_online") }}
+                {% else %}
+                {{ lang.t("settings.dashboard.status_offline") }}
+                {% endif %}
+                {% endif %}
+              </p>
+              {% if dashboard.has_token %}
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                {{ lang.t("settings.dashboard.status_last_handshake") }}
+                {% if dashboard.last_handshake_at.is_empty() %}
+                {{ lang.t("settings.dashboard.status_never") }}
+                {% else %}
+                <span class="font-mono">{{ dashboard.last_handshake_at }}</span>
+                {% endif %}
+              </p>
+              {% if !dashboard.last_error.is_empty() %}
+              <p class="text-xs text-red-600 dark:text-red-400 mt-1">
+                {{ lang.t("settings.dashboard.status_last_error") }}
+                <span class="font-mono">{{ dashboard.last_error }}</span>
+              </p>
+              {% endif %}
+              {% endif %}
+            </div>
+          </div>
 
-    {% if let Some(e) = error %}
-    <div class="alert-error text-sm" role="alert" data-testid="settings-error">
-      <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
-      <span>{{ e }}</span>
-    </div>
-    {% endif %}
+          <div>
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-dash-api">{{ lang.t("settings.dashboard.dash_api") }}</label>
+            <input type="text" name="dashboard_dash_api" id="dashboard-dash-api" value="{{ dashboard.dash_api }}"
+              spellcheck="false" autocomplete="off"
+              class="w-full max-w-xl border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              {{ lang.t("settings.dashboard.dash_api_hint") }}
+              <span class="font-mono" data-testid="dashboard-effective-dash-api">{{ dashboard.effective_dash_api }}</span>
+              {{ lang.t("settings.dashboard.dash_api_in_force") }}
+            </p>
+          </div>
 
-    <div class="flex items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-700">
-      <div class="space-y-1">
-        <div class="text-xs text-slate-500 dark:text-slate-400">
-          {{ lang.t("settings.last_updated") }} <span class="font-mono">{{ updated_at }}</span>
-        </div>
-        {# The two version counters (issue #273). They differ once the
-           configuration was changed locally: the dashboard's next
-           sync overwrites the local change. #}
-        <div class="text-xs text-slate-500 dark:text-slate-400" data-testid="system-config-revision">
-          {{ lang.t("settings.revision") }} <span class="font-mono">{{ revision }}</span>
-          · {{ lang.t("settings.synced_revision") }} <span class="font-mono">{{ synced_revision }}</span>
-        </div>
-        {% if revision != synced_revision %}
-        <p class="text-xs text-amber-600 dark:text-amber-400" data-testid="system-config-drift">
-          {{ lang.t("settings.dashboard_overwrites_local") }}
-        </p>
-        {% endif %}
-      </div>
-      <div class="flex gap-2">
-        <a href="/" class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors">{{ lang.t("common.cancel") }}</a>
-        <button type="submit" class="inline-flex items-center justify-center rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition">{{ lang.t("common.save") }}</button>
-      </div>
-    </div>
-  </form>
+          {# The token is shown in cleartext: the operator has to be able
+             to read the credential the dashboard handed them, and to
+             correct it by hand. An empty field clears the token.
 
-  {# The IP reputation settings (issue #141). A separate form: the
-     settings live in the database, not in `ngx.yml`, and a failure to
-     save them must not block the gateway settings above. #}
-  <form method="POST" action="/settings/badbots" class="card p-6 mt-6 space-y-6" data-testid="badbots-form">
-    {% include "components/_csrf.html" %}
-
-    <div>
-      <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200 mb-1">{{ lang.t("settings.ip_reputation") }}</h2>
-      <p class="text-xs text-slate-500 dark:text-slate-400">
-        {{ lang.t("settings.ip_reputation_hint_1") }}
-        <code class="font-mono">429</code>{{ lang.t("settings.ip_reputation_hint_2") }}
-        <code class="font-mono">403</code> {{ lang.t("settings.ip_reputation_hint_3") }}
-      </p>
-      <p class="text-xs text-slate-500 dark:text-slate-400 mt-2">
-        {{ lang.t("settings.ip_reputation_db_hint_1") }} <strong>database</strong>{{ lang.t("settings.ip_reputation_db_hint_2") }}
-        <code class="font-mono">ngx.yml</code> {{ lang.t("settings.ip_reputation_db_hint_3") }}
-      </p>
-    </div>
-
-    <div>
-      <label class="flex items-start gap-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors">
-        {# Hidden field first: an unchecked checkbox is not submitted at all, so the
-           form always carries an explicit value. #}
-        <input type="hidden" name="badbots_enabled" value="false">
-        <input type="checkbox" name="badbots_enabled" value="true" {% if badbots.enabled %}checked{% endif %}
-          class="mt-1 h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
-        <div>
-          <div class="text-sm font-medium text-slate-900 dark:text-slate-100">{{ lang.t("settings.enable_reputation") }}</div>
-          <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            {{ lang.t("settings.enable_reputation_hint") }}
+             The **value** is rendered only when the dashboard panel is
+             the open one: the panel itself is always in the HTML (the
+             three of them share one page), but a live credential has
+             no business riding along in the response of a tab that
+             does not show it. #}
+          <div>
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-token">{{ lang.t("settings.dashboard.token") }}</label>
+            <input type="text" name="dashboard_token" id="dashboard-token" value="{% if active_tab == "dashboard" %}{{ dashboard.token }}{% endif %}"
+              autocomplete="off" spellcheck="false"
+              class="w-full max-w-xl rounded-lg px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              {{ lang.t("settings.dashboard.token_hint_1") }} {{ lang.t("settings.dashboard.token_hint_2") }}
+            </p>
           </div>
         </div>
-      </label>
-    </div>
-
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="badbots-evidence-policy">{{ lang.t("settings.evidence_policy") }}</label>
-        <select name="badbots_evidence_policy" id="badbots-evidence-policy"
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-          {% if badbots.evidence_policy == "lenient" %}
-          <option value="lenient" selected>{{ lang.t("settings.policy_lenient") }}</option>
-          <option value="strict">{{ lang.t("settings.policy_strict") }}</option>
-          {% else %}
-          <option value="lenient">{{ lang.t("settings.policy_lenient") }}</option>
-          <option value="strict" selected>{{ lang.t("settings.policy_strict") }}</option>
-          {% endif %}
-        </select>
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          {{ lang.t("settings.evidence_policy_hint_1") }} <code class="font-mono">lenient</code> {{ lang.t("settings.evidence_policy_hint_2") }}
-        </p>
       </div>
-      <div>
-        <p class="text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">{{ lang.t("settings.list_refresh_cadence") }}</p>
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          {{ lang.t("settings.list_refresh_cadence_hint") }}
-        </p>
-      </div>
-    </div>
-
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="badbots-abuseipdb-key">{{ lang.t("settings.abuseipdb_key") }}</label>
-        <input type="password" name="badbots_abuseipdb_api_key" id="badbots-abuseipdb-key"
-          autocomplete="off" placeholder="{% if badbots.abuseipdb_key_configured %}{{ lang.t("settings.key_configured") }}{% else %}{{ lang.t("settings.key_not_configured") }}{% endif %}"
-          class="w-full rounded-lg px-3 py-2 text-sm border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <label class="flex items-center gap-2 mt-2 text-xs text-slate-500 dark:text-slate-400">
-          <input type="checkbox" name="badbots_abuseipdb_clear" value="true"
-            class="h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
-          {{ lang.t("settings.remove_key") }}
-        </label>
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          {{ lang.t("settings.key_hint") }}
-        </p>
-      </div>
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="badbots-crowdsec-key">{{ lang.t("settings.crowdsec_key") }}</label>
-        <input type="password" name="badbots_crowdsec_api_key" id="badbots-crowdsec-key"
-          autocomplete="off" placeholder="{% if badbots.crowdsec_key_configured %}{{ lang.t("settings.key_configured") }}{% else %}{{ lang.t("settings.key_not_configured") }}{% endif %}"
-          class="w-full rounded-lg px-3 py-2 text-sm border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <label class="flex items-center gap-2 mt-2 text-xs text-slate-500 dark:text-slate-400">
-          <input type="checkbox" name="badbots_crowdsec_clear" value="true"
-            class="h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
-          {{ lang.t("settings.remove_key") }}
-        </label>
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          {{ lang.t("settings.key_hint") }}
-        </p>
-      </div>
-    </div>
-
-    <div class="flex items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-700">
-      <div class="space-y-1">
-        <div class="text-xs text-slate-500 dark:text-slate-400">
-          {{ lang.t("settings.last_updated") }} <span class="font-mono">{{ badbots.updated_at }}</span>
-        </div>
-        {# The two version counters (issue #273). #}
-        <div class="text-xs text-slate-500 dark:text-slate-400" data-testid="badbots-revision">
-          {{ lang.t("settings.revision") }} <span class="font-mono">{{ badbots.revision }}</span>
-          · {{ lang.t("settings.synced_revision") }} <span class="font-mono">{{ badbots.synced_revision }}</span>
-        </div>
-        {% if badbots.revision != badbots.synced_revision %}
-        <p class="text-xs text-amber-600 dark:text-amber-400" data-testid="badbots-drift">
-          {{ lang.t("settings.dashboard_overwrites_local_except_keys") }}
-        </p>
-        {% endif %}
-      </div>
-      <div class="flex gap-2">
-        <button type="submit" class="inline-flex items-center justify-center rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition">{{ lang.t("common.save") }}</button>
-      </div>
-    </div>
-  </form>
-
-  {# The dashboard channel's settings (issue #185, reworked by issue
-     #262). A separate form: the token and the dash API live in the
-     database, not in `ngx.yml`, and a failure to save them must not
-     block the other cards. #}
-  <form method="POST" action="/settings/dashboard" class="card p-6 mt-6 space-y-6" data-testid="dashboard-form">
-    {% include "components/_csrf.html" %}
-
-    {% if let Some(e) = dashboard_error %}
-    <div class="alert-error text-sm" role="alert" data-testid="dashboard-error">
-      <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
-      <span>{{ e }}</span>
-    </div>
-    {% endif %}
-
-    <div>
-      <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200 mb-1">{{ lang.t("settings.dashboard.title") }}</h2>
-      <p class="text-xs text-slate-500 dark:text-slate-400">
-        {{ lang.t("settings.dashboard.intro_1") }} <code class="font-mono">/api/v1/</code> {{ lang.t("settings.dashboard.intro_2") }}
-      </p>
-    </div>
-
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-instance-id">{{ lang.t("settings.dashboard.instance_id") }}</label>
-        <input type="text" id="dashboard-instance-id" value="{{ dashboard.instance_id }}"
-          readonly spellcheck="false"
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          {{ lang.t("settings.dashboard.instance_id_hint") }}
-        </p>
-      </div>
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-dash-api">{{ lang.t("settings.dashboard.dash_api") }}</label>
-        <input type="text" name="dashboard_dash_api" id="dashboard-dash-api" value="{{ dashboard.dash_api }}"
-          spellcheck="false" autocomplete="off"
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          {{ lang.t("settings.dashboard.dash_api_hint") }}
-          <span class="font-mono" data-testid="dashboard-effective-dash-api">{{ dashboard.effective_dash_api }}</span>
-          {{ lang.t("settings.dashboard.dash_api_in_force") }}
-        </p>
-      </div>
-    </div>
-
-    <div>
-      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-token">{{ lang.t("settings.dashboard.token") }}</label>
-      <input type="password" name="dashboard_token" id="dashboard-token" autocomplete="off"
-        placeholder="{% if dashboard.has_token %}{{ lang.t("settings.key_configured") }}{% else %}{{ lang.t("settings.key_not_configured") }}{% endif %}"
-        class="w-full rounded-lg px-3 py-2 text-sm border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-      <label class="flex items-center gap-2 mt-2 text-xs text-slate-500 dark:text-slate-400">
-        <input type="checkbox" name="dashboard_token_clear" value="true"
-          class="h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
-        {{ lang.t("settings.dashboard.remove_token") }}
-      </label>
-      <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-        {{ lang.t("settings.dashboard.token_hint_1") }} <strong>{{ lang.t("settings.dashboard.write_only") }}</strong> {{ lang.t("settings.dashboard.token_hint_2") }}
-      </p>
-    </div>
-
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-key-fingerprint">{{ lang.t("settings.dashboard.key_fingerprint") }}</label>
-        <input type="text" id="dashboard-key-fingerprint" value="{{ dashboard.key_fingerprint }}"
-          readonly spellcheck="false"
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          {{ lang.t("settings.dashboard.key_fingerprint_hint") }}
-        </p>
-      </div>
-      <div>
-        <div class="text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">{{ lang.t("settings.dashboard.status") }}</div>
-        <p class="text-xs text-slate-500 dark:text-slate-400" data-testid="dashboard-status">
-          {% if !dashboard.has_token %}
-          {{ lang.t("settings.dashboard.status_not_configured") }}
-          {% else %}
-          {% if dashboard.online %}
-          {{ lang.t("settings.dashboard.status_online") }}
-          {% else %}
-          {{ lang.t("settings.dashboard.status_offline") }}
-          {% endif %}
-          {% endif %}
-        </p>
-        {% if dashboard.has_token %}
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          {{ lang.t("settings.dashboard.status_last_handshake") }}
-          {% if dashboard.last_handshake_at.is_empty() %}
-          {{ lang.t("settings.dashboard.status_never") }}
-          {% else %}
-          <span class="font-mono">{{ dashboard.last_handshake_at }}</span>
-          {% endif %}
-        </p>
-        {% if !dashboard.last_error.is_empty() %}
-        <p class="text-xs text-red-600 dark:text-red-400 mt-1">
-          {{ lang.t("settings.dashboard.status_last_error") }}
-          <span class="font-mono">{{ dashboard.last_error }}</span>
-        </p>
-        {% endif %}
-        {% endif %}
-      </div>
-    </div>
-
-    <div class="flex items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-700">
-      <div class="text-xs text-slate-500 dark:text-slate-400">
-        {{ lang.t("settings.dashboard.database_hint") }}
-      </div>
-      <div class="flex gap-2">
-        <button type="submit" class="inline-flex items-center justify-center rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition">{{ lang.t("common.save") }}</button>
-      </div>
-    </div>
-  </form>
+    </form>
+  </section>
 
 </main>
 {% endblock %}

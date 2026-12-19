@@ -157,6 +157,9 @@ pub async fn save_badbots_settings(app: &Arc<App>, cfg: BadbotsSettings) -> Resu
 /// inline, where the operator was, instead of a standalone error
 /// page. The page is rendered from the stored row, so the values that
 /// were typed but not saved are lost.
+///
+/// The page comes back on the **reputation** tab (issue #364): the
+/// operator stays where the form is.
 pub async fn handle_update_badbots(
     app: &Arc<App>,
     csrf: &str,
@@ -166,7 +169,7 @@ pub async fn handle_update_badbots(
     let current = match app.badbots_settings().await {
         Ok(c) => c,
         Err(e) => {
-            return super::settings::render_with_error(
+            return super::settings::render_with_badbots_error(
                 app,
                 csrf,
                 &format!("Reading the current settings failed: {e}"),
@@ -177,12 +180,14 @@ pub async fn handle_update_badbots(
     };
     let parsed = match parse_badbots_form(body, &current) {
         Ok(p) => p,
-        Err(msg) => return super::settings::render_with_error(app, csrf, &msg, lang).await,
+        Err(msg) => {
+            return super::settings::render_with_badbots_error(app, csrf, &msg, lang).await;
+        }
     };
     if let Err(msg) = save_badbots_settings(app, parsed).await {
-        return super::settings::render_with_error(app, csrf, &msg, lang).await;
+        return super::settings::render_with_badbots_error(app, csrf, &msg, lang).await;
     }
-    Ok(redirect("/settings"))
+    Ok(redirect("/settings?tab=reputation"))
 }
 
 /// `GET /api/badbots/config` — the current settings as JSON.
