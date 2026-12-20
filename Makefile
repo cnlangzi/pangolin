@@ -218,6 +218,12 @@ build: build-css
 # A newly created `app.css` is not an input of the previous admin
 # compile, so cargo will not rebuild it on its own. If the CSS is
 # newer than the embed module, touch that module first.
+#
+# `build-css` restores the mtime of `assets/app.css` when the CSS is
+# byte-identical to the previous build, so this test fires exactly
+# when the CSS changed. The touch is still needed for the one case
+# cargo cannot see: a `app.css` that did not exist when the admin
+# crate was compiled last is not in its dep-info.
 build-ngx: build-css
 	mkdir -p $(OUT_DIR)
 	@if [ $(TAILWIND_OUTPUT) -nt crates/admin/src/assets.rs ]; then \
@@ -343,18 +349,46 @@ download-ui-tools:
 
 # Minified `assets/app.css`, same Tailwind command as the Docker
 # builder stage. Does not touch `assets/app.js`.
+#
+# The output keeps its old mtime when Tailwind produced byte-identical
+# CSS.  Cargo tracks `assets/app.css` through the admin crate's
+# dep-info and compares mtimes, so rewriting the file with unchanged
+# content marks the admin crate dirty: every `make start-ngx` would
+# recompile `admin` and relink `ngx` for nothing.  The CSS is embedded
+# at compile time, so a stale file here is a stale UI — the content
+# itself is never stale, only its timestamp is.
 build-css: download-ui-tools
 	@echo "Building admin UI CSS..."
-	bin/tailwindcss -i $(TAILWIND_INPUT) -o $(TAILWIND_OUTPUT) --minify
+	@prev=$$(mktemp); \
+	trap 'rm -f "$$prev"' EXIT; \
+	had_prev=0; \
+	if [ -f $(TAILWIND_OUTPUT) ]; then cp -p $(TAILWIND_OUTPUT) $$prev && had_prev=1; fi; \
+	bin/tailwindcss -i $(TAILWIND_INPUT) -o $(TAILWIND_OUTPUT) --minify || exit 1; \
+	if [ $$had_prev = 1 ] && cmp -s $$prev $(TAILWIND_OUTPUT); then \
+		cp -p $$prev $(TAILWIND_OUTPUT); \
+		echo "  app.css 内容未变 — 保留 mtime，不触发重编"; \
+	fi
 	@echo "  build-css done → $(TAILWIND_OUTPUT)"
 
 # Dev UI build — unminified Tailwind output. `assets/app.js` is the
 # tracked source; esbuild only runs inside the Docker `builder` stage
 # (overwriting `app.js` in-place with the minified bundle). Fast
 # (~50ms tailwind run), no esbuild CLI needed on the host.
+#
+# Same mtime rule as `build-css`: the unminified output differs from
+# the minified one, so switching between the two rebuilds the binary —
+# and switching back does too.
 build-ui: download-ui-tools
 	@echo "Building admin UI CSS (unminified, dev)..."
-	bin/tailwindcss -i $(TAILWIND_INPUT) -o $(TAILWIND_OUTPUT)
+	@prev=$$(mktemp); \
+	trap 'rm -f "$$prev"' EXIT; \
+	had_prev=0; \
+	if [ -f $(TAILWIND_OUTPUT) ]; then cp -p $(TAILWIND_OUTPUT) $$prev && had_prev=1; fi; \
+	bin/tailwindcss -i $(TAILWIND_INPUT) -o $(TAILWIND_OUTPUT) || exit 1; \
+	if [ $$had_prev = 1 ] && cmp -s $$prev $(TAILWIND_OUTPUT); then \
+		cp -p $$prev $(TAILWIND_OUTPUT); \
+		echo "  app.css 内容未变 — 保留 mtime，不触发重编"; \
+	fi
 	@echo "  build-ui done → $(TAILWIND_OUTPUT)"
 
 # Dev watch — rebuild CSS on save, then hand off to the runner. Foreground;

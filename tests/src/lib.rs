@@ -127,6 +127,19 @@ mod ui_tools;
 #[cfg(all(test, unix))]
 mod download_ui_tools;
 
+// The `build-css` recipe of the Makefile.  Like the installer tests
+// above, these drive the repository's own `Makefile` — with a stubbed
+// `tailwindcss`, so nothing is downloaded and nothing is built — and
+// assert that the recipe keeps the mtime of an unchanged
+// `assets/app.css`: cargo compares mtimes, so a rewritten file marks
+// the admin crate dirty and every `make start-ngx` recompiles
+// `admin` and relinks `ngx` for nothing.
+//
+// Unix-only: the assertions are about file timestamps and about a
+// POSIX shell.
+#[cfg(all(test, unix))]
+mod build_css;
+
 // Packaging regression tests (the deb/rpm packages and the apt/rpm
 // repository, issue #176).  Like the installer tests above, these
 // need neither the `integration` feature nor a real binary: they
