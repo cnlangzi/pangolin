@@ -77,7 +77,7 @@ fn the_api_config_migration_keeps_the_instance_id_and_drops_the_hash() {
     assert_eq!(instance_id, "the-instance");
     // The row is read through the current row type, so the remaining
     // migrations are applied first: V19 drops the instance id and V20
-    // renames the token.
+    // drops the token.
     crate::embedded_migrations::run_migrations_up_to(&mut conn, 20).unwrap();
     let row = get_api_config(&conn).unwrap().expect("the row survived");
     assert_eq!(row.node_key, "", "the old hash cannot become the token");
@@ -116,31 +116,31 @@ fn the_api_config_migration_drops_the_instance_id_and_keeps_the_channel_state() 
         "the instance id column is gone: {columns:?}"
     );
 
-    // V20 renames the token to the node key — and the value survives
-    // the rename byte for byte, so an upgraded node re-connects
-    // without a manual step (issue #366).
+    // V20 drops the token and adds the node key — the old shared
+    // secret is dead, so it is not carried over (issue #366).
     crate::embedded_migrations::run_migrations_up_to(&mut conn, 20).unwrap();
     let row = get_api_config(&conn).unwrap().expect("the row survived");
-    assert_eq!(row.node_key, "the-token");
+    assert_eq!(
+        row.node_key, "",
+        "the old token is dead — it is not carried over as the node key"
+    );
     assert_eq!(row.dash_api, "https://dash.example.com/api/v1/");
     assert_eq!(row.updated_at, "2026-01-01T00:00:00Z");
 }
 
-/// The V20 migration renames the token to the node key and adds the
+/// The V20 migration drops the token and adds the node key and the
 /// access token (issue #366).
 ///
-/// The rename is the point of the migration: the value the old
-/// gateway held is the credential the new protocol calls the node
-/// key, so an upgraded node re-connects to the upgraded dashboard
-/// without a single manual step. The access token starts empty — the
-/// operator fills it in on the settings page.
+/// The old shared token is **not** carried over: the dashboard does
+/// not know it any more, and a node that presents it would be
+/// refused — a node key the settings page cannot even clear.
 #[test]
-fn the_api_config_migration_renames_the_token_and_adds_the_access_token() {
+fn the_api_config_migration_drops_the_token_and_adds_the_node_key() {
     let mut conn = Connection::open_in_memory().unwrap();
     crate::embedded_migrations::run_migrations_up_to(&mut conn, 19).unwrap();
     conn.execute(
         "INSERT INTO api_config (id, token, dash_api, updated_at)
-         VALUES (1, 'the-node-key', 'https://dash.example.com/api/v1/',
+         VALUES (1, 'the-old-shared-token', 'https://dash.example.com/api/v1/',
                  '2026-01-01T00:00:00Z')",
         [],
     )
@@ -159,14 +159,18 @@ fn the_api_config_migration_renames_the_token_and_adds_the_access_token() {
         "the token column is gone: {columns:?}"
     );
     assert!(
+        columns.contains(&"node_key".to_string()),
+        "the node key column is there: {columns:?}"
+    );
+    assert!(
         columns.contains(&"access_token".to_string()),
         "the access token column is there: {columns:?}"
     );
 
     let row = get_api_config(&conn).unwrap().expect("the row survived");
     assert_eq!(
-        row.node_key, "the-node-key",
-        "the old token is the node key, byte for byte"
+        row.node_key, "",
+        "the old token is not carried over — the dashboard does not know it"
     );
     assert_eq!(
         row.access_token, "",

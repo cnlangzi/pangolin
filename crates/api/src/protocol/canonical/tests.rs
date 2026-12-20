@@ -6,7 +6,7 @@ fn req<'a>(body: &'a [u8]) -> CanonicalRequest<'a> {
         path: "/api/v1/sites",
         ts: 1_700_000_000,
         nonce: "0123456789abcdef0123456789abcdef",
-        token: "s3cr3t",
+        bearer: "s3cr3t",
         body,
     }
 }

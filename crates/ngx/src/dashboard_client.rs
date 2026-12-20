@@ -694,7 +694,7 @@ impl DashboardClient {
             path: target,
             ts,
             nonce: &nonce,
-            token: node_key,
+            bearer: node_key,
             body: b"",
         });
         if !self.key.verify(canonical.as_bytes(), &signature) {

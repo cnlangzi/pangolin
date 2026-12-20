@@ -581,9 +581,9 @@ async fn the_two_dashboard_refusals_are_told_apart() {
 /// A node key the dashboard already knows is let through — the access
 /// token is ignored.
 ///
-/// This is the "the dashboard issued this key" case: the node was
-/// enrolled by an earlier version, and the upgrade must not need a
-/// single manual step (issue #366, R2).
+/// This is the "the dashboard already knows this key" case: the node
+/// presents a key the dashboard has on file, and the access token is
+/// not even looked at (issue #366).
 #[tokio::test]
 async fn a_known_node_key_is_let_through() {
     let dashboard = MockDashboard::start(ACCESS_TOKEN).await;

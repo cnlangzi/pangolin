@@ -76,8 +76,8 @@ pub struct CanonicalRequest<'a> {
     pub ts: i64,
     /// The nonce.
     pub nonce: &'a str,
-    /// The bearer token.
-    pub token: &'a str,
+    /// The bearer credential — the node key.
+    pub bearer: &'a str,
     /// The raw request body.
     pub body: &'a [u8],
 }
@@ -97,7 +97,7 @@ pub fn canonical_string(req: &CanonicalRequest<'_>) -> String {
     out.push('\n');
     out.push_str(req.nonce);
     out.push('\n');
-    out.push_str(&sha256_hex(req.token.as_bytes()));
+    out.push_str(&sha256_hex(req.bearer.as_bytes()));
     out.push('\n');
     out.push_str(&sha256_hex(req.body));
     out.push('\n');

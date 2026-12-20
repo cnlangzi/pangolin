@@ -348,10 +348,17 @@ connect request — inside the TLS session, so a database backup carries
 live credentials. The settings page therefore shows them in cleartext
 and serves itself with `Cache-Control: no-store`.
 
-The **column order** follows the append-only migrations: `V20` renames
-`token` to `node_key` and appends `access_token`, so the physical order
-is `id, node_key, dash_api, updated_at, access_token`. The order carries
+The **column order** follows the append-only migrations: `V20` drops
+`token` and appends `node_key` and `access_token`, so the physical order
+is `id, dash_api, updated_at, node_key, access_token`. The order carries
 no meaning.
+
+The old shared token — the secret both sides used under the v3 channel —
+is **not** carried over: `V20` drops it. The dashboard does not know it
+any more, and a node that presented it would be refused with
+`invalid_token`; since the node key cannot be cleared through the
+settings page, that would leave the node stuck with a credential nobody
+accepts.
 
 See [apis/dash.md](apis/dash.md) for the protocol this table
 belongs to.
