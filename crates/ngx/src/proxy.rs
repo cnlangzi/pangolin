@@ -469,9 +469,24 @@ impl ProxyHttp for AppProxy {
         // about a domain, not about a site, and it is exempt from
         // the origin guard by construction.
         if let Some(token) = crate::acme::parse_http01_path(&ctx.path) {
-            let cert_dir = self.app.cert_manager.cert_dir.clone();
-            match crate::acme::read_http01_challenge(&cert_dir, token).await {
-                Ok(Some(body)) => {
+            // The answer comes from the certificate provider (issue
+            // #371): the local file first, and — on a cluster node —
+            // the dashboard when the file is not there. A peer node
+            // holds no copy of the issuer's challenge file.
+            let answer = match self.app.cert_provider().await {
+                Some(provider) => provider.challenge_response(token).await,
+                None => {
+                    // No provider installed: the node answers from its
+                    // own file, the way it always did.
+                    let cert_dir = self.app.cert_manager.cert_dir.clone();
+                    crate::acme::read_http01_challenge(&cert_dir, token)
+                        .await
+                        .ok()
+                        .flatten()
+                }
+            };
+            match answer {
+                Some(body) => {
                     debug!("ACME HTTP-01 served token={}", token);
                     let mut hdr = match ResponseHeader::build(200, None) {
                         Ok(h) => h,
@@ -497,14 +512,9 @@ impl ProxyHttp for AppProxy {
                     }
                     return Ok(true);
                 }
-                Ok(None) => {
+                None => {
                     debug!("ACME HTTP-01 not found: path={}", ctx.path);
                     let _ = session.respond_error(404).await;
-                    return Ok(true);
-                }
-                Err(e) => {
-                    error!("ACME HTTP-01 read error for {}: {}", ctx.path, e);
-                    let _ = session.respond_error(500).await;
                     return Ok(true);
                 }
             }

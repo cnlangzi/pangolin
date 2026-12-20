@@ -309,7 +309,7 @@ fn normalize_sni(sni: &str) -> Cow<'_, str> {
 /// `Certificate` message ships them to the client; otherwise Chrome
 /// (which has disabled AIA fetching) cannot build the chain and shows
 /// "Your connection is not secure" despite a valid leaf.
-fn split_blob(blob: &str) -> anyhow::Result<(String, Vec<String>)> {
+pub(crate) fn split_blob(blob: &str) -> anyhow::Result<(String, Vec<String>)> {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
 

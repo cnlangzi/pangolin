@@ -400,6 +400,23 @@ fn parse_retry_after_hint(
     None
 }
 
+/// The hook that publishes an http-01 challenge to the cluster's
+/// dashboard (issue #371).
+///
+/// A cluster node's peers hold no copy of the challenge file, so the
+/// issuer publishes it: the ACME validator may reach a peer, and the
+/// peer pulls the answer from the dashboard.
+///
+/// The publish happens **before** the challenge is announced as ready,
+/// so the answer is in the dashboard before the validator can ask for
+/// it.
+#[async_trait::async_trait]
+pub trait ChallengePublisher: Send + Sync {
+    /// Tell the dashboard that `token` has to be answered with
+    /// `key_authorization` for `domain`.
+    async fn publish(&self, domain: &str, token: &str, key_authorization: &str);
+}
+
 /// ACME client for issuing and renewing certificates.
 pub struct AcmeClient {
     account: Account,
@@ -421,6 +438,12 @@ pub struct AcmeClient {
     /// changed: the entry is dropped right after the write, and the
     /// next handshake parses the new blob.
     parsed_certs: Arc<ParsedCertCache>,
+    /// The hook that publishes an http-01 challenge (issue #371).
+    ///
+    /// Set once, after the client is built: a `OnceLock` rather than a
+    /// lock, because the client lives in an `Arc` and the publisher is
+    /// installed exactly once, before the first issuance.
+    challenge_publisher: std::sync::OnceLock<Arc<dyn ChallengePublisher>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,6 +545,7 @@ impl AcmeClient {
             dns_provider,
             directory_url: acme_directory.to_string(),
             parsed_certs,
+            challenge_publisher: std::sync::OnceLock::new(),
         })
     }
 
@@ -580,7 +604,17 @@ impl AcmeClient {
             dns_provider,
             directory_url: acme_directory.to_string(),
             parsed_certs,
+            challenge_publisher: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Install the hook that publishes http-01 challenges (issue #371).
+    ///
+    /// The client lives in an `Arc` and is shared, so the publisher is
+    /// installed **once**: a second call is ignored — the first
+    /// publisher is the one the node talks to.
+    pub fn set_challenge_publisher(&self, publisher: Arc<dyn ChallengePublisher>) {
+        let _ = self.challenge_publisher.set(publisher);
     }
 
     /// Issue a certificate for the given domains.
@@ -849,12 +883,22 @@ impl AcmeClient {
 
         Ok((key_pem, csr_der))
     }
-    async fn write_challenge(&self, token: &str, key_auth: &str) -> Result<()> {
+    async fn write_challenge(&self, identifier: &str, token: &str, key_auth: &str) -> Result<()> {
         let challenge_dir = self.cert_dir.join(".well-known/acme-challenge");
         tokio::fs::create_dir_all(&challenge_dir).await?;
         let path = challenge_dir.join(token);
         tokio::fs::write(&path, key_auth).await?;
         log::debug!("ACME challenge written to {}", path.display());
+        // The cluster's peers have no copy of this file: the issuer
+        // publishes the challenge to the dashboard, so a validator that
+        // reaches a peer can be answered (issue #371).
+        //
+        // The publish happens **before** the challenge is announced as
+        // ready, so the answer is in the dashboard before the
+        // validator can ask for it.
+        if let Some(publisher) = self.challenge_publisher.get() {
+            publisher.publish(identifier, token, key_auth).await;
+        }
         Ok(())
     }
 
@@ -1155,7 +1199,8 @@ impl AcmeClient {
                     "http01",
                     format!("identifier={} token={}", identifier, ch.token),
                 );
-                self.write_challenge(&ch.token, &key_auth).await?;
+                self.write_challenge(identifier, &ch.token, &key_auth)
+                    .await?;
                 ch.set_ready().await?;
                 Ok(ch)
             }
@@ -2180,6 +2225,12 @@ pub struct AcmeState {
     /// The parsed-certificate cache the client invalidates after every
     /// blob write (issue #328).
     parsed_certs: Arc<ParsedCertCache>,
+    /// The hook that publishes an http-01 challenge to the cluster's
+    /// dashboard (issue #371).
+    ///
+    /// `None` on a standalone node: it answers every challenge from
+    /// its own file and has nobody to tell.
+    challenge_publisher: RwLock<Option<Arc<dyn ChallengePublisher>>>,
 }
 
 impl AcmeState {
@@ -2194,6 +2245,30 @@ impl AcmeState {
             client: RwLock::new(None),
             app: RwLock::new(None),
             parsed_certs,
+            challenge_publisher: RwLock::new(None),
+        }
+    }
+
+    /// The parsed-certificate cache the SNI callback reads.
+    ///
+    /// The installation of a certificate the dashboard handed down has
+    /// to invalidate it — the cached parse of the old blob is
+    /// worthless the moment the blob changes (issue #371).
+    pub fn parsed_certs(&self) -> Arc<ParsedCertCache> {
+        self.parsed_certs.clone()
+    }
+
+    /// Install the hook that publishes http-01 challenges (issue #371).
+    ///
+    /// A cluster node's peers have no copy of the challenge file, so
+    /// the issuer publishes the challenge to the dashboard: the
+    /// validator may hit a peer, and the peer pulls the answer from
+    /// there.
+    pub async fn set_challenge_publisher(&self, publisher: Arc<dyn ChallengePublisher>) {
+        *self.challenge_publisher.write().await = Some(publisher.clone());
+        // A client that was already built has to learn about it too.
+        if let Some(client) = self.client.read().await.as_ref() {
+            client.set_challenge_publisher(publisher);
         }
     }
 
@@ -2287,6 +2362,12 @@ impl AcmeState {
             .await;
         let dns_index_snapshot = app.dns_index.read().await.clone();
         let dns_index = dns_index_snapshot;
+        // The certificate provider of the node's current mode (issue
+        // #371). The **trigger** is this loop in both modes — the node
+        // knows its renewal window — but the provider decides who else
+        // has to agree: a cluster node asks the dashboard for a permit
+        // before it issues.
+        let provider = app.cert_provider().await;
 
         for d in domains
             .iter()
@@ -2351,14 +2432,59 @@ impl AcmeState {
                 }
             }
 
-            if let Err(e) = self.ensure_one(app, &d, &dns_index).await {
-                log::error!("ensure_certs({}): {}", d.domain, e);
-                app.add_event(pangolin_core::EventType::CertIssuanceSkipped {
-                    domain: d.domain.clone(),
-                    reason: e.to_string(),
-                });
+            // The issuance itself. With a provider installed, the
+            // provider is in charge: it knows whether the node has to
+            // ask the dashboard for a permit first (issue #371). Without
+            // one — a process that runs the ACME service without the
+            // gateway's provider slot — the node falls back to issuing
+            // locally, which is what the loop did before the modes
+            // existed.
+            let outcome = match provider.as_ref() {
+                Some(provider) => provider.ensure_cert(&d.domain).await,
+                None => self
+                    .ensure_one(app, &d, &dns_index)
+                    .await
+                    .map(|()| pangolin_core::EnsureOutcome::Ready),
+            };
+            match outcome {
+                Ok(_) => {}
+                Err(e) => {
+                    log::error!("ensure_certs({}): {}", d.domain, e);
+                    app.add_event(pangolin_core::EventType::CertIssuanceSkipped {
+                        domain: d.domain.clone(),
+                        reason: e.to_string(),
+                    });
+                }
             }
         }
+    }
+
+    /// Make sure `domain` has a usable certificate, by name.
+    ///
+    /// The certificate provider calls this in **both** runtime modes
+    /// (issue #371): the trigger is the node's own renewal loop, and
+    /// the modes differ only in *who decides* whether the issuance
+    /// happens — the provider asks for a permit first in the cluster
+    /// mode, and calls this straight away in the standalone mode.
+    ///
+    /// The name is looked up in the `domains` table: a name without a
+    /// row cannot be signed — the planner needs the row's challenge
+    /// kind and its DNS provider.
+    pub async fn ensure_domain(&self, app: &App, domain: &str) -> anyhow::Result<()> {
+        // The read runs on the blocking pool (issue #254).
+        let name = domain.to_string();
+        let row = app
+            .with_db_res(move |conn| pangolin_core::db::get_domain(conn, &name))
+            .await
+            .map_err(|e| anyhow::anyhow!("db lookup failed for {domain}: {e}"))?;
+        let Some(d) = row else {
+            anyhow::bail!("domain {domain} not found");
+        };
+        if !d.auto_issue {
+            anyhow::bail!("domain {domain} does not have auto_issue enabled");
+        }
+        let dns_index = app.dns_index.read().await.clone();
+        self.ensure_one(app, &d, &dns_index).await
     }
 
     pub(crate) async fn ensure_one(
