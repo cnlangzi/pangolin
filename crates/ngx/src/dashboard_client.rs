@@ -59,8 +59,6 @@ use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use futures_util::StreamExt;
 use pangolin_core::{App, DashboardStatus};
 use rand::Rng;
-use rand::RngCore;
-use rand::rngs::OsRng;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify};
@@ -89,6 +87,28 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// How often the node checks whether the operator changed the
 /// settings while the subscription is up.
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How often the node re-reads the settings while it is **offline**.
+///
+/// The admin UI and the channel are not always in the same process:
+/// during a handover the new generation has to learn that the
+/// operator changed the settings without the old one telling it. The
+/// poll is that fallback — the in-process signal is the fast path
+/// (issue #368).
+const OFFLINE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long the node waits for the dashboard's **response headers**.
+///
+/// A dashboard that accepts the TCP connection and then says nothing
+/// must not park the channel for ever (issue #368): the node would
+/// neither back off nor reconnect, and the operator would watch a
+/// channel that is neither online nor offline.
+///
+/// The bound is on the **headers**, not on the whole exchange: the
+/// connect request answers with an event stream that stays open for
+/// as long as the subscription lives, so a total timeout would cut
+/// the stream off.
+const CONNECT_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How many results may wait for the dashboard.
 ///
@@ -122,9 +142,6 @@ const MAX_REFUSAL_BYTES: usize = 8 * 1024;
 /// from parking the channel: the node gives up on the envelope, logs
 /// the refusal without a code and backs off.
 const REFUSAL_READ_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How many bytes the node key is made of.
-const NODE_KEY_BYTES: usize = 32;
 
 /// The command the dashboard sends down the subscription.
 #[derive(Debug, Clone, Deserialize)]
@@ -172,19 +189,6 @@ struct ChannelConfig {
     dash_api: String,
 }
 
-/// Generate a node key.
-///
-/// 32 bytes of cryptographic randomness, base64url without padding —
-/// 43 characters. The value travels in the `Authorization` header, so
-/// it has to be a value a header can carry: base64url is visible
-/// ASCII without spaces, which is exactly what
-/// `pangolin_core::credential::is_valid_token` demands.
-fn generate_node_key() -> String {
-    let mut bytes = [0u8; NODE_KEY_BYTES];
-    OsRng.fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
 /// Why a result could not be reported.
 #[derive(Debug)]
 enum ReportFailure {
@@ -204,6 +208,19 @@ enum Disconnect {
     /// The operator changed the settings. The node reconnects at once,
     /// with the new ones.
     Reconfigured,
+}
+
+/// How a wait for a settings change ended (issue #368).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// The settings changed: the channel dials with the new ones at
+    /// once, without waiting out the backoff.
+    Changed,
+    /// The wait is over and nothing changed: the channel tries again
+    /// after the backoff.
+    Unchanged,
+    /// The shutdown was cancelled.
+    Stopped,
 }
 
 /// An endpoint of the dash API: the URL to call and the request target
@@ -384,6 +401,9 @@ impl DashboardClient {
         };
 
         let mut backoff = Backoff::default();
+        // The settings the channel is running on. `None` until the
+        // first read: nothing has been dialed yet.
+        let mut active: Option<ChannelConfig> = None;
         loop {
             if shutdown.is_cancelled() {
                 break;
@@ -392,7 +412,11 @@ impl DashboardClient {
             let Some(config) = config else {
                 // No row yet — the gateway has not been set up.
                 self.publish_offline(None);
-                if !sleep_until(&shutdown, IDLE_POLL_INTERVAL).await {
+                active = None;
+                // The wait ends at once when the admin UI writes the
+                // row: the operator must not wait out the idle poll
+                // for the channel to notice what they just saved.
+                if !self.sleep_until_signal(IDLE_POLL_INTERVAL, &shutdown).await {
                     break;
                 }
                 continue;
@@ -403,11 +427,25 @@ impl DashboardClient {
                 // with, so it does not dial at all. The gateway keeps
                 // serving.
                 self.publish_offline(None);
-                if !sleep_until(&shutdown, IDLE_POLL_INTERVAL).await {
+                active = Some(config);
+                // Same here: the operator's first save must reach the
+                // channel at once, not after the idle poll.
+                if !self.sleep_until_signal(IDLE_POLL_INTERVAL, &shutdown).await {
                     break;
                 }
                 continue;
             }
+            // A changed setting is a **new intent**, not another
+            // failure: the backoff starts over (issue #368). Without
+            // this the operator's edit would wait out a backoff that
+            // had grown to a minute.
+            if let Some(previous) = active.as_ref()
+                && previous != &config
+            {
+                log::info!("dashboard: the settings changed — reconnecting at once");
+                backoff.reset();
+            }
+            active = Some(config.clone());
 
             match self.connect_and_serve(&config, &shutdown).await {
                 Ok(Disconnect::Reconfigured) => {
@@ -428,10 +466,15 @@ impl DashboardClient {
                 }
             }
 
+            // Wait out the backoff — but not blindly: the operator may
+            // have changed the settings in the meantime, and the
+            // backoff must not hold the new settings back.
             let delay = backoff.next();
             log::info!("dashboard: reconnecting in {delay:?}");
-            if !sleep_until(&shutdown, delay).await {
-                break;
+            match self.wait_for_a_change(&config, delay, &shutdown).await {
+                Wait::Changed => continue,
+                Wait::Stopped => break,
+                Wait::Unchanged => {}
             }
         }
 
@@ -439,14 +482,83 @@ impl DashboardClient {
         Ok(())
     }
 
+    /// Wait out `delay`, but not blindly: the settings are re-read
+    /// and the wait ends at once when they changed.
+    ///
+    /// Two things end the wait early:
+    ///
+    /// * the **signal** the admin UI raises after it writes the
+    ///   settings — the fast path for the common case, where the
+    ///   admin UI and the channel share a process;
+    /// * the **poll** every [`OFFLINE_POLL_INTERVAL`] — the fallback
+    ///   for the case where they do not (a handover), and the bound
+    ///   the operator can rely on.
+    ///
+    /// A signal that arrives when nothing changed is harmless: the
+    /// settings decide, not the signal. The wait then goes on, and
+    /// the backoff stays a backoff — a signal must not turn it into a
+    /// hot loop.
+    async fn wait_for_a_change(
+        &self,
+        current: &ChannelConfig,
+        delay: Duration,
+        shutdown: &CancellationToken,
+    ) -> Wait {
+        let deadline = tokio::time::Instant::now() + delay;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Wait::Unchanged;
+            }
+            // The poll never waits longer than the poll interval:
+            // the settings are read at least that often.
+            let step = (deadline - now).min(OFFLINE_POLL_INTERVAL);
+            tokio::select! {
+                _ = shutdown.cancelled() => return Wait::Stopped,
+                _ = self.app.dashboard_signal.notified() => {
+                    if self.app.take_dashboard_reconnect() || self.config_changed(current).await {
+                        return Wait::Changed;
+                    }
+                }
+                _ = tokio::time::sleep(step) => {
+                    if self.config_changed(current).await {
+                        return Wait::Changed;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sleep for `delay`, but wake at once when the admin UI raises the
+    /// dashboard signal.
+    ///
+    /// The idle path has no settings to compare — the channel has
+    /// nothing to dial with — but the operator may be configuring it
+    /// right now, and the wait must not keep them waiting for the
+    /// next poll.
+    ///
+    /// The signal carries one permit: a wake that changes nothing ends
+    /// one wait and no more, so this cannot become a hot loop.
+    async fn sleep_until_signal(&self, delay: Duration, shutdown: &CancellationToken) -> bool {
+        tokio::select! {
+            _ = shutdown.cancelled() => false,
+            _ = self.app.dashboard_signal.notified() => true,
+            _ = tokio::time::sleep(delay) => true,
+        }
+    }
+
     /// Read the connection settings out of the database.
     ///
-    /// The node key is **generated here** when the channel first needs
-    /// it: the row has an access token but no key yet, so the node
-    /// makes one and writes it back. Generating it at this point —
-    /// and not at the first boot — is what keeps a freshly installed
-    /// gateway from dialling the built-in default dashboard address
-    /// before an operator has configured anything (issue #366).
+    /// The node key is **generated here** as a **fallback**: the row
+    /// has an access token but no key yet, so the node makes one and
+    /// writes it back. The settings page is the primary source of the
+    /// key (issue #368) — this path is the one that catches a row
+    /// written by hand, outside the admin UI.
+    ///
+    /// Generating it at this point — and not at the first boot — is
+    /// what keeps a freshly installed gateway from dialling the
+    /// built-in default dashboard address before an operator has
+    /// configured anything (issue #366).
     ///
     /// The key is written **once**: the second read of the same
     /// settings returns the very same key, so `config_changed` does
@@ -472,7 +584,7 @@ impl DashboardClient {
             // column. An operator who pasted a node key of their own
             // in the meantime keeps it — the gateway does not get to
             // decide the node's identity over the operator's.
-            let generated = generate_node_key();
+            let generated = pangolin_core::credential::generate_node_key();
             let written = generated.clone();
             let persisted = self
                 .app
@@ -556,10 +668,30 @@ impl DashboardClient {
         // it next to the node, and no check depends on it.
         builder = builder.header(HEADER_NODE_HOSTNAME, pangolin_core::node_id());
 
-        let response = builder
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("the connect request to {} failed: {e}", connect.url))?;
+        // The channel is dialing: the operator has to see that the
+        // settings were picked up, not a channel that is silently
+        // down (issue #368).
+        self.publish_connecting();
+
+        // The exchange is bounded on the **headers** (issue #368): a
+        // dashboard that accepts the connection and then says nothing
+        // must not park the channel for ever. The bound is not on the
+        // whole exchange — the answer is an event stream that stays
+        // open for as long as the subscription lives.
+        let response = match tokio::time::timeout(CONNECT_HEADER_TIMEOUT, builder.send()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(e)) => {
+                anyhow::bail!("the connect request to {} failed: {e}", connect.url);
+            }
+            Err(_) => {
+                anyhow::bail!(
+                    "the dashboard accepted the connection to {} but did not answer with headers \
+                     within {}s",
+                    connect.url,
+                    CONNECT_HEADER_TIMEOUT.as_secs()
+                );
+            }
+        };
 
         let status = response.status();
         if !status.is_success() {
@@ -598,6 +730,14 @@ impl DashboardClient {
             tokio::select! {
                 _ = shutdown.cancelled() => {
                     return Ok(Disconnect::Ended);
+                }
+                _ = self.app.dashboard_signal.notified() => {
+                    // The operator saved the settings: the channel
+                    // picks them up at once instead of waiting out the
+                    // poll (issue #368).
+                    if self.app.take_dashboard_reconnect() || self.config_changed(config).await {
+                        return Ok(Disconnect::Reconfigured);
+                    }
                 }
                 _ = ticker.tick() => {
                     // The operator may have rotated the access token,
@@ -823,6 +963,19 @@ impl DashboardClient {
     /// The channel is up.
     fn publish_online(&self) {
         self.publish(DashboardStatus::online_at(&chrono::Utc::now().to_rfc3339()));
+    }
+
+    /// The channel is dialing.
+    ///
+    /// The last handshake and the last error are kept: the operator
+    /// wants to know when the channel was last up — and why it is
+    /// trying again.
+    fn publish_connecting(&self) {
+        let previous = self.app.dashboard_status();
+        self.publish(DashboardStatus::connecting(
+            previous.last_handshake_at,
+            previous.last_error,
+        ));
     }
 
     /// The channel is down; `error` says why.
