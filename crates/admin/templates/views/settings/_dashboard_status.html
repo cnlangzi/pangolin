@@ -1,0 +1,62 @@
+{# The dashboard channel's connection status (issue #368). #}
+{# #}
+{# Refreshed through htmx from GET /api/settings/dashboard/status: the #}
+{# operator must not have to reload the page to see the channel come #}
+{# up.  The block replaces itself, so it carries its own poll — and    #}
+{# the "reconnect now" button points at a form that lives outside the #}
+{# settings form (a nested form is invalid HTML, and a button that   #}
+{# submitted the settings form would carry the access token with it). #}
+<div data-testid="dashboard-status"
+     hx-get="/api/settings/dashboard/status"
+     hx-trigger="every 3s"
+     hx-swap="outerHTML"
+     class="rounded-lg border border-slate-200 dark:border-slate-700 p-3 space-y-2">
+  <div class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+    {{ lang.t("settings.dashboard.status") }}
+  </div>
+
+  {% if !dashboard_status.configured %}
+  <p class="text-sm text-slate-600 dark:text-slate-300" data-testid="dashboard-state">
+    <span class="inline-block h-2 w-2 rounded-full bg-slate-400 align-middle mr-1.5"></span>
+    {{ lang.t("settings.dashboard.status_not_configured") }}
+  </p>
+  {% else %}
+  {% if dashboard_status.is_online() %}
+  <p class="text-sm font-medium text-emerald-700 dark:text-emerald-400" data-testid="dashboard-state">
+    <span class="inline-block h-2 w-2 rounded-full bg-emerald-500 align-middle mr-1.5"></span>
+    {{ lang.t("settings.dashboard.status_online") }}
+  </p>
+  {% else if dashboard_status.is_connecting() %}
+  <p class="text-sm font-medium text-amber-600 dark:text-amber-400" data-testid="dashboard-state">
+    <span class="inline-block h-2 w-2 rounded-full bg-amber-500 align-middle mr-1.5"></span>
+    {{ lang.t("settings.dashboard.status_connecting") }}
+  </p>
+  {% else %}
+  <p class="text-sm font-medium text-slate-700 dark:text-slate-300" data-testid="dashboard-state">
+    <span class="inline-block h-2 w-2 rounded-full bg-slate-400 align-middle mr-1.5"></span>
+    {{ lang.t("settings.dashboard.status_offline") }}
+  </p>
+  {% endif %}
+
+  <p class="text-xs text-slate-500 dark:text-slate-400">
+    {{ lang.t("settings.dashboard.status_last_handshake") }}
+    {% if dashboard_status.last_handshake_at.is_empty() %}
+    {{ lang.t("settings.dashboard.status_never") }}
+    {% else %}
+    <span class="font-mono">{{ dashboard_status.last_handshake_at }}</span>
+    {% endif %}
+  </p>
+
+  {% if !dashboard_status.last_error.is_empty() %}
+  <p class="text-xs text-red-600 dark:text-red-400" data-testid="dashboard-last-error">
+    {{ lang.t("settings.dashboard.status_last_error") }}
+    <span class="font-mono">{{ dashboard_status.last_error }}</span>
+  </p>
+  {% endif %}
+
+  <button type="submit" form="dashboard-reconnect-form" data-testid="dashboard-reconnect"
+          class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
+    {{ lang.t("settings.dashboard.reconnect") }}
+  </button>
+  {% endif %}
+</div>
