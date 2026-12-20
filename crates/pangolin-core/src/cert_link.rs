@@ -220,7 +220,13 @@ enum Priority {
 
 /// Pick the cert that best covers `domain`. Returns the cert's
 /// `domain` (the cert row's primary key), or `None` if no cert covers.
-fn find_best_cert_for(conn: &Connection, domain: &str) -> crate::Result<Option<String>> {
+///
+/// The same rule the link cache is built from, exposed so the
+/// certificate pipeline can ask "which certificate covers this name?"
+/// without rebuilding the cache (issue #371: the cluster node needs
+/// the certificate's primary domain to ask the dashboard for a permit
+/// on it).
+pub fn find_best_cert_for(conn: &Connection, domain: &str) -> crate::Result<Option<String>> {
     let issued = CertStatus::Issued.as_str();
     let mut stmt = conn.prepare("SELECT domain, sans FROM certs WHERE status = ?1")?;
     let rows = stmt.query_map(params![issued], |r| {

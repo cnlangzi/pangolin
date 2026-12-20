@@ -41,6 +41,10 @@ pub struct CertRow {
     /// the inline detail row. Empty when there's no failure to
     /// classify.
     pub error_class_label: &'static str,
+    /// Where the blob came from (issue #371): `acme` (the gateway
+    /// signed it), `manual` (the operator's own file) or `central`
+    /// (the dashboard handed it down to a cluster node).
+    pub source: String,
 }
 
 impl CertRow {
@@ -80,6 +84,7 @@ impl CertRow {
             last_error: cert.last_error.clone(),
             next_retry_rel,
             error_class_label,
+            source: cert.source.clone(),
         }
     }
 }

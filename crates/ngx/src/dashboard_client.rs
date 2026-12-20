@@ -187,6 +187,12 @@ struct ChannelConfig {
     access_token: String,
     /// The dashboard's API base address.
     dash_api: String,
+    /// Whether the node runs in the **cluster** mode (issue #371).
+    ///
+    /// A standalone node does not dial the dashboard at all: it has no
+    /// fleet to share its certificates with, and "connected to the
+    /// dashboard" is what makes a node a cluster node.
+    is_cluster: bool,
 }
 
 /// Why a result could not be reported.
@@ -226,9 +232,9 @@ enum Wait {
 /// An endpoint of the dash API: the URL to call and the request target
 /// the canonical string has to cover.
 #[derive(Debug, Clone)]
-struct Endpoint {
-    url: reqwest::Url,
-    target: String,
+pub(crate) struct Endpoint {
+    pub(crate) url: reqwest::Url,
+    pub(crate) target: String,
 }
 
 /// Build the endpoint `name` of the dash API at `base`.
@@ -236,7 +242,7 @@ struct Endpoint {
 /// The base is normalised to end with a slash, so a base without one
 /// still resolves to `{base}/{name}` instead of replacing its last
 /// segment.
-fn endpoint(base: &str, name: &str) -> anyhow::Result<Endpoint> {
+pub(crate) fn endpoint(base: &str, name: &str) -> anyhow::Result<Endpoint> {
     let base = format!("{}/", base.trim_end_matches('/'));
     let url = reqwest::Url::parse(&base)?.join(name)?;
     let target = match url.query() {
@@ -434,6 +440,21 @@ impl DashboardClient {
                     continue;
                 }
             };
+            if !config.is_cluster {
+                // The **standalone** mode (issue #371): the node does
+                // not dial the dashboard at all — not even with
+                // credentials in the row. It issues its certificates
+                // itself and has nobody to share them with.
+                self.publish_offline(None);
+                active = Some(config);
+                // Same here: the operator's first save must reach the
+                // channel at once, not after the idle poll — the mode
+                // may have just been switched.
+                if !self.sleep_until_signal(IDLE_POLL_INTERVAL, &shutdown).await {
+                    break;
+                }
+                continue;
+            }
             if config.node_key.trim().is_empty() && config.access_token.trim().is_empty() {
                 // Neither an access token nor a node key: the node has
                 // nothing to dial with and nothing to enrol itself
@@ -604,8 +625,9 @@ impl DashboardClient {
         let dash_api = row.effective_dash_api().to_string();
         let node_key = row.node_key.trim().to_string();
         let access_token = row.access_token.trim().to_string();
+        let is_cluster = row.is_cluster;
 
-        let node_key = if node_key.is_empty() && !access_token.is_empty() {
+        let node_key = if node_key.is_empty() && !access_token.is_empty() && is_cluster {
             // The channel needs a key and there is none: make one and
             // persist it. The write runs on the blocking pool too —
             // it is synchronous SQLite work.
@@ -635,6 +657,7 @@ impl DashboardClient {
             node_key,
             access_token,
             dash_api,
+            is_cluster,
         }))
     }
 

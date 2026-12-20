@@ -89,6 +89,81 @@ struct MockState {
     hold_connect: AtomicBool,
     /// Whether the subscriptions were closed by the test.
     closed: AtomicBool,
+    /// The permit requests the node made: the certificate identifier
+    /// and the answer the dashboard gave (issue #371).
+    permits: Mutex<Vec<(String, bool)>>,
+    /// Whether a permit request is granted, and the reason a refusal
+    /// carries.
+    permit_granted: Mutex<Permit>,
+    /// The certificates the node published: domain → blob.
+    published_certs: Mutex<Vec<(String, String)>>,
+    /// The challenges the node published: token → key authorization.
+    published_challenges: Mutex<HashMap<String, String>>,
+    /// The identifiers the dashboard holds a permit for, and the node
+    /// that holds it (issue #371, R6).
+    ///
+    /// The dashboard grants **one** permit per identifier: the second
+    /// applicant is refused with `held_by_other` until the holder
+    /// publishes its certificate — the issuance's result releases the
+    /// identifier, the same way the permit's expiry does.
+    held: Mutex<HashMap<String, String>>,
+}
+
+/// How the mock dashboard answers a permit request (issue #371).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Permit {
+    /// The permit is granted.
+    Granted,
+    /// The permit is refused: another node holds it.
+    HeldByOther,
+    /// The permit is refused: another node holds it, and this is
+    /// which one.
+    HeldByOtherWithHolder(String),
+    /// The permit is refused: the central store already covers the name.
+    Covered,
+    /// The permit is refused: the node may not sign the name.
+    NotIssuer,
+}
+
+impl Permit {
+    /// The same refusal, but naming the node that holds the permit.
+    fn with_holder(self, holder: &str) -> Self {
+        match self {
+            Self::HeldByOther => Self::HeldByOtherWithHolder(holder.to_string()),
+            other => other,
+        }
+    }
+
+    /// The answer the mock sends for a permit request.
+    fn answer(&self, domain: &str) -> serde_json::Value {
+        match self {
+            Self::Granted => serde_json::json!({
+                "granted": true,
+                "permit_id": format!("permit-{domain}"),
+                "expires_at": "2026-12-20T12:30:00Z",
+            }),
+            Self::HeldByOther => serde_json::json!({
+                "granted": false,
+                "reason": "held_by_other",
+                "holder": "gw-02",
+                "retry_after_secs": 60,
+            }),
+            Self::HeldByOtherWithHolder(holder) => serde_json::json!({
+                "granted": false,
+                "reason": "held_by_other",
+                "holder": holder,
+                "retry_after_secs": 60,
+            }),
+            Self::Covered => serde_json::json!({
+                "granted": false,
+                "reason": "covered",
+            }),
+            Self::NotIssuer => serde_json::json!({
+                "granted": false,
+                "reason": "not_issuer",
+            }),
+        }
+    }
 }
 
 impl MockState {
@@ -151,6 +226,11 @@ impl MockDashboard {
             hold_refusal: AtomicBool::new(false),
             hold_connect: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            permits: Mutex::new(Vec::new()),
+            permit_granted: Mutex::new(Permit::Granted),
+            published_certs: Mutex::new(Vec::new()),
+            published_challenges: Mutex::new(HashMap::new()),
+            held: Mutex::new(HashMap::new()),
         });
 
         let accept_state = state.clone();
@@ -297,6 +377,39 @@ impl MockDashboard {
         self.state.hold_refusal.store(hold, Ordering::SeqCst);
     }
 
+    /// How the dashboard answers a permit request (issue #371).
+    pub async fn set_permit(&self, permit: Permit) {
+        *self.state.permit_granted.lock().await = permit;
+    }
+
+    /// The permit requests the node made: the identifier and whether
+    /// the dashboard granted it.
+    pub async fn permits(&self) -> Vec<(String, bool)> {
+        self.state.permits.lock().await.clone()
+    }
+
+    /// The certificates the node published.
+    pub async fn published_certs(&self) -> Vec<(String, String)> {
+        self.state.published_certs.lock().await.clone()
+    }
+
+    /// The challenges the node published.
+    pub async fn published_challenges(&self) -> HashMap<String, String> {
+        self.state.published_challenges.lock().await.clone()
+    }
+
+    /// Publish a challenge the node will pull (issue #371).
+    ///
+    /// The peer node holds no copy of the issuer's challenge file, so
+    /// the dashboard keeps it for the peer.
+    pub async fn publish_challenge(&self, token: &str, key_authorization: &str) {
+        self.state
+            .published_challenges
+            .lock()
+            .await
+            .insert(token.to_string(), key_authorization.to_string());
+    }
+
     /// Accept a connect request and then say **nothing** (issue #368).
     ///
     /// The TCP connection is accepted and the request is read — but
@@ -311,11 +424,28 @@ impl MockDashboard {
 /// One HTTP request of the mock dashboard.
 async fn handle(state: Arc<MockState>, req: hyper::Request<Incoming>) -> hyper::Response<MockBody> {
     let path = req.uri().path().to_string();
+    log::debug!("mock dashboard: a request for {path}");
     if path.ends_with("/connect") {
         return connect(state, req).await;
     }
     if path.ends_with("/result") {
         return result(state, req).await;
+    }
+    // The certificate extension (issue #371). The order matters: the
+    // challenge of one token is a path of its own, and the collection
+    // of the challenges shares the prefix.
+    if path.ends_with("/certs/permits") {
+        return permits(state, req).await;
+    }
+    if path.ends_with("/certs/challenges") {
+        return publish_challenge(state, req).await;
+    }
+    if let Some(index) = path.rfind("/certs/challenges/") {
+        let token = &path[index + "/certs/challenges/".len()..];
+        return pull_challenge(&state, token).await;
+    }
+    if path.ends_with("/certs") {
+        return publish_cert(state, req).await;
     }
     hyper::Response::builder()
         .status(404)
@@ -558,6 +688,161 @@ async fn authenticate(
     }
     state.remember(&nonce, now).await;
     Ok(())
+}
+
+/// `POST /certs/permits` — the node asks for a permit to issue a
+/// certificate (issue #371).
+///
+/// The answer is the configured one; the request is recorded so the
+/// test can see **which** identifier the node asked for.
+async fn permits(
+    state: Arc<MockState>,
+    req: hyper::Request<Incoming>,
+) -> hyper::Response<MockBody> {
+    let body = req
+        .into_body()
+        .collect()
+        .await
+        .map(|b| b.to_bytes().to_vec())
+        .unwrap_or_default();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let domain = parsed
+        .get("domain")
+        .and_then(|d| d.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let permit = state.permit_granted.lock().await.clone();
+    // The dashboard grants **one** permit per identifier (issue #371,
+    // R6): a second applicant is refused until the holder publishes
+    // its certificate.
+    let holder = state.held.lock().await.get(&domain).cloned();
+    let (permit, granted) = match (&permit, holder) {
+        (Permit::Granted, None) => {
+            state
+                .held
+                .lock()
+                .await
+                .insert(domain.clone(), "gw-01".to_string());
+            (permit.clone(), true)
+        }
+        (Permit::Granted, Some(holder)) => (Permit::HeldByOther.with_holder(&holder), false),
+        _ => (permit.clone(), false),
+    };
+    state.permits.lock().await.push((domain.clone(), granted));
+
+    let answer = permit.answer(&domain);
+    hyper::Response::builder()
+        .status(200)
+        .header("content-type", "application/json")
+        .body(BoxBody::new(Full::new(Bytes::from(
+            serde_json::to_vec(&answer).expect("the answer is JSON"),
+        ))))
+        .expect("the answer response builds")
+}
+
+/// `POST /certs` — the node publishes a signed certificate (issue #371).
+async fn publish_cert(
+    state: Arc<MockState>,
+    req: hyper::Request<Incoming>,
+) -> hyper::Response<MockBody> {
+    let body = req
+        .into_body()
+        .collect()
+        .await
+        .map(|b| b.to_bytes().to_vec())
+        .unwrap_or_default();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let domain = parsed
+        .get("domain")
+        .and_then(|d| d.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let blob = parsed
+        .get("blob")
+        .and_then(|b| b.as_str())
+        .unwrap_or_default()
+        .to_string();
+    state
+        .published_certs
+        .lock()
+        .await
+        .push((domain.clone(), blob));
+    // The issuance's result releases the identifier: the next
+    // applicant may take over (issue #371).
+    state.held.lock().await.remove(&domain);
+
+    hyper::Response::builder()
+        .status(200)
+        .header("content-type", "application/json")
+        .body(BoxBody::new(Full::new(Bytes::from_static(b"{}"))))
+        .expect("the answer response builds")
+}
+
+/// `POST /certs/challenges` — the node publishes an http-01 challenge
+/// it is answering (issue #371).
+async fn publish_challenge(
+    state: Arc<MockState>,
+    req: hyper::Request<Incoming>,
+) -> hyper::Response<MockBody> {
+    let body = req
+        .into_body()
+        .collect()
+        .await
+        .map(|b| b.to_bytes().to_vec())
+        .unwrap_or_default();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let token = parsed
+        .get("token")
+        .and_then(|t| t.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let key_authorization = parsed
+        .get("key_authorization")
+        .and_then(|k| k.as_str())
+        .unwrap_or_default()
+        .to_string();
+    state
+        .published_challenges
+        .lock()
+        .await
+        .insert(token, key_authorization);
+
+    hyper::Response::builder()
+        .status(200)
+        .header("content-type", "application/json")
+        .body(BoxBody::new(Full::new(Bytes::from_static(b"{}"))))
+        .expect("the answer response builds")
+}
+
+/// `GET /certs/challenges/{token}` — the node pulls a challenge the
+/// issuer published (issue #371).
+async fn pull_challenge(state: &Arc<MockState>, token: &str) -> hyper::Response<MockBody> {
+    let token = urlencoding::decode(token).unwrap_or_default().into_owned();
+    let answer = state.published_challenges.lock().await.get(&token).cloned();
+    match answer {
+        Some(key_authorization) => {
+            let body = serde_json::json!({
+                "token": token,
+                "key_authorization": key_authorization,
+            });
+            hyper::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(BoxBody::new(Full::new(Bytes::from(
+                    serde_json::to_vec(&body).expect("the answer is JSON"),
+                ))))
+                .expect("the answer response builds")
+        }
+        None => hyper::Response::builder()
+            .status(404)
+            .body(BoxBody::new(Full::new(Bytes::from_static(
+                b"no such challenge",
+            ))))
+            .expect("the 404 response builds"),
+    }
 }
 
 /// The error envelope of a refusal.

@@ -2614,6 +2614,7 @@ dependencies = [
  "libc",
  "log",
  "ngx",
+ "openssl",
  "pangolin-core",
  "pangolin-tun",
  "quinn",
@@ -2636,6 +2637,7 @@ dependencies = [
  "tokio-util",
  "toml 1.2.2+spec-1.1.0",
  "tun",
+ "urlencoding",
 ]
 
 [[package]]

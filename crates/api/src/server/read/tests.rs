@@ -20,6 +20,7 @@ const LIST_ENDPOINTS: &[&str] = &[
     "/api/v1/site_rate_limit_bots",
     "/api/v1/site_providers",
     "/api/v1/site_origin_allow",
+    "/api/v1/certs",
 ];
 
 /// A gateway behind the router, on a temporary database.
@@ -45,6 +46,13 @@ impl TestServer {
         let json = serde_json::from_slice(&response.body).unwrap_or(serde_json::Value::Null);
         (response.status, json)
     }
+
+    /// Call the router and keep the answer's bytes.
+    async fn call_raw(&self, method: &str, path: &str) -> (u16, Vec<u8>) {
+        let request = ApiRequest::new(method, path, Vec::new());
+        let response = crate::server::route(&self.state, request).await;
+        (response.status, response.body)
+    }
 }
 
 /// Start a gateway behind the router.
@@ -58,13 +66,19 @@ async fn start_api() -> TestServer {
     config.log.bot.dir = dir.path().join("logs/bots");
     config.log.bot.cache_dir = dir.path().join("logs/bots/cache");
     config.log.referer.dir = dir.path().join("logs/referers");
+    // The certificate directory points into the tempdir: the default
+    // one is relative ("./certs"), and a test must not write into the
+    // repository.
+    let cert_manager = CertManager::new(
+        dir.path().join("certs"),
+        None,
+        "https://acme-v02.api.letsencrypt.org/directory".to_string(),
+        14,
+        6,
+        "ecdsa".to_string(),
+    );
     let app = Arc::new(
-        App::new(
-            db_path.to_str().expect("utf8"),
-            config,
-            CertManager::default(),
-        )
-        .expect("App::new"),
+        App::new(db_path.to_str().expect("utf8"), config, cert_manager).expect("App::new"),
     );
     let state = ApiState::new(app.clone(), dashboard_key());
     TestServer {
@@ -169,6 +183,32 @@ async fn seed_all(app: &App, name: &str, n: u8) {
         pangolin_core::db::upsert_site_provider(db, &site_name, &SiteProviderOverride::default())?;
 
         pangolin_core::db::replace_site_origin_allow(db, &site_name, &[cidr])?;
+
+        // One certificate per seeded site, so the certificate list has
+        // an entry too (issue #371).
+        let domain = format!("{site_name}.test");
+        pangolin_core::db::upsert_cert(
+            db,
+            &pangolin_core::types::Cert {
+                domain: domain.clone(),
+                cert_file: format!("/certs/{domain}"),
+                key_file: format!("/certs/{domain}"),
+                expires_at: Some(now),
+                created_at: now,
+                sans: vec![domain.clone()],
+                source: "acme".into(),
+                acme_dns_provider: None,
+                acme_account_id: None,
+                issued_at: now.timestamp(),
+                status: pangolin_core::types::CertStatus::Issued,
+                started_at: None,
+                last_error: None,
+                next_retry_at: None,
+                error_class: None,
+                attempt_count: 0,
+                order_url: None,
+            },
+        )?;
         Ok(())
     })
     .await
@@ -440,5 +480,150 @@ async fn the_paging_is_not_a_new_capability() {
     assert!(
         !capabilities.iter().any(|c| c == "paging"),
         "{capabilities:?}"
+    );
+}
+
+// ── The certificates (issue #371) ─────────────────────────────────────────
+
+/// A certificate row with a blob on disk.
+///
+/// The blob is the file the view's digest and size describe, so the
+/// test writes a real one.
+async fn seed_cert(app: &App, domain: &str, source: &str) {
+    let cert_dir = app.cert_manager.cert_dir.clone();
+    let path = cert_dir.join(domain);
+    let blob = format!("the blob of {domain}");
+    tokio::fs::create_dir_all(&cert_dir)
+        .await
+        .expect("the cert dir");
+    tokio::fs::write(&path, blob.as_bytes())
+        .await
+        .expect("the blob");
+
+    let domain = domain.to_string();
+    let path = path.to_string_lossy().into_owned();
+    let source = source.to_string();
+    app.with_db_res(move |db| {
+        let now = chrono::Utc::now();
+        pangolin_core::db::upsert_cert(
+            db,
+            &pangolin_core::types::Cert {
+                domain: domain.clone(),
+                cert_file: path.clone(),
+                key_file: path,
+                expires_at: Some(now),
+                created_at: now,
+                sans: vec![domain.clone()],
+                source: source.clone(),
+                acme_dns_provider: None,
+                acme_account_id: None,
+                issued_at: 1_700_000_000,
+                status: pangolin_core::types::CertStatus::Issued,
+                started_at: None,
+                last_error: None,
+                next_retry_at: None,
+                error_class: None,
+                attempt_count: 0,
+                order_url: None,
+            },
+        )?;
+        Ok(())
+    })
+    .await
+    .expect("the certificate row is written");
+}
+
+/// The list carries the certificates the node holds.
+#[tokio::test]
+async fn the_certificate_list_carries_the_nodes_certificates() {
+    let server = start_api().await;
+    seed_cert(&server.app, "example.com", "central").await;
+
+    let (status, json) = server.call("GET", "/api/v1/certs").await;
+    assert_eq!(status, 200, "{json}");
+    let items = entries("/api/v1/certs", &json);
+    assert_eq!(items.len(), 1, "{json}");
+    assert_eq!(items[0]["domain"], "example.com");
+    assert_eq!(items[0]["source"], "central");
+    assert_eq!(items[0]["status"], "issued");
+    assert_eq!(
+        items[0]["size"].as_u64(),
+        Some(("the blob of example.com").len() as u64),
+        "{json}"
+    );
+    assert!(
+        !items[0]["sha256"].as_str().unwrap_or_default().is_empty(),
+        "the digest must be there: {json}"
+    );
+}
+
+/// One certificate answers with its own view.
+#[tokio::test]
+async fn one_certificate_answers_with_its_view() {
+    let server = start_api().await;
+    seed_cert(&server.app, "example.com", "central").await;
+
+    let (status, json) = server.call("GET", "/api/v1/certs/example.com").await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["domain"], "example.com");
+    assert_eq!(json["source"], "central");
+}
+
+/// A certificate the node does not hold is a `404`.
+#[tokio::test]
+async fn a_certificate_the_node_does_not_hold_is_a_not_found() {
+    let server = start_api().await;
+
+    let (status, json) = server.call("GET", "/api/v1/certs/example.com").await;
+    assert_eq!(status, 404, "{json}");
+    assert_eq!(json["error"]["code"], "cert_not_found", "{json}");
+
+    let (status, json) = server.call("GET", "/api/v1/certs/example.com/blob").await;
+    assert_eq!(status, 404, "{json}");
+    assert_eq!(json["error"]["code"], "cert_not_found", "{json}");
+}
+
+/// The blob is the material, byte for byte.
+#[tokio::test]
+async fn the_blob_is_the_material_byte_for_byte() {
+    let server = start_api().await;
+    seed_cert(&server.app, "example.com", "central").await;
+
+    let (status, body) = server
+        .call_raw("GET", "/api/v1/certs/example.com/blob")
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "the blob of example.com",
+        "the blob must be returned unchanged"
+    );
+}
+
+/// A wildcard in the path is percent-decoded before the lookup.
+#[tokio::test]
+async fn a_wildcard_in_the_path_is_decoded() {
+    let server = start_api().await;
+    seed_cert(&server.app, "*.example.com", "central").await;
+
+    let (status, json) = server.call("GET", "/api/v1/certs/%2A.example.com").await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["domain"], "*.example.com");
+}
+
+/// The instance view reports the node's runtime mode (issue #371).
+#[tokio::test]
+async fn the_instance_reports_the_runtime_mode() {
+    let server = start_api().await;
+
+    let (status, json) = server.call("GET", "/api/v1/instance").await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["is_cluster"].as_bool(), Some(false), "{json}");
+    assert!(
+        json["capabilities"]
+            .as_array()
+            .expect("the capabilities")
+            .contains(&serde_json::Value::String("certs".to_string())),
+        "the API must offer the certificates: {json}"
     );
 }

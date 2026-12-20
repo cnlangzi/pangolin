@@ -284,6 +284,16 @@ async fn dispatch(ctx: Ctx<'_>) -> ApiResponse {
         // ── The provider registry ──────────────────────────────────
         ("GET", ["providers"]) => read::get_providers(&ctx).await,
 
+        // ── The certificates (issue #371) ──────────────────────────
+        // The node has **no** inbound management port: these five
+        // endpoints are the targets of the command frames the
+        // dashboard pushes down the subscription.
+        ("GET", ["certs"]) => read::list_certs(&ctx).await,
+        ("GET", ["certs", domain]) => read::get_cert(&ctx, domain).await,
+        ("GET", ["certs", domain, "blob"]) => read::get_cert_blob(&ctx, domain).await,
+        ("PUT", ["certs", domain]) => write::put_cert(&ctx, domain).await,
+        ("DELETE", ["certs", domain]) => write::delete_cert(&ctx, domain).await,
+
         // ── The raw logs ───────────────────────────────────────────
         ("GET", ["logs", "bot", "dates"]) => read::bot_log_dates(&ctx).await,
         ("GET", ["logs", "bot", "raw"]) => read::bot_log_raw(&ctx).await,
@@ -319,4 +329,5 @@ pub const CAPABILITIES: &[&str] = &[
     "providers",
     "logs",
     "reload",
+    "certs",
 ];

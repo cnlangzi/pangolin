@@ -125,7 +125,7 @@ be one of several SANs of the same certificate.
 | `expires_at` | TEXT | When the certificate stops being valid. |
 | `created_at` | TEXT NOT NULL | RFC-3339 UTC creation timestamp. |
 | `sans` | TEXT NOT NULL DEFAULT `'[]'` | JSON array of the certificate's subject alternative names. |
-| `source` | TEXT NOT NULL DEFAULT `'manual'` | `acme` when the gateway issued it, `manual` when the operator uploaded it. |
+| `source` | TEXT NOT NULL DEFAULT `'manual'` | Where the blob came from: `acme` when the gateway issued it, `manual` when the operator uploaded it, `central` when the dashboard handed it down to a cluster node (issue #371). The column is an unconstrained TEXT — the third value needed no migration. |
 | `acme_dns_provider` | TEXT | The DNS provider the order used, when it used one. |
 | `acme_account_id` | TEXT | The ACME account URL or id the order belongs to. |
 | `issued_at` | INTEGER NOT NULL DEFAULT 0 | Unix timestamp (seconds) of the issuance. |
@@ -329,6 +329,7 @@ dashboard's API base address.
 | `node_key` | TEXT NOT NULL | The node's own key on the channel, **in cleartext**. The gateway generates it (32 bytes, base64url without padding) when the column is empty and keeps it; the dashboard only records it. It travels in the `Authorization` header of every request. The operator does not type one — the operator may only **rotate** it (issue #368). Empty means "the node has no key yet" — the settings page fills it on the operator's first save, and the channel fills it as a fallback if the row was written by hand. |
 | `access_token` | TEXT NOT NULL | The organisation's **enrolment** token, issued by the dashboard. The node presents it on the connect request; the dashboard registers the node key it finds in the `Authorization` header. An already-enrolled node does not depend on it any more. Empty means "not configured". |
 | `dash_api` | TEXT NOT NULL | The dashboard's API base address the node dials out to. Empty means "use the built-in default" (`https://dash.kynocdn.com/api/v1/`). |
+| `is_cluster` | INTEGER NOT NULL DEFAULT 0 | The node's **runtime mode** (issue #371): `0` is the standalone mode — the node issues its certificates itself and never dials the dashboard — and `1` is a cluster node: it dials the dashboard, asks for a permit before every issuance and shares the result with the fleet. Any non-zero value is read as `true`. The mode is not a configuration key: the operator changes it on the `/settings` page. |
 | `updated_at` | TEXT NOT NULL | RFC-3339 UTC timestamp of the last write. |
 
 The id this node is known by is **not** stored: since issue #364 it is
@@ -345,13 +346,20 @@ Both credentials are **credentials**: they are stored as they are
 because the node has to present them. The node key travels in the
 `Authorization` header of every request, the access token on the
 connect request — inside the TLS session, so a database backup carries
-live credentials. The settings page therefore shows them in cleartext
-and serves itself with `Cache-Control: no-store`.
+live credentials. The settings page therefore shows them **masked**
+(the operator can reveal them with a button) and serves itself with
+`Cache-Control: no-store`.
 
 The **column order** follows the append-only migrations: `V20` drops
-`token` and appends `node_key` and `access_token`, so the physical order
-is `id, dash_api, updated_at, node_key, access_token`. The order carries
-no meaning.
+`token` and appends `node_key` and `access_token`, and `V21` appends
+`is_cluster`, so the physical order is `id, dash_api, updated_at,
+node_key, access_token, is_cluster`. The order carries no meaning.
+
+`V21` **derives** the mode from the facts the row already carried: a
+row with a node key or an access token was dialling the dashboard
+before the migration, so it becomes a cluster node; a row without any
+credential never dialled, so it stays standalone. The upgrade changes
+no node's behaviour.
 
 The old shared token — the secret both sides used under the v3 channel —
 is **not** carried over: `V20` drops it. The dashboard does not know it

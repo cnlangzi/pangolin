@@ -25,7 +25,7 @@ path, and **none** of its failures may take the gateway down
 | Word | Meaning |
 |---|---|
 | **channel** | The node's outbound subscription, driven by `DashboardClient` in `crates/ngx/src/dashboard_client.rs`. |
-| **effective settings** | The triple the channel dials with: `(node_key, access_token, dash_api)`. `dash_api` is empty → the built-in default (`pangolin_core::db::DEFAULT_DASH_API`). |
+| **effective settings** | The settings the channel dials with: `(node_key, access_token, dash_api, is_cluster)`. `dash_api` is empty → the built-in default (`pangolin_core::db::DEFAULT_DASH_API`). A **standalone** node (`is_cluster = 0`) does not dial at all — see [`cert-central.md`](cert-central.md). |
 | **node key** | The node's own identity on the channel: the bearer credential of every request. 32 random bytes → base64url without padding (43 characters). |
 | **access token** | The organisation's enrolment token, issued by the dashboard. It rides on the connect request only. |
 | **handshake** | The dashboard's answer to the connect request: the signature over the canonical string, the echo of the node's nonce, and a timestamp. All three must pass. |
@@ -34,14 +34,16 @@ path, and **none** of its failures may take the gateway down
 ## The node key belongs to the gateway
 
 The node key is the node's **identity** on the channel. The gateway
-generates it, keeps it and shows it to the operator; the operator
-may **rotate** it, and may not type one.
+generates it, keeps it and shows it to the operator — **masked**, with
+a button that reveals it (issue #371); the operator may **rotate** it,
+and may replace it in the settings page.
 
 There are exactly two ways the column changes:
 
 | | when | how |
 |---|---|---|
 | **filled** | the column is empty | the gateway generates a key and writes it — **conditionally**, so a key that is already there is never overwritten |
+| **replaced** | the operator types one (issue #371) | the settings page writes it; an empty field **clears** it and the channel generates the next one when it dials |
 | **rotated** | the operator asks for it | a new key is generated and written over the old one |
 
 The write that fills the column is conditional (`store_node_key_if_absent`)
@@ -49,12 +51,13 @@ because two writers may reach it at once — the admin UI and the
 channel's own fallback — and neither may decide the node's identity
 over the other.
 
-The operator may not type a key, for one reason: a key of their own
-would be an identity the dashboard has never seen, and a node that
-loses its key without an access token cannot enrol itself again. A
-rotation has the same constraint — **it needs a usable access
-token**, or the dashboard would refuse the new key and the node would
-be locked out of its own channel with no way back. "Usable" means the
+The operator may **replace** the key in the settings page, but the
+replacement has to be one the dashboard accepts: a key of their own is
+an identity the dashboard has never seen, and a node that loses its key
+without an access token cannot enrol itself again. A rotation has the
+same constraint — **it needs a usable access token**, or the dashboard
+would refuse the new key and the node would be locked out of its own
+channel with no way back. "Usable" means the
 token can travel in a request header: the channel refuses to dial
 with one that cannot, and a row edited by hand may hold one. The
 settings page refuses the rotation in that case and says why.

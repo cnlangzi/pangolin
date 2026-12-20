@@ -22,6 +22,7 @@ pub mod bot_log;
 pub mod bot_stats;
 pub mod cache;
 pub mod cert_link;
+pub mod cert_provider;
 pub mod cidr;
 pub mod client_ip;
 pub mod config;
@@ -65,6 +66,7 @@ pub use bot_log::{BotLogBuffer, BotLogEntry, BotLogWriter, MAX_BOT_LOG_BUFFER};
 pub use bot_stats::{BotStats, BotStatsRow, BotStatsSummary};
 pub use cache::{CacheAdmin, CacheStats};
 pub use cert_link::CertLinkCache;
+pub use cert_provider::{CertError, CertInstall, CertProvider, CertView, EnsureOutcome};
 pub use cidr::CidrSet;
 pub use config::{
     BotLogConfig, Config, LogConfig, PidConfig, RefererLogConfig, ReloadConfig, TrafficConfig,

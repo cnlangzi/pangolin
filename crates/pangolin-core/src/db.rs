@@ -1654,6 +1654,19 @@ pub struct ApiConfigRow {
     /// The dashboard's API base address. Empty means "use the
     /// built-in default".
     pub dash_api: String,
+    /// Whether this node is a **cluster** node (issue #371).
+    ///
+    /// `false` is the **standalone** mode: the node does not dial the
+    /// dashboard at all and issues its certificates locally.
+    /// `true` is the **cluster** mode: the node dials the dashboard,
+    /// asks for a permit before every issuance and shares the result
+    /// with the rest of the fleet.
+    ///
+    /// The column is an `INTEGER NOT NULL DEFAULT 0` and is read as a
+    /// boolean: any non-zero value is `true`. Two states are one bit
+    /// — a `mode` enum would put a value check in the storage layer
+    /// for no gain.
+    pub is_cluster: bool,
     pub updated_at: String,
 }
 
@@ -1678,7 +1691,7 @@ impl ApiConfigRow {
 /// key nor an access token and does not dial at all.
 pub fn get_api_config(conn: &Connection) -> rusqlite::Result<Option<ApiConfigRow>> {
     conn.query_row(
-        "SELECT id, node_key, access_token, dash_api, updated_at
+        "SELECT id, node_key, access_token, dash_api, is_cluster, updated_at
          FROM api_config WHERE id = 1",
         [],
         |row| {
@@ -1686,12 +1699,16 @@ pub fn get_api_config(conn: &Connection) -> rusqlite::Result<Option<ApiConfigRow
             let node_key: String = row.get(1)?;
             let access_token: String = row.get(2)?;
             let dash_api: String = row.get(3)?;
-            let updated_at: String = row.get(4)?;
+            // The column is an integer flag: any non-zero value means
+            // "cluster" (issue #371).
+            let is_cluster: i64 = row.get(4)?;
+            let updated_at: String = row.get(5)?;
             Ok(ApiConfigRow {
                 id,
                 node_key,
                 access_token,
                 dash_api,
+                is_cluster: is_cluster != 0,
                 updated_at,
             })
         },
@@ -1706,14 +1723,21 @@ pub fn get_api_config(conn: &Connection) -> rusqlite::Result<Option<ApiConfigRow
 /// "the one row".
 pub fn upsert_api_config(conn: &Connection, row: &ApiConfigRow) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO api_config (id, node_key, access_token, dash_api, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4)
+        "INSERT INTO api_config (id, node_key, access_token, dash_api, is_cluster, updated_at)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET
             node_key = excluded.node_key,
             access_token = excluded.access_token,
             dash_api = excluded.dash_api,
+            is_cluster = excluded.is_cluster,
             updated_at = excluded.updated_at",
-        params![row.node_key, row.access_token, row.dash_api, row.updated_at,],
+        params![
+            row.node_key,
+            row.access_token,
+            row.dash_api,
+            row.is_cluster as i64,
+            row.updated_at,
+        ],
     )?;
     Ok(())
 }
@@ -1735,6 +1759,9 @@ pub fn ensure_api_config(conn: &Connection) -> rusqlite::Result<ApiConfigRow> {
         node_key: String::new(),
         access_token: String::new(),
         dash_api: String::new(),
+        // A fresh node is a standalone node: it dials nobody and
+        // issues its certificates locally (issue #371).
+        is_cluster: false,
         updated_at: Utc::now().to_rfc3339(),
     };
     upsert_api_config(conn, &row)?;
@@ -1750,20 +1777,22 @@ pub fn ensure_api_config(conn: &Connection) -> rusqlite::Result<ApiConfigRow> {
 /// writes the same row in between — a node key the channel generated
 /// a moment ago is not blanked by a form that never mentioned it.
 ///
-/// The three columns do not read the same way, and the difference is
-/// the caller's:
+/// The columns do not read the same way, and the difference is the
+/// caller's:
 ///
-/// * the **node key** — `None` keeps it. The key is the node's
-///   identity on the channel, and clearing it would enrol a second
-///   node under the same hostname;
+/// * the **node key** — `None` keeps it, `Some("")` clears it
+///   (issue #371: a credential field means what it says);
 /// * the **access token** — `None` keeps it, `Some("")` clears it;
 /// * the **dash API** — `None` keeps it, `Some("")` puts the built-in
-///   default back in force.
+///   default back in force;
+/// * the **runtime mode** — `None` keeps it, `Some(bool)` writes it
+///   (issue #371).
 pub fn update_api_settings(
     conn: &Connection,
     node_key: Option<&str>,
     access_token: Option<&str>,
     dash_api: Option<&str>,
+    is_cluster: Option<bool>,
 ) -> rusqlite::Result<()> {
     // The values are owned here so the parameter list can borrow them:
     // the statement is built at run time, because every column is
@@ -1771,6 +1800,9 @@ pub fn update_api_settings(
     let node_key = node_key.map(str::to_string);
     let access_token = access_token.map(str::to_string);
     let dash_api = dash_api.map(str::to_string);
+    // The mode is stored as an integer flag; the value is owned here
+    // so the parameter list can borrow it.
+    let is_cluster = is_cluster.map(|value| value as i64);
     let updated_at = Utc::now().to_rfc3339();
 
     let mut sets: Vec<&str> = Vec::new();
@@ -1785,6 +1817,10 @@ pub fn update_api_settings(
     }
     if let Some(value) = dash_api.as_ref() {
         sets.push("dash_api = ?");
+        values.push(value);
+    }
+    if let Some(value) = is_cluster.as_ref() {
+        sets.push("is_cluster = ?");
         values.push(value);
     }
     if sets.is_empty() {

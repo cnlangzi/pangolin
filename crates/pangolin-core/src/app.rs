@@ -17,6 +17,7 @@ use crate::bot::{BotIdentity, verify_bot};
 use crate::bot_log::{BotLogBuffer, BotLogEntry, BotLogWriter};
 use crate::bot_stats::BotStats;
 use crate::cache::CacheAdmin;
+use crate::cert_provider::CertProvider;
 use crate::dashboard::DashboardStatus;
 use crate::index::TunnelClassification;
 use crate::log_broadcast::LogBroadcast;
@@ -432,6 +433,19 @@ pub struct App {
     /// admin-only unit tests), in which case the retry endpoint returns
     /// a 503 with a clear message.
     pub cert_retrier: RwLock<Option<Arc<dyn CertRetrier>>>,
+    /// The certificate provider of this node (issue #371).
+    ///
+    /// One implementation per runtime mode: the standalone node issues
+    /// its certificates itself, the cluster node asks the dashboard
+    /// for a permit first. The renewal loop, the proxy's challenge
+    /// answering and the API's certificate endpoints all go through
+    /// this slot, so they do not have to know which mode the node runs
+    /// in.
+    ///
+    /// Wired by `ngx::main` once the ACME state is built; `None` in
+    /// process modes that do not run the ACME service (e.g. the
+    /// admin-only unit tests).
+    pub cert_provider: RwLock<Option<Arc<dyn CertProvider>>>,
     /// Bridge from the admin UI to the edge cache (issue #260).
     ///
     /// Wired by `ngx::main` once the cache runtime exists; `None` when
@@ -925,6 +939,7 @@ impl App {
             events: Arc::new(EventBuffer::new()),
             dns_change_notify: Arc::new(tokio::sync::Notify::new()),
             cert_retrier: RwLock::new(None),
+            cert_provider: RwLock::new(None),
             cache_admin: parking_lot::RwLock::new(None),
             access_log_tx,
             access_log_recent: Arc::new(AccessLogBuffer::new(access_log_recent_capacity)),
@@ -1096,6 +1111,24 @@ impl App {
     /// fake during one process lifetime).
     pub async fn set_cert_retrier(&self, retrier: Arc<dyn CertRetrier>) {
         *self.cert_retrier.write().await = Some(retrier);
+    }
+
+    /// Install the [`CertProvider`] of this node (issue #371).
+    ///
+    /// Called from `ngx::main` once the ACME state is built: the
+    /// provider is the mode-specific face of the certificate pipeline,
+    /// and the renewal loop, the proxy and the API all go through it.
+    /// Idempotent — re-installing replaces the prior provider.
+    pub async fn set_cert_provider(&self, provider: Arc<dyn CertProvider>) {
+        *self.cert_provider.write().await = Some(provider);
+    }
+
+    /// The certificate provider of this node, if one is installed.
+    ///
+    /// The read is a **clone** of the handle, so the caller never holds
+    /// the lock across an `.await`.
+    pub async fn cert_provider(&self) -> Option<Arc<dyn CertProvider>> {
+        self.cert_provider.read().await.clone()
     }
 
     /// Install the [`CacheAdmin`] bridge once the edge cache is built.

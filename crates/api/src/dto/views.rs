@@ -151,6 +151,11 @@ pub struct InstanceView {
     /// address the dashboard has to know is the one the node dials —
     /// not the address the dashboard happens to be reachable on.
     pub dash_api: String,
+    /// Whether this node runs in the **cluster** mode (issue #371).
+    ///
+    /// A cluster node dials the dashboard and shares its certificates
+    /// with the rest of the fleet; a standalone node does neither.
+    pub is_cluster: bool,
     /// The tunnel nodes registered with this gateway.
     pub tunnel_nodes: Vec<TunnelNodeView>,
     /// The capabilities this API offers.

@@ -74,6 +74,7 @@ async fn start_api() -> ApiServer {
                 node_key: "the-test-node-key".into(),
                 access_token: "the-test-access-token".into(),
                 dash_api: "https://dash.example.com/api/v1/".into(),
+                is_cluster: true,
                 updated_at: chrono::Utc::now().to_rfc3339(),
             },
         )

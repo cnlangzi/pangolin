@@ -111,6 +111,8 @@ fn running_on() -> ChannelConfig {
         node_key: "the-node-key".into(),
         access_token: "the-access-token".into(),
         dash_api: "https://dash.example.com/".into(),
+        // The channel only runs on a cluster node (issue #371).
+        is_cluster: true,
     }
 }
 
@@ -128,6 +130,9 @@ async fn seed(app: &Arc<App>, dash_api: &str) {
                 node_key: "the-node-key".into(),
                 access_token: "the-access-token".into(),
                 dash_api: dash_api.clone(),
+                // The node dials the dashboard, so it is a cluster node
+                // (issue #371).
+                is_cluster: true,
                 updated_at: chrono::Utc::now().to_rfc3339(),
             },
         )
@@ -147,7 +152,13 @@ async fn the_wait_ends_at_once_when_the_settings_change() {
 
     // The operator points the node somewhere else.
     app.with_db_res(|db| {
-        pangolin_core::db::update_api_settings(db, None, None, Some("https://other.example.com/"))
+        pangolin_core::db::update_api_settings(
+            db,
+            None,
+            None,
+            Some("https://other.example.com/"),
+            None,
+        )
     })
     .await
     .expect("the operator saves the new address");

@@ -40,7 +40,9 @@ mod backend_resolver;
 mod badbots_feed;
 mod cache;
 mod cert_cache;
+mod cert_provider;
 mod check;
+mod dashboard_cert;
 mod dashboard_client;
 mod dns;
 mod http_client;
@@ -396,6 +398,32 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
         // clone is just two `Arc::increment`s, not a duplicate state.
         let acme_for_service = acme_state.clone();
         acme_state.install_on(&app).await;
+
+        // The certificate provider of the node's runtime mode (issue
+        // #371). It dispatches on the mode, so the operator can switch
+        // the node between the standalone and the cluster mode while
+        // the process runs.
+        let dashboard_cert = Arc::new(
+            crate::dashboard_cert::DashboardCert::new(app.clone())
+                .map_err(|e| anyhow::anyhow!("the dashboard client could not be built: {e}"))?,
+        );
+        let cert_provider = crate::cert_provider::NodeCertProvider::new(
+            app.clone(),
+            acme_state.clone(),
+            dashboard_cert.clone(),
+        );
+        app.set_cert_provider(cert_provider).await;
+        // The cluster node publishes the http-01 challenges it answers,
+        // so a peer that the validator reaches can pull the answer
+        // from the dashboard.
+        acme_state
+            .set_challenge_publisher(Arc::new(
+                crate::cert_provider::ChallengePublisherHandle::new(
+                    app.clone(),
+                    dashboard_cert.clone(),
+                ),
+            ))
+            .await;
 
         // Reconcile `cert_dir` with the `certs` table. Disk is the
         // source of truth: every parseable cert blob is upserted into
