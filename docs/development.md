@@ -57,6 +57,24 @@ build-css ──┬─> build-ngx ──┬─> start-ngx
   the host does not need the CLI to produce a Docker artefact. See
   `build/docker/dist.dockerfile`.
 
+### The mtime of the stylesheet
+
+`rust-embed` snapshots `assets/` at **compile** time, and cargo
+tracks the embedded files through the admin crate's dep-info — by
+mtime. So `build-css` restores the mtime of `assets/app.css` when
+Tailwind produced byte-identical CSS.
+
+Rewriting the file with unchanged content would mark the admin crate
+dirty, and every `make start-ngx` would recompile `admin` and relink
+`ngx` for nothing — minutes of CPU on a four-core host. The content
+is never stale this way; only the timestamp would be.
+
+A stylesheet that really changed is written as usual, with a new
+mtime, and `build-ngx` touches `crates/admin/src/assets.rs` so that
+cargo re-embeds it. The touch is still needed for the one case cargo
+cannot see: an `app.css` that did not exist when the admin crate was
+compiled last is not in its dep-info.
+
 ### The offline caveat
 
 `build-css` depends on `download-ui-tools`, which fetches the
@@ -152,7 +170,9 @@ snapshotted into the binary by `rust-embed`
 - `make build-css` runs `bin/tailwindcss --minify` to produce the same
   `assets/app.css` that the Docker `builder` stage would produce — the
   same command, the same CLI version, the same output. The output is
-  gitignored; it is regenerated every time the Makefile target runs.
+  gitignored; it is regenerated every time the Makefile target runs —
+  but see [the mtime of the stylesheet](#the-mtime-of-the-stylesheet)
+  for what "regenerated" means for the build.
 - `make build-ui` (and `make dev-ui`) is the **dev convenience**
   target: unminified Tailwind output so the local binary serves
   readable CSS for hand-tuning. It is **not** a substitute for
