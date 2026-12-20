@@ -494,11 +494,25 @@ async fn settings_page_renders_the_dashboard_card() {
             "{field} input missing"
         );
     }
-    // The node key is not a field any more: the gateway generates it
-    // and the operator may only rotate it (issue #368).
+    // The node key is a **masked** credential field (issue #371): the
+    // operator has to be able to read the node's identity, and to
+    // replace it when the dashboard does not know it any more.
     assert!(
-        !body.contains(r#"name="dashboard_node_key""#),
-        "the node key must not be a form field"
+        body.contains(r#"name="dashboard_node_key""#),
+        "the node key must be a form field"
+    );
+    assert!(
+        body.contains(r#"type="password" name="dashboard_node_key""#),
+        "the node key field must be masked"
+    );
+    assert!(
+        body.contains(r#"type="password" name="dashboard_access_token""#),
+        "the access token field must be masked"
+    );
+    // The runtime mode is a field of its own (issue #371).
+    assert!(
+        body.contains(r#"name="dashboard_is_cluster""#),
+        "the runtime mode must be a form field"
     );
     // The node id is shown — it is how the dashboard knows the node,
     // and it is the machine's hostname.
@@ -679,14 +693,17 @@ async fn the_dashboard_panel_shows_the_generated_node_key() {
         .select(&selector)
         .next()
         .expect("the node key is on the page");
-    assert!(
-        element.value().name() != "input",
-        "the node key must not be a form field: {element:?}"
+    // The node key is a **masked** field (issue #371): the field
+    // carries the true value — the mask is a display concern only.
+    assert_eq!(
+        element.value().attr("type"),
+        Some("password"),
+        "the node key field must be masked: {element:?}"
     );
     assert_eq!(
-        element.text().collect::<String>().trim(),
-        node_key,
-        "the panel must show the generated node key"
+        element.value().attr("value"),
+        Some(node_key.as_str()),
+        "the panel must carry the generated node key"
     );
 }
 
@@ -870,8 +887,9 @@ async fn settings_post_dashboard_saves_the_row_and_shows_the_credentials_back() 
         "the dash API must be stored"
     );
 
-    // And the page renders them back in cleartext — on the tab that
-    // shows them.
+    // And the page renders them back — **masked**, on the tab that
+    // shows them. The mask is a display concern: the field carries the
+    // true value and submits the true value (issue #371).
     let body = client
         .get("/settings?tab=dashboard")
         .await
@@ -886,9 +904,14 @@ async fn settings_post_dashboard_saves_the_row_and_shows_the_credentials_back() 
         .next()
         .expect("the node key is on the page");
     assert_eq!(
-        element.text().collect::<String>().trim(),
-        node_key,
-        "the node key must be rendered in cleartext"
+        element.value().attr("type"),
+        Some("password"),
+        "the node key field must be masked: {element:?}"
+    );
+    assert_eq!(
+        element.value().attr("value"),
+        Some(node_key.as_str()),
+        "the node key field must carry the true value"
     );
     let selector = Selector::parse("#dashboard-access-token").expect("the selector");
     let field = doc

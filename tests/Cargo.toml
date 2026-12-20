@@ -38,6 +38,12 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "json", "cookies"] }
 tempfile = "3"
+# The mock dashboard decodes the challenge token of the pull (issue #371).
+urlencoding = "2"
+# The certificate extension's tests need a real certificate: the node
+# parses the blob with openssl, so a PEM-looking string would not fail
+# when the parsing contract changes (issue #371).
+openssl = "0.10"
 http-body-util = "0.1"
 bytes = "1"
 httpdate = "1"
