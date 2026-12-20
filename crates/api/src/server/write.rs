@@ -1197,6 +1197,108 @@ pub async fn put_badbots_config(ctx: &Ctx<'_>) -> ApiResponse {
     ApiResponse::json_of(200, &view)
 }
 
+// ── The certificates (issue #371) ───────────────────────────────────────
+
+/// The body of `PUT /api/v1/certs/{domain}`.
+///
+/// The body carries the **blob** and nothing else: the SAN list, the
+/// expiry and the issuance time are parsed from the leaf certificate
+/// by the node, so a dashboard cannot talk the node into believing
+/// something the material does not say.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CertInstallDto {
+    /// The private key PEM followed by the certificate chain.
+    blob: String,
+}
+
+/// Whether this node runs in the cluster mode.
+///
+/// The mode decides whether a certificate may be handed down at all: a
+/// standalone node issues its certificates itself and refuses a
+/// certificate the dashboard pushes (issue #371).
+async fn is_cluster(ctx: &Ctx<'_>) -> bool {
+    ctx.state
+        .app
+        .with_db_or(|db| pangolin_core::db::get_api_config(db).unwrap_or(None))
+        .await
+        .is_some_and(|row| row.is_cluster)
+}
+
+/// `PUT /api/v1/certs/{domain}` — install (or overwrite) a certificate.
+///
+/// The installation **overwrites** the certificate the node holds: one
+/// fleet, one certificate. The node validates the material first — the
+/// private key has to belong to the leaf certificate, the leaf's SANs
+/// have to cover the identifier, and the certificate must not be
+/// expired. A material that fails the check changes nothing on the
+/// node.
+pub async fn put_cert(ctx: &Ctx<'_>, domain: &str) -> ApiResponse {
+    // A standalone node issues its own certificates: it has no fleet
+    // to share them with, and a pushed certificate would silently
+    // replace a local one.
+    if !is_cluster(ctx).await {
+        return ApiResponse::error(&ApiError::conflict(
+            "cert_mode_local",
+            "this node runs in the standalone mode and does not accept certificates \
+             from the dashboard",
+        ));
+    }
+
+    let dto: CertInstallDto = match ctx.json_body() {
+        Ok(d) => d,
+        Err(e) => return ApiResponse::error(&e),
+    };
+
+    let Some(provider) = ctx.state.app.cert_provider().await else {
+        return ApiResponse::error(&ApiError::internal(
+            "this node has no certificate provider installed",
+        ));
+    };
+
+    let request = pangolin_core::CertInstall {
+        domain: domain.to_string(),
+        blob: dto.blob,
+    };
+    match provider.install_cert(&request).await {
+        Ok(view) => ApiResponse::json_of(200, &view),
+        Err(pangolin_core::CertError::Invalid(message)) => {
+            ApiResponse::error(&ApiError::unprocessable("cert_invalid", message, None))
+        }
+        Err(pangolin_core::CertError::WrongMode(message)) => {
+            ApiResponse::error(&ApiError::conflict("cert_mode_local", message))
+        }
+        Err(pangolin_core::CertError::Storage(message)) => ApiResponse::error(&ApiError::internal(
+            format!("the certificate could not be stored: {message}"),
+        )),
+    }
+}
+
+/// `DELETE /api/v1/certs/{domain}` — withdraw a certificate.
+///
+/// Idempotent: withdrawing a certificate the node does not hold is not
+/// an error — the dashboard must not have to know whether the node got
+/// the first message.
+pub async fn delete_cert(ctx: &Ctx<'_>, domain: &str) -> ApiResponse {
+    let Some(provider) = ctx.state.app.cert_provider().await else {
+        return ApiResponse::error(&ApiError::internal(
+            "this node has no certificate provider installed",
+        ));
+    };
+    match provider.remove_cert(domain).await {
+        Ok(()) => ApiResponse::json_of(
+            200,
+            &serde_json::json!({
+                "status": "ok",
+                "domain": domain,
+            }),
+        ),
+        Err(e) => ApiResponse::error(&ApiError::internal(format!(
+            "the certificate could not be withdrawn: {e}"
+        ))),
+    }
+}
+
 // ── The reload ──────────────────────────────────────────────────────────
 
 /// `POST /api/v1/reload` — re-read every index from the database.
@@ -1210,3 +1312,6 @@ pub async fn reload(ctx: &Ctx<'_>) -> ApiResponse {
         }),
     )
 }
+
+#[cfg(test)]
+mod tests;

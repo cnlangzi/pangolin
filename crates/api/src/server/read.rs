@@ -27,12 +27,12 @@ pub async fn instance(ctx: &Ctx<'_>) -> ApiResponse {
         .await;
     // The node dials the dashboard, so the address the dashboard has
     // to reach is the one the node dials **out** to — the dash API.
-    let dash_api = match runtime {
+    let (dash_api, is_cluster) = match runtime {
         Some(row) => {
             // The effective address is read before the row is moved.
-            row.effective_dash_api().to_string()
+            (row.effective_dash_api().to_string(), row.is_cluster)
         }
-        None => pangolin_core::db::DEFAULT_DASH_API.to_string(),
+        None => (pangolin_core::db::DEFAULT_DASH_API.to_string(), false),
     };
     let tunnel_nodes = ctx
         .state
@@ -57,10 +57,100 @@ pub async fn instance(ctx: &Ctx<'_>) -> ApiResponse {
         uptime_seconds: ctx.state.app.ratelimit_snapshot().uptime_secs,
         dashboard_key_fingerprint: ctx.state.dashboard_key.fingerprint(),
         dash_api,
+        // The node's runtime mode (issue #371): a cluster node shares
+        // its certificates with the fleet through the dashboard.
+        is_cluster,
         tunnel_nodes,
         capabilities: super::CAPABILITIES.to_vec(),
     };
     ApiResponse::json_of(200, &view)
+}
+
+// ── The certificates (issue #371) ───────────────────────────────────────
+
+/// The blob of a stored certificate, read from disk.
+///
+/// `None` when the file is gone: the row survives a missing file (an
+/// operator may have removed it by hand), and the view then carries
+/// no digest and no size.
+pub async fn read_blob(cert: &pangolin_core::types::Cert) -> Option<Vec<u8>> {
+    if cert.cert_file.is_empty() {
+        return None;
+    }
+    tokio::fs::read(&cert.cert_file).await.ok()
+}
+
+/// The view of one stored certificate.
+///
+/// The digest and the size describe the blob the node actually holds,
+/// so the dashboard can tell whether the copy in its central store is
+/// behind the one on the node.
+pub async fn cert_view(cert: &pangolin_core::types::Cert) -> pangolin_core::CertView {
+    let blob = read_blob(cert).await;
+    pangolin_core::CertView::of(cert, blob.as_deref())
+}
+
+/// `GET /api/v1/certs` — the certificates this node holds.
+pub async fn list_certs(ctx: &Ctx<'_>) -> ApiResponse {
+    let page = match Page::from_ctx(ctx) {
+        Ok(page) => page,
+        Err(err) => return ApiResponse::error(&err),
+    };
+    let certs = ctx
+        .state
+        .app
+        .with_db_or(|db| pangolin_core::db::list_certs(db).unwrap_or_default())
+        .await;
+    // The views are built before the page is cut: the page carries
+    // whole entries, digest and size included.
+    let mut views = Vec::with_capacity(certs.len());
+    for cert in &certs {
+        views.push(cert_view(cert).await);
+    }
+    let items = page.slice(&views);
+    ApiResponse::json_of(200, &items)
+}
+
+/// `GET /api/v1/certs/{domain}` — one certificate.
+pub async fn get_cert(ctx: &Ctx<'_>, domain: &str) -> ApiResponse {
+    let key = domain.to_string();
+    let found = ctx
+        .state
+        .app
+        .with_db_or(move |db| pangolin_core::db::get_cert(db, &key).unwrap_or(None))
+        .await;
+    match found {
+        Some(cert) => {
+            let view = cert_view(&cert).await;
+            ApiResponse::json_of(200, &view)
+        }
+        None => ApiResponse::error(&cert_not_found(domain)),
+    }
+}
+
+/// `GET /api/v1/certs/{domain}/blob` — the certificate's material.
+///
+/// The blob is the private key PEM followed by the certificate chain —
+/// byte for byte what the node serves from.
+pub async fn get_cert_blob(ctx: &Ctx<'_>, domain: &str) -> ApiResponse {
+    let key = domain.to_string();
+    let found = ctx
+        .state
+        .app
+        .with_db_or(move |db| pangolin_core::db::get_cert(db, &key).unwrap_or(None))
+        .await;
+    let Some(cert) = found else {
+        return ApiResponse::error(&cert_not_found(domain));
+    };
+    match read_blob(&cert).await {
+        Some(bytes) => ApiResponse::text(200, bytes),
+        None => ApiResponse::error(&cert_not_found(domain)),
+    }
+}
+
+/// The 404 of a certificate the node does not hold.
+pub fn cert_not_found(domain: &str) -> ApiError {
+    ApiError::not_found("cert_not_found", format!("no certificate for '{domain}'"))
 }
 
 /// `GET /api/v1/sites`
