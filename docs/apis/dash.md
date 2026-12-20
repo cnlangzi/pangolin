@@ -50,6 +50,7 @@ lives in its own document: [admin.md](admin.md).
 - [The error envelope](#the-error-envelope)
 - [The endpoints](#the-endpoints)
 - [The resources](#the-resources)
+- [The certificate extension](#the-certificate-extension)
 - [The write semantics](#the-write-semantics)
 - [The logs](#the-logs)
 - [The limits](#the-limits)
@@ -385,6 +386,9 @@ it.
 | `GET` | `/api/v1/system_config` | `SystemConfig` | — |
 | `GET` | `/api/v1/badbots_config` | `BadbotsSettingsView` | — |
 | `GET` | `/api/v1/providers` | `ProvidersView` | — |
+| `GET` | `/api/v1/certs` | `CertView[]` | yes |
+| `GET` | `/api/v1/certs/{domain}` | `CertView` | — |
+| `GET` | `/api/v1/certs/{domain}/blob` | the blob, `text/plain` | — |
 
 ### Writes
 
@@ -412,6 +416,8 @@ it.
 | `PUT` | `/api/v1/site_origin_allow/{site}` | **replace** |
 | `PUT` | `/api/v1/system_config` | full replace (issue #273) |
 | `PUT` | `/api/v1/badbots_config` | full replace (issue #273) |
+| `PUT` | `/api/v1/certs/{domain}` | install (overwrite) a certificate |
+| `DELETE` | `/api/v1/certs/{domain}` | idempotent |
 | `POST` | `/api/v1/reload` | — |
 
 Every write reloads the in-memory indexes, so the next proxied
@@ -755,6 +761,7 @@ does not even know about.
   "uptime_seconds": 3600,
   "dashboard_key_fingerprint": "…",
   "dash_api": "https://dash.kynocdn.com/api/v1/",
+  "is_cluster": true,
   "tunnel_nodes": [
     { "name": "office", "online": true, "last_seen_at": "2026-01-01T00:00:00Z" }
   ],
@@ -786,6 +793,13 @@ It replaced the old `dashboard` object: the node no longer learns the
 dashboard's address from an inbound call, and the dashboard does not
 need one — the node comes to it.
 
+`is_cluster` is the node's **runtime mode** (issue #371). `false` is
+the standalone mode: the node issues its certificates itself and never
+dials the dashboard. `true` is the cluster mode: the node dials the
+dashboard, asks it for a permit before every issuance and shares the
+result with the fleet. The mode is not a configuration key — the
+operator changes it on the node's settings page.
+
 ### `ProvidersView`
 
 ```json
@@ -806,6 +820,179 @@ need one — the node comes to it.
   "total_guard_rejections": 0
 }
 ```
+
+## The certificate extension
+
+A node in the **cluster mode** shares its certificates with the fleet:
+it asks the dashboard for a **permit** before it issues, publishes the
+result to the dashboard's central store, and installs the certificates
+the dashboard hands down (issue #371). The node's side of it is in
+[`../design/cert-central.md`](../design/cert-central.md).
+
+The extension is **part of the protocol**: a dashboard that serves a
+cluster node implements it. The node does not negotiate it — there is
+no capability handshake and no new header — so a dashboard that does
+not implement it simply refuses the endpoints below.
+
+### The direction of the traffic
+
+The node has **no inbound management port**. Everything the dashboard
+wants of the node travels down the existing subscription as a command
+frame, and the node executes it with its own `/api/v1/` routes. The
+node never serves an HTTP request from the dashboard.
+
+| direction | shape |
+| --- | --- |
+| dashboard → node | a command frame: `PUT /api/v1/certs/{domain}` |
+| node → dashboard | an HTTP request the node makes: `POST {dash_api}certs/permits` |
+
+### The node's endpoints (the command frames' targets)
+
+| method | path | semantics |
+| --- | --- | --- |
+| `GET` | `/api/v1/certs` | the certificates this node holds, paged |
+| `GET` | `/api/v1/certs/{domain}` | one certificate's view |
+| `GET` | `/api/v1/certs/{domain}/blob` | the blob, `text/plain` |
+| `PUT` | `/api/v1/certs/{domain}` | install (overwrite) a certificate |
+| `DELETE` | `/api/v1/certs/{domain}` | withdraw a certificate, idempotent |
+
+A wildcard in the path is percent-encoded (`%2A.example.com`); the
+node decodes it before it looks the certificate up.
+
+`GET /api/v1/instance` reports the capability `"certs"` and the
+node's `is_cluster` mode.
+
+### `CertView`
+
+```json
+{
+  "domain": "*.example.com",
+  "sans": ["*.example.com", "example.com"],
+  "status": "issued",
+  "source": "central",
+  "expires_at": "2026-12-20T12:00:00Z",
+  "issued_at": 1795000000,
+  "sha256": "…",
+  "size": 3456
+}
+```
+
+`sha256` is the digest of the blob the node holds and `size` its size
+in bytes — the dashboard compares them to tell whether the copy in its
+central store is behind the one on the node. `sans`, `expires_at` and
+`issued_at` are parsed by the node **out of the leaf certificate**: the
+node does not take an external claim about them on trust.
+
+`source` says where the blob came from: `acme` (the node signed it),
+`manual` (the operator's own file) or `central` (the dashboard handed
+it down). It does **not** decide the renewal.
+
+### Installing a certificate
+
+The body of `PUT /api/v1/certs/{domain}` carries the **blob** and
+nothing else:
+
+```json
+{ "blob": "-----BEGIN PRIVATE KEY-----\n…\n-----END CERTIFICATE-----" }
+```
+
+Everything else — the SAN list, the expiry, the issuance time — is
+parsed out of the leaf certificate by the node.
+
+The node validates the material before it stores anything:
+
+| what | the answer |
+| --- | --- |
+| the blob does not parse | `422 cert_invalid` |
+| the private key does not belong to the leaf | `422 cert_invalid` |
+| the leaf's SANs do not cover the name | `422 cert_invalid` |
+| the certificate is expired | `422 cert_invalid` |
+| the node is in the standalone mode | `409 cert_mode_local` |
+
+A refused material changes **nothing** on the node: no blob, no row,
+no cache invalidation. An accepted one overwrites the certificate the
+node held — one fleet, one certificate — and the answer is the
+certificate's view.
+
+### The dashboard's endpoints (the node calls them)
+
+The node's requests carry the **same credentials** as every other
+request on the channel: the node key as the bearer credential, the
+timestamp and the nonce. There is no new authentication scheme.
+
+| method | path | semantics |
+| --- | --- | --- |
+| `POST` | `{dash_api}certs/permits` | ask for a permit to issue |
+| `POST` | `{dash_api}certs` | publish a signed certificate |
+| `POST` | `{dash_api}certs/challenges` | publish an http-01 challenge |
+| `GET` | `{dash_api}certs/challenges/{token}` | pull a challenge's key authorization |
+
+#### The permit
+
+```http
+POST {dash_api}certs/permits
+{"domain": "*.example.com"}
+
+→ 200 {"granted": true, "permit_id": "p-42", "expires_at": "2026-12-20T12:30:00Z"}
+→ 200 {"granted": false, "reason": "held_by_other", "holder": "gw-02", "retry_after_secs": 60}
+```
+
+| reason | what it means |
+| --- | --- |
+| `held_by_other` | another node holds the permit for this identifier |
+| `covered` | the central store already has a certificate that covers the name |
+| `not_issuer` | the node has no `domains` row for the name — it cannot sign it |
+
+The identifier is the certificate's **primary domain** — the
+certificate that covers the name, not the name itself. Two nodes that
+serve the same name therefore ask for the same identifier, and the
+dashboard hands out one permit. A node that does not hold the
+certificate's own `domains` row cannot sign it: its request is
+refused with `not_issuer`, and the node that does hold the row renews
+the certificate.
+
+The permit's TTL is the dashboard's decision (an hour is a sensible
+default). It exists so that an issuer that dies mid-flight does not
+lock the identifier for ever — when it expires, the next applicant
+takes over.
+
+A refused permit is **not** an error: the node records it, shows it in
+its activity feed and waits for its next renewal tick.
+
+#### The published certificate
+
+```http
+POST {dash_api}certs
+{"domain": "*.example.com", "blob": "<the private key PEM followed by the chain>"}
+```
+
+The dashboard stores the blob, compares its digest with the copies the
+nodes hold and hands it down to the nodes that serve the name.
+
+#### The challenges
+
+```http
+POST {dash_api}certs/challenges
+{"domain": "example.com", "token": "…", "key_authorization": "…"}
+
+GET {dash_api}certs/challenges/{token}
+→ 200 {"token": "…", "key_authorization": "…"}
+```
+
+An http-01 challenge has to be answered by whichever node the ACME
+validator reaches. The issuer writes the challenge file **and**
+publishes the challenge; a peer that has no copy of the file pulls the
+answer from the dashboard. The node looks at its **own** file first —
+a hit costs no round trip and has no race.
+
+### The new error codes
+
+| code | HTTP | what it means |
+| --- | --- | --- |
+| `cert_not_found` | 404 | the node does not hold this certificate |
+| `cert_invalid` | 422 | the material is not usable |
+| `cert_mode_local` | 409 | the node is in the standalone mode and refuses a pushed certificate |
+| `cert_mode_cluster` | 409 | the node is in the cluster mode and refuses a hand-uploaded certificate — the refusal is the admin UI's own upload form (`POST /certs/new`), not an `/api/v1/` endpoint |
 
 ## The write semantics
 
@@ -984,39 +1171,52 @@ The channel's settings live in the `api_config` table, not in
 | `node_key` | The node's own key, **in cleartext**. Empty means "the node has no key yet". |
 | `access_token` | The organisation's enrolment token, **in cleartext**. Empty means "not configured". |
 | `dash_api` | The dashboard's API base address. Empty means "the built-in default". |
+| `is_cluster` | The node's runtime mode: `0` is standalone, `1` is a cluster node (issue #371). |
 | `updated_at` | RFC-3339 timestamp of the last change. |
 
 The id this node is known by is **not** a column: since issue #364 it
 is the machine's hostname, read at runtime.
 
-The operator sets the access token and the dash API on the node's
-`/settings` page (the "Dashboard" tab). The page also shows the node
-id and the node key **in cleartext** — the operator has to be able to
-read the node's identity and the token the dashboard handed them. The
-page is served with `Cache-Control: no-store`. The card also shows the
-state of the connection (`Connecting`, `Online` or `Offline`, the last
-handshake and the last error), and it refreshes that state on its own.
+The operator sets the runtime mode, the access token and the dash API
+on the node's `/settings` page (the "Dashboard" tab). The page also
+shows the node id and the two credentials — **masked**: the operator
+has to be able to read the node's identity and the token the
+dashboard handed them, but they must not sit on the screen for
+anybody else. The mask is a display concern: the field carries the
+true value and submits the true value. The page is served with
+`Cache-Control: no-store`. The card also shows the state of the
+connection (`Connecting`, `Online` or `Offline`, the last handshake
+and the last error), and it refreshes that state on its own.
 
-The access token's field behaves like this:
+Both credential fields behave like this (issue #371):
 
 | field | empty field | absent field |
 | --- | --- | --- |
+| the node key | **clears** the stored key | keeps it |
 | the access token | **clears** the stored token | keeps it |
 
-**The node key's entropy is the node's own business — and so is the
-decision about it.** The gateway generates the key the first time the
-channel needs it — 32 bytes of cryptographic randomness, base64url
-without padding — and keeps it. The operator does not type one: the
-key is the node's **identity** on the channel, and a key of their own
-would be an identity the dashboard has never seen. The operator may
-**rotate** it instead, and a rotation needs an access token: the
-dashboard enrols the new key with it, and without one the node would
-be locked out of its own channel with no way back.
+A field that carries a value replaces what is stored. The rule is the
+same for both credentials: what the form says is what is stored.
 
-The node key column is filled **once** — when it is empty — and only
-a rotation changes it afterwards. A save of the settings never
-overwrites it: silently replacing the identity would make the
-dashboard see a stranger.
+**The node key's entropy is the node's own business.** The gateway
+generates the key the first time the channel needs it — 32 bytes of
+cryptographic randomness, base64url without padding — and keeps it.
+The operator may **replace** it in the settings page, and the panel
+carries a **rotate** button for the common case. A rotation needs an
+access token: the dashboard enrols the new key with it, and without
+one the node would be locked out of its own channel with no way back.
+
+A node key that is **cleared** is not filled in again behind the
+operator's back: the channel generates the next one when it dials, and
+it enrols itself with the access token under the same hostname — so
+the dashboard sees a new node identity.
+
+**The runtime mode decides whether the node dials at all.** A
+standalone node (`is_cluster = 0`) never dials the dashboard, not even
+with credentials in its row: it issues its certificates itself and has
+no fleet to share them with. A cluster node (`is_cluster = 1`) dials
+and needs an access token — it is the enrolment credential, and a node
+without one cannot register itself.
 
 The lifecycle of the key — and of the channel itself — is in
 [`../design/dashboard-channel.md`](../design/dashboard-channel.md).
@@ -1030,9 +1230,10 @@ they travel in request headers — so a database dump carries live
 credentials.
 
 There is **no switch**: the API is always on. The channel dials when
-there is an access token **or** a node key; a node with neither simply
-does not dial the dashboard, and the gateway serves the traffic as
-usual.
+the node is a **cluster** node and there is an access token **or** a
+node key; a node with neither simply does not dial the dashboard, and
+the gateway serves the traffic as usual. A **standalone** node never
+dials, whatever its row carries.
 
 ## The versions
 
@@ -1217,6 +1418,13 @@ downgrade path: the column is gone, and the previous release selects
 it — a rollback has to restore the database from a backup.
 
 #### Additive changes that did not move the version
+
+The certificate extension (issue #371) is additive: five endpoints
+(`/api/v1/certs…`), one capability (`"certs"`) and one field
+(`InstanceView.is_cluster`) on the node's side; four endpoints on the
+dashboard's side. The canonical string, the signature and the
+handshake did not move — the new endpoints are ordinary requests on
+the ordinary channel.
 
 **`TunView` gained four keys (issue #285).** `last_error`,
 `last_error_kind`, `last_error_at` and `last_error_transport` are
