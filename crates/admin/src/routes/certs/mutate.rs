@@ -8,7 +8,7 @@ use http_body_util::Full;
 
 use crate::{App, redirect_response};
 
-use super::pages::render_create_page_with_error;
+use super::pages::{render_create_page_with_error, render_create_page_with_error_status};
 use crate::i18n::Lang;
 use crate::routes::helpers::parse_form;
 
@@ -20,6 +20,25 @@ pub async fn handle_create(
     csrf: &str,
     lang: Lang,
 ) -> http::Result<Resp> {
+    // The **cluster** mode manages the certificates centrally: the
+    // dashboard hands them down and the node installs them. A manual
+    // upload would replace a certificate the whole fleet shares with
+    // one only this node knows — so it is refused (issue #371, R11).
+    let is_cluster = app
+        .with_db_or(|db| pangolin_core::db::get_api_config(db).unwrap_or(None))
+        .await
+        .is_some_and(|row| row.is_cluster);
+    if is_cluster {
+        // `409`: the node's state refuses the upload — the certificate
+        // is managed by the dashboard, not by the operator.
+        return render_create_page_with_error_status(
+            &lang.t("certs.error.cluster_mode"),
+            csrf,
+            lang,
+            409,
+        );
+    }
+
     let params = parse_form(body);
     let domain = params.get("domain").cloned().unwrap_or_default();
     let cert_file = params.get("cert_file").cloned().unwrap_or_default();
@@ -222,3 +241,6 @@ pub async fn handle_retry(
     }
     Ok(redirect_response("/certs"))
 }
+
+#[cfg(test)]
+mod tests;

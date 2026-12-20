@@ -460,19 +460,23 @@
             {% endif %}
           </div>
 
-          {# The node key: the gateway generates it and the operator may
-             only rotate it (issue #368).  It is shown as text — a
-             field would invite the operator to type a key the channel
-             would not accept. #}
+          {# The node key: the node's own identity on the channel. It
+             is a **credential field** (issue #371) — masked, and
+             clickable to reveal — so the operator can read it without
+             leaving it on the screen for anyone else. #}
           <div>
-            <div class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">{{ lang.t("settings.dashboard.node_key") }}</div>
-            {% if active_tab == "dashboard" && dashboard.has_node_key %}
-            <code id="dashboard-node-key" data-testid="dashboard-node-key" class="block w-full max-w-xl rounded-lg px-3 py-2 text-sm font-mono border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 break-all">{{ dashboard.node_key }}</code>
-            {% else if active_tab == "dashboard" %}
-            <p class="text-xs text-slate-500 dark:text-slate-400" data-testid="dashboard-node-key-empty">{{ lang.t("settings.dashboard.node_key_missing") }}</p>
-            {% endif %}
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-node-key">{{ lang.t("settings.dashboard.node_key") }}</label>
+            <div class="flex items-center gap-2 max-w-xl">
+              <input type="password" name="dashboard_node_key" id="dashboard-node-key" value="{% if active_tab == "dashboard" %}{{ dashboard.node_key }}{% endif %}"
+                autocomplete="off" spellcheck="false" data-maskable
+                class="flex-1 border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+              <button type="button" data-mask-toggle="dashboard-node-key" data-testid="dashboard-node-key-reveal"
+                      class="shrink-0 inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
+                {{ lang.t("settings.dashboard.reveal") }}
+              </button>
+            </div>
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              {{ lang.t("settings.dashboard.node_key_auto") }}
+              {{ lang.t("settings.dashboard.node_key_hint_1") }} {{ lang.t("settings.dashboard.node_key_hint_2") }}
             </p>
             <div class="mt-2 flex flex-wrap items-center gap-3">
               <button type="submit" form="dashboard-rotate-form" data-testid="dashboard-rotate"
@@ -492,12 +496,41 @@
 
           <div>
             <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-access-token">{{ lang.t("settings.dashboard.access_token") }}</label>
-            <input type="text" name="dashboard_access_token" id="dashboard-access-token" value="{% if active_tab == "dashboard" %}{{ dashboard.access_token }}{% endif %}"
-              autocomplete="off" spellcheck="false"
-              class="w-full max-w-xl border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+            <div class="flex items-center gap-2 max-w-xl">
+              <input type="password" name="dashboard_access_token" id="dashboard-access-token" value="{% if active_tab == "dashboard" %}{{ dashboard.access_token }}{% endif %}"
+                autocomplete="off" spellcheck="false" data-maskable
+                class="flex-1 border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+              <button type="button" data-mask-toggle="dashboard-access-token" data-testid="dashboard-access-token-reveal"
+                      class="shrink-0 inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
+                {{ lang.t("settings.dashboard.reveal") }}
+              </button>
+            </div>
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
               {{ lang.t("settings.dashboard.access_token_hint_1") }} {{ lang.t("settings.dashboard.access_token_hint_2") }}
             </p>
+          </div>
+
+          {# The runtime mode (issue #371). A checkbox with a hidden
+             companion that carries an **empty** value: the form reader
+             stops at the first occurrence that carries a value, and an
+             empty one does not stop it — so "checked" is the 1 the
+             checkbox submits and "unchecked" is the empty hidden
+             field. #}
+          <div>
+            <label class="flex items-start gap-3 rounded-lg border border-slate-200 dark:border-slate-700 p-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors">
+              <input type="hidden" name="dashboard_is_cluster" value="">
+              <input type="checkbox" name="dashboard_is_cluster" value="1" {% if dashboard.is_cluster %}checked{% endif %}
+                class="mt-1 h-4 w-4 border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
+              <div>
+                <div class="text-sm font-medium text-slate-900 dark:text-slate-100" data-testid="dashboard-mode">{{ lang.t("settings.dashboard.mode") }}</div>
+                <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  {{ lang.t("settings.dashboard.mode_standalone") }} · {{ lang.t("settings.dashboard.mode_cluster") }}
+                </div>
+                <div class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  {{ lang.t("settings.dashboard.mode_hint") }}
+                </div>
+              </div>
+            </label>
           </div>
         </div>
       </div>
@@ -523,6 +556,26 @@
   </section>
 
   {% if active_tab == "dashboard" %}
+  <script>
+    // The credentials are masked (issue #371): the operator has to be
+    // able to read them, but they must not sit on the screen for
+    // anybody else. The masking is a **display** concern — the field
+    // carries the true value and submits the true value.
+    (function() {
+      var i18n = window.__PANGOLIN_I18N || {};
+      var reveal = i18n["settings.dashboard.reveal"] || "Show";
+      var hide = i18n["settings.dashboard.hide"] || "Hide";
+      document.querySelectorAll("[data-mask-toggle]").forEach(function (button) {
+        var input = document.getElementById(button.getAttribute("data-mask-toggle"));
+        if (!input) return;
+        button.addEventListener("click", function () {
+          var hidden = input.type === "password";
+          input.type = hidden ? "text" : "password";
+          button.textContent = hidden ? hide : reveal;
+        });
+      });
+    })();
+  </script>
   <script>
     // The connection status is polled every three seconds. An expired
     // session makes the admin redirect to /login; the browser's XHR

@@ -270,6 +270,8 @@ fn dashboard_view(
                 has_node_key,
                 access_token: row.access_token.clone(),
                 can_rotate,
+                // The node's runtime mode (issue #371).
+                is_cluster: row.is_cluster,
                 notice,
             }
         }
@@ -282,6 +284,7 @@ fn dashboard_view(
             has_node_key: false,
             access_token: String::new(),
             can_rotate: false,
+            is_cluster: false,
             notice,
         },
     }
@@ -296,9 +299,12 @@ fn dashboard_status(
     row: Option<&pangolin_core::db::ApiConfigRow>,
 ) -> DashboardStatusView {
     // Without a credential the node does not dial at all: the block
-    // says so instead of showing a channel that is merely down.
-    let configured = row
-        .is_some_and(|row| !row.node_key.trim().is_empty() || !row.access_token.trim().is_empty());
+    // says so instead of showing a channel that is merely down. A
+    // **standalone** node never dials, whatever it has stored
+    // (issue #371).
+    let configured = row.is_some_and(|row| {
+        row.is_cluster && (!row.node_key.trim().is_empty() || !row.access_token.trim().is_empty())
+    });
     DashboardStatusView {
         state: status.state,
         last_handshake_at: status.last_handshake_at.unwrap_or_default(),
@@ -325,18 +331,46 @@ fn dashboard_status(
 /// that wants a literal plus in a non-browser body has to write
 /// `%2B`, exactly as the content type says.
 fn read_access_token(body: &[u8]) -> Result<Option<String>, ()> {
-    match super::helpers::form_field(
-        body,
-        "dashboard_access_token",
-        /* plus_as_space */ true,
-    ) {
+    read_credential(body, "dashboard_access_token")
+}
+
+/// Read the node key out of the form.
+///
+/// The node key is a **credential field** like the access token
+/// (issue #371): a value replaces it, an empty field clears it, and
+/// an absent field keeps the stored one. The rule is the same, so
+/// the same helper reads both.
+fn read_node_key(body: &[u8]) -> Result<Option<String>, ()> {
+    read_credential(body, "dashboard_node_key")
+}
+
+/// Read one credential field.
+///
+/// `Ok(None)` means "keep the stored value": the field was absent.
+/// `Ok(Some(value))` is the value to write — the empty string
+/// **clears** the stored credential. `Err(())` means the value did
+/// not decode or cannot travel in a request header — the caller
+/// shows the error.
+///
+/// The value is read with the **form encoding's own rule** for `+`: a
+/// `+` in the body is a space, and a literal plus arrives
+/// percent-encoded (`%2B`). That is what a browser sends — the
+/// `application/x-www-form-urlencoded` serializer percent-encodes
+/// everything but the unreserved characters and writes a space as a
+/// `+` — so a credential that carries a plus round-trips byte for
+/// byte, and a credential pasted with a stray space is trimmed
+/// instead of being silently rewritten into a different one. A client
+/// that wants a literal plus in a non-browser body has to write
+/// `%2B`, exactly as the content type says.
+fn read_credential(body: &[u8], key: &str) -> Result<Option<String>, ()> {
+    match super::helpers::form_field(body, key, /* plus_as_space */ true) {
         super::helpers::FormField::Absent => Ok(None),
         super::helpers::FormField::Undecodable => Err(()),
         super::helpers::FormField::Value(value) => {
             let submitted = value.trim();
             if submitted.is_empty() {
-                // An empty field clears the stored token; an absent
-                // field keeps it.
+                // An empty field clears the stored credential; an
+                // absent field keeps it.
                 return Ok(Some(String::new()));
             }
             // The credential travels in an HTTP header on every request,
@@ -350,23 +384,47 @@ fn read_access_token(body: &[u8]) -> Result<Option<String>, ()> {
     }
 }
 
+/// Read the runtime mode out of the form (issue #371).
+///
+/// `Ok(None)` means "keep the stored mode": the field was absent.
+/// `Ok(Some(mode))` is the mode to write.
+///
+/// The control is a checkbox with a **hidden** companion field that
+/// carries an empty value: an unchecked checkbox is not submitted at
+/// all, and the hidden field makes the form carry the field either
+/// way. The form reader stops at the first occurrence that carries a
+/// value — the empty one does not stop it — so "checked" is the `1`
+/// the checkbox submits and "unchecked" is the empty hidden field.
+fn read_cluster_mode(body: &[u8]) -> Result<Option<bool>, ()> {
+    match super::helpers::form_field(body, "dashboard_is_cluster", /* plus_as_space */ true) {
+        super::helpers::FormField::Absent => Ok(None),
+        super::helpers::FormField::Undecodable => Err(()),
+        super::helpers::FormField::Value(value) => {
+            let submitted = value.trim();
+            Ok(Some(matches!(submitted, "1" | "true" | "on")))
+        }
+    }
+}
+
 /// `POST /settings/dashboard` — the dashboard channel's settings.
 ///
-/// The access token is rendered **in cleartext** (issue #364): the
-/// operator has to be able to read the token the dashboard handed
-/// them.
+/// The credentials are rendered **masked** (issue #371): the operator
+/// has to be able to read them, but a shoulder surfer must not read
+/// them off the screen. The masking is a display concern only — the
+/// field carries the true value and submits the true value.
 ///
-/// The access token's field means:
+/// Both credential fields mean the same (issue #371):
 ///
-/// * a value → the token is replaced by it;
-/// * an empty field → the token is **cleared**;
-/// * no field at all → the stored token is kept.
+/// * a value → the credential is replaced by it;
+/// * an empty field → the credential is **cleared**;
+/// * no field at all → the stored credential is kept.
 ///
-/// The **node key is not a field** (issue #368): the gateway
-/// generates it and the operator may only rotate it. A form that
-/// carries a `dashboard_node_key` field is ignored — the key is the
-/// node's identity, and a field nobody should be able to write must
-/// not be able to write one.
+/// The runtime mode (issue #371) is a checkbox: "checked" is the
+/// cluster mode, an empty field is the standalone mode, and a form
+/// that does not mention the field keeps the stored mode. A save that
+/// switches the node into the cluster mode needs an access token that
+/// is in force — without one the node cannot enrol itself and the
+/// save is refused.
 ///
 /// A field the form does not mention is **not written at all** — not
 /// written back with the value this handler read. The channel may
@@ -383,7 +441,7 @@ pub async fn handle_update_dashboard(
     let row = app
         .with_db_or(|db| pangolin_core::db::get_api_config(db).unwrap_or(None))
         .await;
-    if row.is_none() {
+    let Some(row) = row else {
         return render_with_dashboard_error(
             app,
             csrf,
@@ -391,7 +449,7 @@ pub async fn handle_update_dashboard(
             lang,
         )
         .await;
-    }
+    };
 
     // The access token: present-and-empty clears it, present-and-filled
     // replaces it, absent keeps it.
@@ -407,6 +465,53 @@ pub async fn handle_update_dashboard(
             .await;
         }
     };
+
+    // The node key: the same three cases as the access token (issue
+    // #371).
+    let node_key = match read_node_key(body) {
+        Ok(value) => value,
+        Err(()) => {
+            return render_with_dashboard_error(
+                app,
+                csrf,
+                &lang.t("settings.dashboard.bad_token"),
+                lang,
+            )
+            .await;
+        }
+    };
+
+    // The runtime mode: absent keeps the stored mode.
+    let is_cluster = match read_cluster_mode(body) {
+        Ok(value) => value,
+        Err(()) => {
+            return render_with_dashboard_error(
+                app,
+                csrf,
+                &lang.t("settings.dashboard.bad_mode"),
+                lang,
+            )
+            .await;
+        }
+    };
+
+    // The cluster mode needs an access token that is in force after the
+    // save: the token is the enrolment credential, and a node without
+    // one cannot register itself (issue #371, R12).
+    if is_cluster == Some(true) {
+        let effective = access_token
+            .clone()
+            .unwrap_or_else(|| row.access_token.clone());
+        if effective.trim().is_empty() {
+            return render_with_dashboard_error(
+                app,
+                csrf,
+                &lang.t("settings.dashboard.cluster_needs_access_token"),
+                lang,
+            )
+            .await;
+        }
+    }
 
     // The dashboard's API base address. An empty field clears it, so
     // the built-in default is in force again; a form that does not
@@ -437,19 +542,21 @@ pub async fn handle_update_dashboard(
         return render_with_dashboard_error(app, csrf, &message, lang).await;
     }
 
+    // Whether the form mentioned the node key at all — the flag has
+    // to be read before the value is moved into the write.
+    let node_key_absent = node_key.is_none();
     {
-        // Only the columns this form carries are written. The node key
-        // is not one of them: the gateway generates it, and the
-        // operator may only rotate it (issue #368).
+        // Only the columns this form carries are written.
         //
         // The write runs on the blocking pool (issue #254).
         let written = app
             .with_db_res(move |db| {
                 pangolin_core::db::update_api_settings(
                     db,
-                    None,
+                    node_key.as_deref(),
                     access_token.as_deref(),
                     dash_api.as_deref(),
+                    is_cluster,
                 )
             })
             .await;
@@ -469,10 +576,19 @@ pub async fn handle_update_dashboard(
 
     // The node key: the panel has to show one — an operator who
     // cannot read their node's identity cannot tell whether the
-    // dashboard knows it. The write is **conditional**: it only fills
-    // an empty column, so a key that is already there is never
-    // overwritten (issue #368).
-    generate_node_key_if_absent(app).await;
+    // dashboard knows it.
+    //
+    // The write is **conditional**: it only fills an empty column, so
+    // a key that is already there is never overwritten (issue #368).
+    //
+    // It runs only when the form did **not** mention the key at all
+    // (issue #371): a form that carries an empty key field means
+    // "clear it", and a key that is cleared on purpose must not be
+    // filled in again behind the operator's back. The channel
+    // generates the next key itself when it dials.
+    if node_key_absent {
+        generate_node_key_if_absent(app).await;
+    }
 
     // The channel may be in this process: wake it, so the new
     // settings take effect at once instead of after the backoff.
@@ -548,7 +664,9 @@ pub async fn handle_rotate_node_key(
     let key = pangolin_core::credential::generate_node_key();
     // The write runs on the blocking pool (issue #254).
     let written = app
-        .with_db_res(move |db| pangolin_core::db::update_api_settings(db, Some(&key), None, None))
+        .with_db_res(move |db| {
+            pangolin_core::db::update_api_settings(db, Some(&key), None, None, None)
+        })
         .await;
     if let Err(e) = written {
         return render_with_dashboard_error(

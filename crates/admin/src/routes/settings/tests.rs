@@ -136,6 +136,18 @@ async fn stored_access_token(app: &Arc<App>) -> String {
     .await
 }
 
+/// The stored runtime mode (issue #371).
+async fn stored_is_cluster(app: &Arc<App>) -> bool {
+    app.with_db_or(|db| {
+        pangolin_core::db::get_api_config(db)
+            .ok()
+            .flatten()
+            .map(|row| row.is_cluster)
+            .unwrap_or(false)
+    })
+    .await
+}
+
 /// Seed the `api_config` singleton — the dashboard form needs a row.
 async fn seed_api_config(app: &Arc<App>) {
     app.with_db_res(pangolin_core::db::ensure_api_config)
@@ -260,15 +272,15 @@ async fn the_dashboard_panel_shows_the_node_id_and_no_fingerprint() {
     );
 }
 
-/// The two credentials are rendered in cleartext: the operator has to
-/// be able to read the node key the gateway generated and the access
-/// token the dashboard handed them.
+/// The two credentials are on the page: the operator has to be able
+/// to read the node key the gateway generated and the access token
+/// the dashboard handed them.
 ///
-/// The node key is **text**, not a field: the operator cannot type a
-/// key any more (issue #368) — the gateway generates it, and the
-/// operator may only rotate it.
+/// The credentials are **masked** (issue #371): the field carries the
+/// true value and submits the true value, but the browser does not
+/// show it until the operator asks for it.
 #[tokio::test]
-async fn the_dashboard_panel_shows_the_credentials_in_cleartext() {
+async fn the_dashboard_panel_shows_the_credentials() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
     app.with_db_res(|db| {
@@ -277,6 +289,7 @@ async fn the_dashboard_panel_shows_the_credentials_in_cleartext() {
             Some("the-operator-node-key"),
             Some("the-operator-access-token"),
             Some("https://dash.example.com/"),
+            None,
         )
     })
     .await
@@ -301,20 +314,29 @@ async fn the_dashboard_panel_shows_the_credentials_in_cleartext() {
     );
 }
 
-/// The node key is not a form field: the operator may only rotate it.
+/// The node key is a **masked** field (issue #371).
 ///
-/// A field the operator can type into is an invitation to paste a key
-/// of their own — and the gateway would then run under an identity the
-/// dashboard never saw (issue #368).
+/// The operator has to be able to read the node's identity — and to
+/// replace it when the dashboard does not know it any more. The field
+/// is masked like every other credential and carries a button that
+/// reveals it.
 #[tokio::test]
-async fn the_dashboard_panel_has_no_node_key_field() {
+async fn the_dashboard_panel_has_a_masked_node_key_field() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
 
     let body = page_of(&app, Some(TAB_DASHBOARD)).await;
     assert!(
-        !body.contains(r#"name="dashboard_node_key""#),
-        "the node key must not be a form field: {body}"
+        body.contains(r#"name="dashboard_node_key""#),
+        "the node key must be a form field: {body}"
+    );
+    assert!(
+        body.contains(r#"type="password" name="dashboard_node_key""#),
+        "the node key field must be masked: {body}"
+    );
+    assert!(
+        body.contains(r#"data-mask-toggle="dashboard-node-key""#),
+        "the node key must carry a reveal toggle: {body}"
     );
     assert!(
         body.contains(r#"id="dashboard-rotate-form""#),
@@ -323,6 +345,46 @@ async fn the_dashboard_panel_has_no_node_key_field() {
     assert!(
         body.contains(r#"form="dashboard-rotate-form""#),
         "the rotate button must point at its own form: {body}"
+    );
+}
+
+/// Both credentials are masked, and the mask is a **display** concern:
+/// the field carries the true value and submits the true value
+/// (issue #371, R14).
+#[tokio::test]
+async fn the_dashboard_panel_masks_both_credentials() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
+            None,
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    assert!(
+        body.contains(r#"type="password" name="dashboard_node_key""#),
+        "the node key must be masked: {body}"
+    );
+    assert!(
+        body.contains(r#"type="password" name="dashboard_access_token""#),
+        "the access token must be masked: {body}"
+    );
+    // The masking does not change the value: the field carries the
+    // truth and submits the truth.
+    assert!(
+        body.contains(r#"value="the-operator-access-token""#),
+        "the access token must be submitted unchanged: {body}"
+    );
+    assert!(
+        body.contains(r#"value="the-operator-node-key""#),
+        "the node key must be submitted unchanged: {body}"
     );
 }
 
@@ -432,6 +494,7 @@ async fn the_credentials_are_not_rendered_on_the_other_tabs() {
             Some("the-operator-node-key"),
             Some("the-operator-access-token"),
             Some("https://dash.example.com/"),
+            None,
         )
     })
     .await
@@ -461,6 +524,7 @@ async fn an_empty_access_token_field_clears_the_stored_access_token() {
             Some("the-operator-node-key"),
             Some("the-operator-access-token"),
             Some("https://dash.example.com/"),
+            None,
         )
     })
     .await
@@ -501,6 +565,7 @@ async fn a_form_without_a_credential_field_keeps_the_stored_credentials() {
             Some("the-operator-node-key"),
             Some("the-operator-access-token"),
             Some("https://dash.example.com/"),
+            None,
         )
     })
     .await
@@ -583,6 +648,7 @@ async fn an_access_token_that_does_not_decode_is_refused() {
             Some("the-operator-node-key"),
             Some("the-operator-access-token"),
             Some("https://dash.example.com/"),
+            None,
         )
     })
     .await
@@ -605,13 +671,13 @@ async fn an_access_token_that_does_not_decode_is_refused() {
     );
 }
 
-/// A form that carries a node key field cannot change the node key.
+/// A form that carries a node key field replaces the node key.
 ///
-/// The operator may only rotate the key (issue #368): a field the
-/// panel does not render must not be able to write the identity of
-/// the node.
+/// The node key is a **credential field** like the access token
+/// (issue #371, R13): a value replaces it, an empty field clears it
+/// and an absent field keeps it.
 #[tokio::test]
-async fn a_form_that_mentions_a_node_key_cannot_change_it() {
+async fn a_form_that_mentions_a_node_key_replaces_it() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
     app.with_db_res(|db| {
@@ -620,6 +686,7 @@ async fn a_form_that_mentions_a_node_key_cannot_change_it() {
             Some("the-operator-node-key"),
             Some("the-operator-access-token"),
             Some("https://dash.example.com/"),
+            None,
         )
     })
     .await
@@ -636,8 +703,40 @@ async fn a_form_that_mentions_a_node_key_cannot_change_it() {
     assert_eq!(resp.status().as_u16(), 302);
     assert_eq!(
         stored_node_key(&app).await,
-        "the-operator-node-key",
-        "a form must not be able to write the node key"
+        "the-new-node-key",
+        "the node key field must write the node key"
+    );
+}
+
+/// An empty node key field **clears** the stored key (issue #371, R13).
+///
+/// The rule is the same as the access token's: what the form says is
+/// what is stored. A cleared key is not filled in again behind the
+/// operator's back — the channel generates the next one when it dials.
+#[tokio::test]
+async fn an_empty_node_key_field_clears_the_stored_key() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            None,
+            None,
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_node_key=", Lang::En)
+        .await
+        .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(
+        stored_node_key(&app).await,
+        "",
+        "an empty node key field must clear the stored key"
     );
 }
 
@@ -705,6 +804,7 @@ async fn the_dashboard_card_warns_about_a_plaintext_remote_address() {
             None,
             None,
             Some("http://dash.example.com/api/v1/"),
+            None,
         )
     })
     .await
@@ -729,6 +829,7 @@ async fn the_dashboard_card_does_not_warn_about_a_loopback_address() {
             None,
             None,
             Some("http://127.0.0.1:8080/api/v1/"),
+            None,
         )
     })
     .await
@@ -809,7 +910,7 @@ async fn saving_the_dashboard_settings_leaves_a_stored_node_key_alone() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
     app.with_db_res(|db| {
-        pangolin_core::db::update_api_settings(db, Some("the-stored-node-key"), None, None)
+        pangolin_core::db::update_api_settings(db, Some("the-stored-node-key"), None, None, None)
     })
     .await
     .expect("the row is written");
@@ -839,6 +940,7 @@ async fn rotating_the_node_key_replaces_the_stored_one() {
             db,
             Some("the-stored-node-key"),
             Some("the-access-token"),
+            None,
             None,
         )
     })
@@ -879,7 +981,7 @@ async fn rotating_the_node_key_without_an_access_token_is_refused() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
     app.with_db_res(|db| {
-        pangolin_core::db::update_api_settings(db, Some("the-stored-node-key"), None, None)
+        pangolin_core::db::update_api_settings(db, Some("the-stored-node-key"), None, None, None)
     })
     .await
     .expect("the row is written");
@@ -927,7 +1029,7 @@ async fn rotating_the_node_key_wakes_the_channel() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
     app.with_db_res(|db| {
-        pangolin_core::db::update_api_settings(db, None, Some("the-access-token"), None)
+        pangolin_core::db::update_api_settings(db, None, Some("the-access-token"), None, None)
     })
     .await
     .expect("the row is written");
@@ -1048,6 +1150,7 @@ async fn rotating_the_node_key_is_refused_when_the_access_token_is_unusable() {
             db,
             Some("the-stored-node-key"),
             Some("a token with a space"),
+            None,
             None,
         )
     })
@@ -1210,5 +1313,161 @@ async fn a_synchronised_configuration_shows_no_overwrite_notice() {
     assert!(
         !body.contains(r#"data-testid="badbots-drift""#),
         "a synchronised reputation configuration must not warn either: {body}"
+    );
+}
+
+// ── The runtime mode (issue #371) ─────────────────────────────────────────
+
+/// The settings page offers the runtime mode.
+///
+/// The mode is a property of the node, not a configuration key: it
+/// belongs to the settings page, not to `ngx.yml`.
+#[tokio::test]
+async fn the_dashboard_panel_offers_the_runtime_mode() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    assert!(
+        body.contains(r#"name="dashboard_is_cluster""#),
+        "the mode must be a form field: {body}"
+    );
+    assert!(
+        body.contains(r#"data-testid="dashboard-mode""#),
+        "the mode must carry a label: {body}"
+    );
+}
+
+/// The mode is stored when the operator switches the node into the
+/// cluster mode.
+#[tokio::test]
+async fn the_cluster_mode_is_saved() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(db, None, Some("the-access-token"), None, None)
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_update_dashboard(
+        &app,
+        "csrf",
+        b"dashboard_is_cluster=1&dashboard_access_token=the-access-token",
+        Lang::En,
+    )
+    .await
+    .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302, "the save is accepted");
+    assert!(
+        stored_is_cluster(&app).await,
+        "the cluster mode must be stored"
+    );
+}
+
+/// An unchecked mode box means the standalone mode.
+///
+/// The hidden companion field carries an **empty** value, so the form
+/// reader sees the empty occurrence and the "1" of the checkbox.
+#[tokio::test]
+async fn an_unchecked_mode_box_means_the_standalone_mode() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(db, None, Some("the-access-token"), None, Some(true))
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_update_dashboard(
+        &app,
+        "csrf",
+        b"dashboard_is_cluster=&dashboard_access_token=the-access-token",
+        Lang::En,
+    )
+    .await
+    .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302, "the save is accepted");
+    assert!(
+        !stored_is_cluster(&app).await,
+        "an unchecked mode box must switch the node back to the standalone mode"
+    );
+}
+
+/// A form that does not mention the mode keeps the stored one.
+#[tokio::test]
+async fn a_form_without_a_mode_field_keeps_the_stored_mode() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(db, None, Some("the-access-token"), None, Some(true))
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_update_dashboard(
+        &app,
+        "csrf",
+        b"dashboard_access_token=the-access-token",
+        Lang::En,
+    )
+    .await
+    .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302, "the save is accepted");
+    assert!(
+        stored_is_cluster(&app).await,
+        "a form that does not mention the mode must keep it"
+    );
+}
+
+/// The cluster mode needs an access token (issue #371, R12).
+///
+/// The token is the enrolment credential: without one the node cannot
+/// register itself, and the save is refused — the mode does not move
+/// either.
+#[tokio::test]
+async fn the_cluster_mode_needs_an_access_token() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let resp = handle_update_dashboard(
+        &app,
+        "csrf",
+        b"dashboard_is_cluster=1&dashboard_access_token=",
+        Lang::En,
+    )
+    .await
+    .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 200, "the page is re-rendered");
+    let body = body_of(resp).await;
+    assert!(
+        body.contains(r#"data-testid="dashboard-error""#),
+        "the error must be shown in the dashboard panel: {body}"
+    );
+    assert!(
+        !stored_is_cluster(&app).await,
+        "a refused save must not change the mode"
+    );
+}
+
+/// A cluster node with a stored token saves the mode even when the
+/// form does not mention the token (issue #371, R12).
+#[tokio::test]
+async fn a_cluster_node_with_a_stored_token_saves_the_mode() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(db, None, Some("the-access-token"), None, None)
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_is_cluster=1", Lang::En)
+        .await
+        .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302, "the save is accepted");
+    assert!(
+        stored_is_cluster(&app).await,
+        "the cluster mode must be stored"
     );
 }

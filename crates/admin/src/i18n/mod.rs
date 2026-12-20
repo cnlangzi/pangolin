@@ -184,7 +184,7 @@ impl Lang {
     /// The keys are the catalog keys, spelled out one by one so the
     /// catalog gate test sees them referenced.
     pub fn js_dict(self) -> String {
-        let entries: [(&str, Cow<'static, str>); 12] = [
+        let entries: [(&str, Cow<'static, str>); 14] = [
             ("js.credentials_verified", self.t("js.credentials_verified")),
             ("js.request_failed", self.t("js.request_failed")),
             ("js.empty", self.t("js.empty")),
@@ -203,6 +203,14 @@ impl Lang {
             ),
             ("js.logs_tun.kind_error", self.t("js.logs_tun.kind_error")),
             ("js.logs_tun.kind_event", self.t("js.logs_tun.kind_event")),
+            // The credential mask's toggle (issue #371): the button
+            // swaps between "show" and "hide", and the label has to
+            // follow the operator's language.
+            (
+                "settings.dashboard.reveal",
+                self.t("settings.dashboard.reveal"),
+            ),
+            ("settings.dashboard.hide", self.t("settings.dashboard.hide")),
         ];
         let mut out = String::from("{");
         for (index, (key, value)) in entries.iter().enumerate() {

@@ -179,6 +179,11 @@ pub struct DashboardApiView {
     /// its own channel: the dashboard cannot enrol the new key, and
     /// the old one is gone from the database (issue #368).
     pub can_rotate: bool,
+    /// Whether the node runs in the **cluster** mode (issue #371).
+    ///
+    /// A cluster node dials the dashboard and shares its certificates
+    /// with the fleet; a standalone node does neither.
+    pub is_cluster: bool,
     /// Whether the address in force puts the channel on the wire in
     /// clear text — a plain-HTTP address that leaves the machine.
     ///

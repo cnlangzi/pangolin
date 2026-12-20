@@ -96,6 +96,21 @@ pub(super) fn render_create_page_with_error(
     csrf: &str,
     lang: Lang,
 ) -> http::Result<Resp> {
+    render_create_page_with_error_status(error, csrf, lang, 200)
+}
+
+/// The create page with an error message and a status code.
+///
+/// The status carries the **reason** to a client that reads it: a
+/// `409` says "the state of the node refuses this", a `200` says
+/// "the form was wrong" (issue #371: the cluster mode refuses a
+/// hand-uploaded certificate).
+pub(super) fn render_create_page_with_error_status(
+    error: &str,
+    csrf: &str,
+    lang: Lang,
+    status: u16,
+) -> http::Result<Resp> {
     let html = CertsNewTemplate {
         error: Some(error),
         active_nav: "certs",
@@ -103,7 +118,13 @@ pub(super) fn render_create_page_with_error(
     }
     .render()
     .unwrap();
-    ok_html(crate::render_with_assets_and_csrf(html, csrf))
+    Ok(Response::builder()
+        .status(status)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .body(Full::new(Bytes::from(crate::render_with_assets_and_csrf(
+            html, csrf,
+        ))))
+        .expect("response builder should not fail"))
 }
 
 /// Parse `?status=pending,issuing` into a deduplicated, ordered list
