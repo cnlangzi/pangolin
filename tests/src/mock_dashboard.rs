@@ -85,6 +85,8 @@ struct MockState {
     connects: AtomicUsize,
     /// Whether a refusal is answered with a body that never ends.
     hold_refusal: AtomicBool,
+    /// Whether a connect request is accepted and then left unanswered.
+    hold_connect: AtomicBool,
     /// Whether the subscriptions were closed by the test.
     closed: AtomicBool,
 }
@@ -147,6 +149,7 @@ impl MockDashboard {
             handshake: Mutex::new(Handshake::Good),
             connects: AtomicUsize::new(0),
             hold_refusal: AtomicBool::new(false),
+            hold_connect: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
 
@@ -293,6 +296,16 @@ impl MockDashboard {
     pub async fn hold_the_refusal(&self, hold: bool) {
         self.state.hold_refusal.store(hold, Ordering::SeqCst);
     }
+
+    /// Accept a connect request and then say **nothing** (issue #368).
+    ///
+    /// The TCP connection is accepted and the request is read — but
+    /// the response headers never go out. A dashboard that does this
+    /// must not be able to park the node's channel for ever: the node
+    /// has to give up on the attempt and try again.
+    pub async fn hold_the_connect(&self, hold: bool) {
+        self.state.hold_connect.store(hold, Ordering::SeqCst);
+    }
 }
 
 /// One HTTP request of the mock dashboard.
@@ -320,6 +333,14 @@ async fn connect(
 ) -> hyper::Response<MockBody> {
     state.connects.fetch_add(1, Ordering::SeqCst);
     *state.connect_headers.lock().await = req.headers().clone();
+
+    if state.hold_connect.load(Ordering::SeqCst) {
+        // The connection is accepted and the request is read — but
+        // the response headers never go out. A dashboard that does
+        // this must not be able to park the node's channel for ever
+        // (issue #368).
+        return std::future::pending().await;
+    }
 
     // The dashboard checks the node's request the way the real one
     // does: the headers, the timestamp window, the identity and the

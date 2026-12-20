@@ -326,7 +326,7 @@ dashboard's API base address.
 | Column | Type | Purpose |
 | --- | --- | --- |
 | `id` | INTEGER PRIMARY KEY CHECK (id = 1) | Always `1`. |
-| `node_key` | TEXT NOT NULL | The node's own key on the channel, **in cleartext**. The gateway generates it (32 bytes, base64url without padding) the first time the channel needs it and keeps it; the dashboard only records it. It travels in the `Authorization` header of every request. Empty means "the node has no key yet" — the channel makes one as soon as it has an access token to enrol itself with. |
+| `node_key` | TEXT NOT NULL | The node's own key on the channel, **in cleartext**. The gateway generates it (32 bytes, base64url without padding) when the column is empty and keeps it; the dashboard only records it. It travels in the `Authorization` header of every request. The operator does not type one — the operator may only **rotate** it (issue #368). Empty means "the node has no key yet" — the settings page fills it on the operator's first save, and the channel fills it as a fallback if the row was written by hand. |
 | `access_token` | TEXT NOT NULL | The organisation's **enrolment** token, issued by the dashboard. The node presents it on the connect request; the dashboard registers the node key it finds in the `Authorization` header. An already-enrolled node does not depend on it any more. Empty means "not configured". |
 | `dash_api` | TEXT NOT NULL | The dashboard's API base address the node dials out to. Empty means "use the built-in default" (`https://dash.kynocdn.com/api/v1/`). |
 | `updated_at` | TEXT NOT NULL | RFC-3339 UTC timestamp of the last write. |

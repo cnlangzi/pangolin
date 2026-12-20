@@ -35,6 +35,7 @@ fragments, not JSON.
 | `GET` | `/api/logs/bots/summary` | `text/html` fragment | the polled summary region of the crawler-log page |
 | `GET` | `/api/logs/referers/summary` | `text/html` fragment | the polled summary region of the referer-log page |
 | `GET` | `/api/tun/sessions` | `text/html` fragment | the live tunnel sessions of every node, grouped by node; the `/tun` page polls it |
+| `GET` | `/api/settings/dashboard/status` | `text/html` fragment | the connection state of the outbound dashboard channel; the `/settings` page polls it (issue #368) |
 
 ## Mutations
 
