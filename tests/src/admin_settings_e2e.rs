@@ -488,7 +488,11 @@ async fn settings_page_renders_the_dashboard_card() {
         body.contains(r#"action="/settings/dashboard""#),
         "the dashboard form must be present"
     );
-    for field in ["dashboard_dash_api", "dashboard_token"] {
+    for field in [
+        "dashboard_dash_api",
+        "dashboard_node_key",
+        "dashboard_access_token",
+    ] {
         assert!(
             body.contains(&format!(r#"name="{field}""#)),
             "{field} input missing"
@@ -509,28 +513,21 @@ async fn settings_page_renders_the_dashboard_card() {
         !body.contains(r#"id="dashboard-key-fingerprint""#),
         "the key fingerprint must not be shown"
     );
-    // The token no longer has a "remove" checkbox: an empty field
-    // clears it.
+    // Neither credential has a "remove" checkbox: an empty access
+    // token field clears it, an empty node key field keeps it.
     assert!(
         !body.contains("dashboard_token_clear"),
-        "the token must not have a 'remove' checkbox"
+        "the access token must not have a 'remove' checkbox"
     );
 }
 
-/// A token that cannot travel in a request header is refused.
+/// A credential that cannot travel in a request header is refused.
 ///
-/// The channel puts the token in the `Authorization` header of every
-/// request: a token with a non-ASCII character would kill the channel
+/// The channel puts the node key and the access token in a request
+/// header: a value with a non-ASCII character would kill the channel
 /// on its first request, so it is refused at the door.
-///
-/// The token is read **without** the form encoding's "`+` is a space"
-/// rule (issue #364): a `+` is a character of the token, and a token
-/// that carries one has to survive the round trip byte for byte. A
-/// space therefore arrives as a `+` — the form encoding's own way of
-/// writing one — and a *real* space (a `%20`) is what the rule
-/// refuses.
 #[tokio::test]
-async fn settings_post_dashboard_refuses_a_token_that_cannot_travel_in_a_header() {
+async fn settings_post_dashboard_refuses_a_credential_that_cannot_travel_in_a_header() {
     let ngx = start_ngx().await;
     let client = AdminClient::new(&ngx);
     client.login("admin", "admin").await.unwrap();
@@ -542,7 +539,7 @@ async fn settings_post_dashboard_refuses_a_token_that_cannot_travel_in_a_header(
     let resp = client
         .post_form(
             "/settings/dashboard",
-            &[("_csrf", &csrf), ("dashboard_token", "the-tökén")],
+            &[("_csrf", &csrf), ("dashboard_access_token", "the-tökén")],
         )
         .await
         .unwrap();
@@ -556,19 +553,23 @@ async fn settings_post_dashboard_refuses_a_token_that_cannot_travel_in_a_header(
     // Nothing was written.
     let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
     let token: String = conn
-        .query_row("SELECT token FROM api_config WHERE id = 1", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT access_token FROM api_config WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
         .expect("the row exists");
     assert_eq!(token, "", "a refused form must not write");
 }
 
-/// A plain-HTTP dashboard address that leaves the machine is refused.
+/// A plain-HTTP dashboard address is accepted (issue #366).
 ///
-/// The channel carries the token in every request, so a plain-HTTP
-/// address would put the credential on the wire in clear text.
+/// The address is the operator's to fill in: a self-hosted deployment
+/// or a test environment has no certificate. The protocol does not
+/// decide that for them — the cost of a clear-text link is written
+/// down in `docs/apis/dash.md` instead of being forbidden here.
 #[tokio::test]
-async fn settings_post_dashboard_refuses_an_insecure_dashboard_address() {
+async fn settings_post_dashboard_accepts_a_plain_http_dashboard_address() {
     let ngx = start_ngx().await;
     let client = AdminClient::new(&ngx);
     client.login("admin", "admin").await.unwrap();
@@ -583,6 +584,42 @@ async fn settings_post_dashboard_refuses_an_insecure_dashboard_address() {
             &[
                 ("_csrf", &csrf),
                 ("dashboard_dash_api", "http://dash.example.com/api/v1/"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status().as_u16(),
+        302,
+        "a plain-HTTP address is accepted"
+    );
+
+    let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
+    let dash_api: String = conn
+        .query_row("SELECT dash_api FROM api_config WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .expect("the row exists");
+    assert_eq!(dash_api, "http://dash.example.com/api/v1/");
+}
+
+/// A dashboard address that does not speak http or https is refused.
+#[tokio::test]
+async fn settings_post_dashboard_refuses_an_unsupported_dashboard_scheme() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let csrf = client
+        .csrf_token(&client.get("/settings").await.unwrap().text().await.unwrap())
+        .expect("csrf on /settings");
+
+    let resp = client
+        .post_form(
+            "/settings/dashboard",
+            &[
+                ("_csrf", &csrf),
+                ("dashboard_dash_api", "ftp://dash.example.com/api/v1/"),
             ],
         )
         .await
@@ -604,12 +641,11 @@ async fn settings_post_dashboard_refuses_an_insecure_dashboard_address() {
     assert_eq!(dash_api, "", "a refused form must not write");
 }
 
-/// The dashboard form writes the row — the token in the clear (the
-/// node signs with it) and the dash API as it was typed — and the
-/// page shows the token back, so the operator can read the
-/// credential the dashboard handed them (issue #364).
+/// The dashboard form writes the row — the node key and the access
+/// token in the clear — and the page shows them back, so the operator
+/// can read the credentials (issue #364, issue #366).
 #[tokio::test]
-async fn settings_post_dashboard_saves_the_row_and_shows_the_token_back() {
+async fn settings_post_dashboard_saves_the_row_and_shows_the_credentials_back() {
     let ngx = start_ngx().await;
     let client = AdminClient::new(&ngx);
     client.login("admin", "admin").await.unwrap();
@@ -623,7 +659,8 @@ async fn settings_post_dashboard_saves_the_row_and_shows_the_token_back() {
             "/settings/dashboard",
             &[
                 ("_csrf", &csrf),
-                ("dashboard_token", "the-operator-token"),
+                ("dashboard_node_key", "the-operator-node-key"),
+                ("dashboard_access_token", "the-operator-access-token"),
                 ("dashboard_dash_api", "https://dash.example.com/api/v1/"),
             ],
         )
@@ -642,21 +679,28 @@ async fn settings_post_dashboard_saves_the_row_and_shows_the_token_back() {
 
     // The row carries the new settings.
     let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
-    let (token, dash_api): (String, String) = conn
+    let (node_key, access_token, dash_api): (String, String, String) = conn
         .query_row(
-            "SELECT token, dash_api FROM api_config WHERE id = 1",
+            "SELECT node_key, access_token, dash_api FROM api_config WHERE id = 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .expect("the row exists");
-    assert_eq!(token, "the-operator-token", "the token must be stored");
+    assert_eq!(
+        node_key, "the-operator-node-key",
+        "the node key must be stored"
+    );
+    assert_eq!(
+        access_token, "the-operator-access-token",
+        "the access token must be stored"
+    );
     assert_eq!(
         dash_api, "https://dash.example.com/api/v1/",
         "the dash API must be stored"
     );
 
-    // And the page renders it back in cleartext — on the tab that
-    // shows it.
+    // And the page renders them back in cleartext — on the tab that
+    // shows them.
     let body = client
         .get("/settings?tab=dashboard")
         .await
@@ -665,28 +709,43 @@ async fn settings_post_dashboard_saves_the_row_and_shows_the_token_back() {
         .await
         .unwrap();
     let doc = Html::parse_document(&body);
-    let selector = Selector::parse("#dashboard-token").expect("the selector");
+    let selector = Selector::parse("#dashboard-node-key").expect("the selector");
     let field = doc
         .select(&selector)
         .next()
-        .expect("the token field is on the page");
+        .expect("the node key field is on the page");
     assert_eq!(
         field.value().attr("value"),
-        Some("the-operator-token"),
-        "the token must be rendered in cleartext"
+        Some("the-operator-node-key"),
+        "the node key must be rendered in cleartext"
+    );
+    let selector = Selector::parse("#dashboard-access-token").expect("the selector");
+    let field = doc
+        .select(&selector)
+        .next()
+        .expect("the access token field is on the page");
+    assert_eq!(
+        field.value().attr("value"),
+        Some("the-operator-access-token"),
+        "the access token must be rendered in cleartext"
     );
 
-    // The other tabs do not carry the credential.
+    // The other tabs do not carry the credentials.
     let body = client.get("/settings").await.unwrap().text().await.unwrap();
     assert!(
-        !body.contains("the-operator-token"),
-        "the token must not ride along on a tab that does not show it: {body}"
+        !body.contains("the-operator-node-key"),
+        "the node key must not ride along on a tab that does not show it: {body}"
+    );
+    assert!(
+        !body.contains("the-operator-access-token"),
+        "the access token must not ride along on a tab that does not show it: {body}"
     );
 }
 
-/// An empty token field **clears** the stored token (issue #364).
+/// An empty access token field **clears** the stored access token —
+/// and leaves the node key alone (issue #364, issue #366).
 #[tokio::test]
-async fn settings_post_dashboard_clears_the_token_when_the_field_is_empty() {
+async fn settings_post_dashboard_clears_the_access_token_when_the_field_is_empty() {
     let ngx = start_ngx().await;
     let client = AdminClient::new(&ngx);
     client.login("admin", "admin").await.unwrap();
@@ -700,14 +759,16 @@ async fn settings_post_dashboard_clears_the_token_when_the_field_is_empty() {
             "/settings/dashboard",
             &[
                 ("_csrf", &csrf),
-                ("dashboard_token", "the-operator-token"),
+                ("dashboard_node_key", "the-operator-node-key"),
+                ("dashboard_access_token", "the-operator-access-token"),
                 ("dashboard_dash_api", "https://dash.example.com/api/v1/"),
             ],
         )
         .await
         .unwrap();
 
-    // A second save with an empty token field clears the stored one.
+    // A second save with an empty access token field clears the
+    // stored one.
     let csrf = client
         .csrf_token(&client.get("/settings").await.unwrap().text().await.unwrap())
         .expect("csrf on /settings");
@@ -716,7 +777,7 @@ async fn settings_post_dashboard_clears_the_token_when_the_field_is_empty() {
             "/settings/dashboard",
             &[
                 ("_csrf", &csrf),
-                ("dashboard_token", ""),
+                ("dashboard_access_token", ""),
                 ("dashboard_dash_api", "https://dash.example.com/api/v1/"),
             ],
         )
@@ -725,20 +786,29 @@ async fn settings_post_dashboard_clears_the_token_when_the_field_is_empty() {
     assert_eq!(resp.status().as_u16(), 302);
 
     let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
-    let token: String = conn
-        .query_row("SELECT token FROM api_config WHERE id = 1", [], |r| {
-            r.get(0)
-        })
+    let (node_key, access_token): (String, String) = conn
+        .query_row(
+            "SELECT node_key, access_token FROM api_config WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .expect("the row exists");
     assert_eq!(
-        token, "",
-        "an empty token field must clear the stored token"
+        access_token, "",
+        "an empty access token field must clear the stored access token"
+    );
+    assert_eq!(
+        node_key, "the-operator-node-key",
+        "the access token field must not touch the node key"
     );
 }
 
-/// A form that does not mention the token at all keeps it.
+/// An empty node key field **keeps** the stored node key.
+///
+/// The node key is the node's identity on the channel: clearing it
+/// would enrol a second node under the same hostname (issue #366).
 #[tokio::test]
-async fn settings_post_dashboard_keeps_the_token_when_the_field_is_absent() {
+async fn settings_post_dashboard_keeps_the_node_key_when_the_field_is_empty() {
     let ngx = start_ngx().await;
     let client = AdminClient::new(&ngx);
     client.login("admin", "admin").await.unwrap();
@@ -749,12 +819,68 @@ async fn settings_post_dashboard_keeps_the_token_when_the_field_is_absent() {
     client
         .post_form(
             "/settings/dashboard",
-            &[("_csrf", &csrf), ("dashboard_token", "the-operator-token")],
+            &[
+                ("_csrf", &csrf),
+                ("dashboard_node_key", "the-operator-node-key"),
+                ("dashboard_access_token", "the-operator-access-token"),
+            ],
         )
         .await
         .unwrap();
 
-    // A save that carries no token field at all keeps the stored one.
+    // A save with an empty node key field keeps the stored one.
+    let csrf = client
+        .csrf_token(&client.get("/settings").await.unwrap().text().await.unwrap())
+        .expect("csrf on /settings");
+    let resp = client
+        .post_form(
+            "/settings/dashboard",
+            &[
+                ("_csrf", &csrf),
+                ("dashboard_node_key", ""),
+                ("dashboard_access_token", "the-operator-access-token"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302);
+
+    let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
+    let node_key: String = conn
+        .query_row("SELECT node_key FROM api_config WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .expect("the row exists");
+    assert_eq!(
+        node_key, "the-operator-node-key",
+        "an empty node key field must keep the stored node key"
+    );
+}
+
+/// A form that does not mention the credentials at all keeps them.
+#[tokio::test]
+async fn settings_post_dashboard_keeps_the_credentials_when_the_fields_are_absent() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let csrf = client
+        .csrf_token(&client.get("/settings").await.unwrap().text().await.unwrap())
+        .expect("csrf on /settings");
+    client
+        .post_form(
+            "/settings/dashboard",
+            &[
+                ("_csrf", &csrf),
+                ("dashboard_node_key", "the-operator-node-key"),
+                ("dashboard_access_token", "the-operator-access-token"),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // A save that carries no credential field at all keeps the stored
+    // ones.
     let csrf = client
         .csrf_token(&client.get("/settings").await.unwrap().text().await.unwrap())
         .expect("csrf on /settings");
@@ -765,21 +891,27 @@ async fn settings_post_dashboard_keeps_the_token_when_the_field_is_absent() {
     assert_eq!(resp.status().as_u16(), 302);
 
     let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
-    let token: String = conn
-        .query_row("SELECT token FROM api_config WHERE id = 1", [], |r| {
-            r.get(0)
-        })
+    let (node_key, access_token): (String, String) = conn
+        .query_row(
+            "SELECT node_key, access_token FROM api_config WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .expect("the row exists");
     assert_eq!(
-        token, "the-operator-token",
-        "a form that does not mention the token must keep it"
+        node_key, "the-operator-node-key",
+        "a form that does not mention the node key must keep it"
+    );
+    assert_eq!(
+        access_token, "the-operator-access-token",
+        "a form that does not mention the access token must keep it"
     );
 }
 
-/// A `+` in the token is a character of the token, not the form
-/// encoding's "space" (issue #364).
+/// A `+` in the access token is a character of the access token, not
+/// the form encoding's "space" (issue #364).
 #[tokio::test]
-async fn settings_post_dashboard_keeps_a_plus_in_the_token() {
+async fn settings_post_dashboard_keeps_a_plus_in_the_access_token() {
     let ngx = start_ngx().await;
     let client = AdminClient::new(&ngx);
     client.login("admin", "admin").await.unwrap();
@@ -790,7 +922,7 @@ async fn settings_post_dashboard_keeps_a_plus_in_the_token() {
     let resp = client
         .post_form(
             "/settings/dashboard",
-            &[("_csrf", &csrf), ("dashboard_token", "ab+cd")],
+            &[("_csrf", &csrf), ("dashboard_access_token", "ab+cd")],
         )
         .await
         .unwrap();
@@ -798,9 +930,11 @@ async fn settings_post_dashboard_keeps_a_plus_in_the_token() {
 
     let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
     let token: String = conn
-        .query_row("SELECT token FROM api_config WHERE id = 1", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT access_token FROM api_config WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
         .expect("the row exists");
     assert_eq!(token, "ab+cd", "the `+` must survive the round trip");
 }
@@ -1084,7 +1218,10 @@ async fn a_successful_save_comes_back_to_the_same_tab() {
     let resp = client
         .post_form(
             "/settings/dashboard",
-            &[("_csrf", &csrf), ("dashboard_token", "the-operator-token")],
+            &[
+                ("_csrf", &csrf),
+                ("dashboard_access_token", "the-operator-access-token"),
+            ],
         )
         .await
         .unwrap();

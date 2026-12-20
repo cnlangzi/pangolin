@@ -1,24 +1,24 @@
 //! The wire protocol of the dashboard channel.
 //!
-//! The four pieces:
+//! The three pieces:
 //!
-//! * [`canonical`] — the byte-level string a request is signed over.
-//! * [`signature`] — the two signatures of the channel (the node's
-//!   HMAC and the dashboard's Ed25519) and the dashboard key.
-//! * [`nonce`] — the replay cache.
+//! * [`canonical`] — the byte-level string the dashboard's signature
+//!   is computed over.
+//! * [`signature`] — the credentials of the channel and the
+//!   dashboard's Ed25519 signature.
 //! * [`error`] — the error envelope.
 //!
 //! The **authentication** of the channel lives in two directions and
-//! nowhere else: the node signs its requests with the shared token
-//! (HMAC-SHA256), the dashboard signs its responses with its Ed25519
-//! key, and the node verifies that key against the one compiled into
-//! the binary.
+//! nowhere else: the node presents its **node key** as the bearer
+//! credential (issue #366 — the node's requests carry no signature
+//! any more), and the dashboard signs its responses with its Ed25519
+//! key, which the node verifies against the one compiled into the
+//! binary.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod canonical;
 pub mod error;
-pub mod nonce;
 pub mod signature;
 
 /// The current Unix time, in seconds.

@@ -39,7 +39,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use sha2::{Digest, Sha256};
 
 use crate::embedded_migrations::run_migrations;
@@ -1597,7 +1597,7 @@ pub fn upsert_provider_ip_list(conn: &Connection, row: &ProviderIpList) -> rusql
     Ok(())
 }
 
-// ---- api_config (the dashboard channel, issue #185, reworked by #262) ----
+// ---- api_config (the dashboard channel, issue #185, reworked by #262 and #366) ----
 
 /// The dashboard's API base address a node dials when the operator
 /// did not configure one.
@@ -1621,19 +1621,34 @@ pub const DEFAULT_DASH_API: &str = "https://dash.kynocdn.com/api/v1/";
 pub struct ApiConfigRow {
     /// Always 1 — the table is a singleton.
     pub id: i64,
-    /// The bearer token, **in cleartext**.
+    /// The node key, **in cleartext**.
     ///
-    /// The token is the shared secret of the channel: the node signs
-    /// its requests with it (HMAC-SHA256) and the dashboard verifies
-    /// them with it. A node that only had the token's digest could
-    /// not compute the signature, so the digest is not enough any
-    /// more — the token itself is stored.
+    /// The node key is the node's **own** identity on the channel
+    /// (issue #366): the gateway generates it, keeps it and presents
+    /// it as the bearer credential of every request. The dashboard
+    /// only ever records it — it does not generate it and does not
+    /// hand it down.
     ///
-    /// The token is written by the dashboard and handed to the
-    /// operator. It travels in the `Authorization` header of every
+    /// An operator may also **set** it by hand — to take the node
+    /// under a key of their own. Empty means "the node has no key
+    /// yet"; the channel generates one when it needs it.
+    ///
+    /// The key travels in the `Authorization` header of every
     /// request, inside the TLS session — and a database dump carries
     /// it, so the dump is as sensitive as the credential.
-    pub token: String,
+    pub node_key: String,
+    /// The organisation's **access token** — the enrolment token.
+    ///
+    /// The dashboard issues it for an organisation and hands it to the
+    /// operator, who pastes it into the "Dashboard" card. The node
+    /// presents it on the connect request, the dashboard registers
+    /// the node key it finds in the `Authorization` header, and the
+    /// node key is the credential from then on.
+    ///
+    /// An already-enrolled node does not depend on it any more: the
+    /// access token may be rotated or revoked without affecting the
+    /// nodes that are already known.
+    pub access_token: String,
     /// The dashboard's API base address. Empty means "use the
     /// built-in default".
     pub dash_api: String,
@@ -1657,21 +1672,23 @@ impl ApiConfigRow {
 
 /// Read the `api_config` singleton.
 ///
-/// `None` means "never configured" — the node then has no token and
-/// does not dial at all.
+/// `None` means "never configured" — the node then has neither a node
+/// key nor an access token and does not dial at all.
 pub fn get_api_config(conn: &Connection) -> rusqlite::Result<Option<ApiConfigRow>> {
     conn.query_row(
-        "SELECT id, token, dash_api, updated_at
+        "SELECT id, node_key, access_token, dash_api, updated_at
          FROM api_config WHERE id = 1",
         [],
         |row| {
             let id: i64 = row.get(0)?;
-            let token: String = row.get(1)?;
-            let dash_api: String = row.get(2)?;
-            let updated_at: String = row.get(3)?;
+            let node_key: String = row.get(1)?;
+            let access_token: String = row.get(2)?;
+            let dash_api: String = row.get(3)?;
+            let updated_at: String = row.get(4)?;
             Ok(ApiConfigRow {
                 id,
-                token,
+                node_key,
+                access_token,
                 dash_api,
                 updated_at,
             })
@@ -1687,13 +1704,14 @@ pub fn get_api_config(conn: &Connection) -> rusqlite::Result<Option<ApiConfigRow
 /// "the one row".
 pub fn upsert_api_config(conn: &Connection, row: &ApiConfigRow) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO api_config (id, token, dash_api, updated_at)
-         VALUES (1, ?1, ?2, ?3)
+        "INSERT INTO api_config (id, node_key, access_token, dash_api, updated_at)
+         VALUES (1, ?1, ?2, ?3, ?4)
          ON CONFLICT(id) DO UPDATE SET
-            token = excluded.token,
+            node_key = excluded.node_key,
+            access_token = excluded.access_token,
             dash_api = excluded.dash_api,
             updated_at = excluded.updated_at",
-        params![row.token, row.dash_api, row.updated_at,],
+        params![row.node_key, row.access_token, row.dash_api, row.updated_at,],
     )?;
     Ok(())
 }
@@ -1702,17 +1720,18 @@ pub fn upsert_api_config(conn: &Connection, row: &ApiConfigRow) -> rusqlite::Res
 /// return the row that is in the table afterwards.
 ///
 /// The first boot of a fresh database has no `api_config` row, so the
-/// node has no token and does not dial the dashboard until an
-/// operator configures one. This helper makes that first boot
-/// explicit: it seeds the row with an empty token and leaves an
-/// already-configured row alone.
+/// node has neither a node key nor an access token and does not dial
+/// the dashboard until an operator configures one. This helper makes
+/// that first boot explicit: it seeds the row with empty credentials
+/// and leaves an already-configured row alone.
 pub fn ensure_api_config(conn: &Connection) -> rusqlite::Result<ApiConfigRow> {
     if let Some(existing) = get_api_config(conn)? {
         return Ok(existing);
     }
     let row = ApiConfigRow {
         id: 1,
-        token: String::new(),
+        node_key: String::new(),
+        access_token: String::new(),
         dash_api: String::new(),
         updated_at: Utc::now().to_rfc3339(),
     };
@@ -1722,15 +1741,76 @@ pub fn ensure_api_config(conn: &Connection) -> rusqlite::Result<ApiConfigRow> {
 
 /// Write the operator's dashboard settings.
 ///
-/// **Only the two columns the settings form owns are touched.**
-pub fn update_api_settings(conn: &Connection, token: &str, dash_api: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE api_config
-            SET token = ?1, dash_api = ?2, updated_at = ?3
-          WHERE id = 1",
-        params![token, dash_api, Utc::now().to_rfc3339()],
-    )?;
+/// **Only the columns the settings form owns are touched**, and only
+/// the ones the form actually carried: `None` leaves a column alone,
+/// `Some(value)` writes it. That is what keeps the form's "an absent
+/// field keeps the stored value" rule true even when the channel
+/// writes the same row in between — a node key the channel generated
+/// a moment ago is not blanked by a form that never mentioned it.
+///
+/// The three columns do not read the same way, and the difference is
+/// the caller's:
+///
+/// * the **node key** — `None` keeps it. The key is the node's
+///   identity on the channel, and clearing it would enrol a second
+///   node under the same hostname;
+/// * the **access token** — `None` keeps it, `Some("")` clears it;
+/// * the **dash API** — `None` keeps it, `Some("")` puts the built-in
+///   default back in force.
+pub fn update_api_settings(
+    conn: &Connection,
+    node_key: Option<&str>,
+    access_token: Option<&str>,
+    dash_api: Option<&str>,
+) -> rusqlite::Result<()> {
+    // The values are owned here so the parameter list can borrow them:
+    // the statement is built at run time, because every column is
+    // optional.
+    let node_key = node_key.map(str::to_string);
+    let access_token = access_token.map(str::to_string);
+    let dash_api = dash_api.map(str::to_string);
+    let updated_at = Utc::now().to_rfc3339();
+
+    let mut sets: Vec<&str> = Vec::new();
+    let mut values: Vec<&dyn rusqlite::ToSql> = Vec::new();
+    if let Some(value) = node_key.as_ref() {
+        sets.push("node_key = ?");
+        values.push(value);
+    }
+    if let Some(value) = access_token.as_ref() {
+        sets.push("access_token = ?");
+        values.push(value);
+    }
+    if let Some(value) = dash_api.as_ref() {
+        sets.push("dash_api = ?");
+        values.push(value);
+    }
+    if sets.is_empty() {
+        // Nothing was submitted: the row must not be touched at all,
+        // not even its timestamp.
+        return Ok(());
+    }
+    sets.push("updated_at = ?");
+    values.push(&updated_at);
+    let sql = format!("UPDATE api_config SET {} WHERE id = 1", sets.join(", "));
+    conn.execute(&sql, params_from_iter(values))?;
     Ok(())
+}
+
+/// Store the node key — but only if the row has none yet.
+///
+/// `true` when the key was written, `false` when the row already had
+/// one. The caller has to use the **stored** key then, not the one it
+/// generated: an operator who pasted a key of their own must not lose
+/// it to a key the gateway made up in the meantime.
+pub fn store_node_key_if_absent(conn: &Connection, node_key: &str) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE api_config
+            SET node_key = ?1, updated_at = ?2
+          WHERE id = 1 AND TRIM(node_key) = ''",
+        params![node_key, Utc::now().to_rfc3339()],
+    )?;
+    Ok(changed > 0)
 }
 
 // ---- Row mappers ----

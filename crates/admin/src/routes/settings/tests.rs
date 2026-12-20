@@ -74,13 +74,25 @@ fn element_text(body: &str, testid: &str) -> String {
     body[start..end].to_string()
 }
 
-/// The stored bearer token.
-async fn stored_token(app: &Arc<App>) -> String {
+/// The stored node key.
+async fn stored_node_key(app: &Arc<App>) -> String {
     app.with_db_or(|db| {
         pangolin_core::db::get_api_config(db)
             .ok()
             .flatten()
-            .map(|row| row.token)
+            .map(|row| row.node_key)
+            .unwrap_or_default()
+    })
+    .await
+}
+
+/// The stored access token.
+async fn stored_access_token(app: &Arc<App>) -> String {
+    app.with_db_or(|db| {
+        pangolin_core::db::get_api_config(db)
+            .ok()
+            .flatten()
+            .map(|row| row.access_token)
             .unwrap_or_default()
     })
     .await
@@ -184,11 +196,11 @@ async fn the_settings_page_is_not_cached() {
         .unwrap_or_default();
     assert_eq!(
         cache_control, "no-store",
-        "the page carries the bearer token in cleartext"
+        "the page carries the credentials in cleartext"
     );
 }
 
-// ── The dashboard panel (issue #364) ───────────────────────────────────────
+// ── The dashboard panel (issue #364, reworked by issue #366) ───────────────
 
 /// The panel shows the node id — the hostname — and no longer the
 /// fingerprint of the dashboard key.
@@ -210,17 +222,19 @@ async fn the_dashboard_panel_shows_the_node_id_and_no_fingerprint() {
     );
 }
 
-/// The token is rendered in cleartext: the operator has to be able to
-/// read the credential the dashboard handed them.
+/// The two credentials are rendered in cleartext: the operator has to
+/// be able to read the node key the gateway generated and the access
+/// token the dashboard handed them.
 #[tokio::test]
-async fn the_dashboard_panel_shows_the_token_in_cleartext() {
+async fn the_dashboard_panel_shows_the_credentials_in_cleartext() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
     app.with_db_res(|db| {
         pangolin_core::db::update_api_settings(
             db,
-            "the-operator-token",
-            "https://dash.example.com/",
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
         )
     })
     .await
@@ -228,30 +242,39 @@ async fn the_dashboard_panel_shows_the_token_in_cleartext() {
 
     let body = page_of(&app, Some(TAB_DASHBOARD)).await;
     assert!(
-        body.contains(r#"id="dashboard-token""#),
-        "the token field must be on the page: {body}"
+        body.contains(r#"id="dashboard-node-key""#),
+        "the node key field must be on the page: {body}"
     );
     assert!(
-        body.contains(r#"value="the-operator-token""#),
-        "the token must be rendered in cleartext: {body}"
+        body.contains(r#"id="dashboard-access-token""#),
+        "the access token field must be on the page: {body}"
+    );
+    assert!(
+        body.contains(r#"value="the-operator-node-key""#),
+        "the node key must be rendered in cleartext: {body}"
+    );
+    assert!(
+        body.contains(r#"value="the-operator-access-token""#),
+        "the access token must be rendered in cleartext: {body}"
     );
 }
 
-/// The token is rendered only on the tab that shows it.
+/// The credentials are rendered only on the tab that shows them.
 ///
-/// The three panels share one HTML document, so the credential would
+/// The three panels share one HTML document, so a credential would
 /// ride along in the response of a tab that does not display it — in
 /// the page source, in the browser's history, in a screenshot of the
 /// gateway tab. The panel is always there; the **value** is not.
 #[tokio::test]
-async fn the_token_is_not_rendered_on_the_other_tabs() {
+async fn the_credentials_are_not_rendered_on_the_other_tabs() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
     app.with_db_res(|db| {
         pangolin_core::db::update_api_settings(
             db,
-            "the-operator-token",
-            "https://dash.example.com/",
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
         )
     })
     .await
@@ -260,28 +283,33 @@ async fn the_token_is_not_rendered_on_the_other_tabs() {
     for tab in [None, Some(TAB_GATEWAY), Some(TAB_REPUTATION)] {
         let body = page_of(&app, tab).await;
         assert!(
-            !body.contains("the-operator-token"),
-            "the token must not be rendered on the {tab:?} tab: {body}"
+            !body.contains("the-operator-node-key"),
+            "the node key must not be rendered on the {tab:?} tab: {body}"
+        );
+        assert!(
+            !body.contains("the-operator-access-token"),
+            "the access token must not be rendered on the {tab:?} tab: {body}"
         );
     }
 }
 
-/// An empty token field **clears** the stored token.
+/// An empty access token field **clears** the stored access token.
 #[tokio::test]
-async fn an_empty_token_field_clears_the_stored_token() {
+async fn an_empty_access_token_field_clears_the_stored_access_token() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
     app.with_db_res(|db| {
         pangolin_core::db::update_api_settings(
             db,
-            "the-operator-token",
-            "https://dash.example.com/",
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
         )
     })
     .await
     .expect("the row is written");
 
-    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_token=", Lang::En)
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_access_token=", Lang::En)
         .await
         .expect("the form is handled");
     assert_eq!(resp.status().as_u16(), 302);
@@ -294,22 +322,59 @@ async fn an_empty_token_field_clears_the_stored_token() {
     );
 
     assert_eq!(
-        stored_token(&app).await,
+        stored_access_token(&app).await,
         "",
-        "an empty token field must clear the stored token"
+        "an empty access token field must clear the stored access token"
+    );
+    assert_eq!(
+        stored_node_key(&app).await,
+        "the-operator-node-key",
+        "the access token field must not touch the node key"
     );
 }
 
-/// A form that does not mention the token at all keeps it.
+/// An empty node key field **keeps** the stored node key.
+///
+/// The node key is the node's identity on the channel: clearing it
+/// would enrol a second node under the same hostname. To change the
+/// identity, the operator fills in a different key (issue #366).
 #[tokio::test]
-async fn a_form_without_a_token_field_keeps_the_stored_token() {
+async fn an_empty_node_key_field_keeps_the_stored_node_key() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
     app.with_db_res(|db| {
         pangolin_core::db::update_api_settings(
             db,
-            "the-operator-token",
-            "https://dash.example.com/",
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_node_key=", Lang::En)
+        .await
+        .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(
+        stored_node_key(&app).await,
+        "the-operator-node-key",
+        "an empty node key field must keep the stored node key"
+    );
+}
+
+/// A form that does not mention the credentials at all keeps them.
+#[tokio::test]
+async fn a_form_without_a_credential_field_keeps_the_stored_credentials() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
         )
     })
     .await
@@ -320,55 +385,78 @@ async fn a_form_without_a_token_field_keeps_the_stored_token() {
         .expect("the form is handled");
     assert_eq!(resp.status().as_u16(), 302);
     assert_eq!(
-        stored_token(&app).await,
-        "the-operator-token",
-        "a form that does not mention the token must keep it"
+        stored_node_key(&app).await,
+        "the-operator-node-key",
+        "a form that does not mention the node key must keep it"
+    );
+    assert_eq!(
+        stored_access_token(&app).await,
+        "the-operator-access-token",
+        "a form that does not mention the access token must keep it"
     );
 }
 
-/// A `+` in the token survives the round trip byte for byte.
+/// A node key the operator sets by hand replaces the stored one.
+#[tokio::test]
+async fn a_node_key_the_operator_sets_replaces_the_stored_one() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let resp = handle_update_dashboard(
+        &app,
+        "csrf",
+        b"dashboard_node_key=the-new-node-key",
+        Lang::En,
+    )
+    .await
+    .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(stored_node_key(&app).await, "the-new-node-key");
+}
+
+/// A `+` in the access token survives the round trip byte for byte.
 ///
 /// The form's own encoding is what a browser sends: the
 /// `application/x-www-form-urlencoded` serializer percent-encodes
 /// everything but the unreserved characters, so a literal plus
 /// arrives as `%2B` and a space arrives as `+`.
 #[tokio::test]
-async fn a_token_with_a_plus_survives_the_round_trip() {
+async fn an_access_token_with_a_plus_survives_the_round_trip() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
 
     // What a browser sends for the value "ab+cd".
-    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_token=ab%2Bcd", Lang::En)
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_access_token=ab%2Bcd", Lang::En)
         .await
         .expect("the form is handled");
     assert_eq!(resp.status().as_u16(), 302);
     assert_eq!(
-        stored_token(&app).await,
+        stored_access_token(&app).await,
         "ab+cd",
         "the `+` must survive the round trip"
     );
 }
 
-/// A token pasted with a stray space is trimmed, not rewritten into a
-/// different credential.
+/// A credential pasted with a stray space is trimmed, not rewritten
+/// into a different one.
 ///
 /// The browser sends the trailing space as a `+`, and the form
 /// encoding's rule turns it back into a space — which the trim drops.
-/// A token that keeps a space would be refused by
+/// A credential that keeps a space would be refused by
 /// `is_valid_token`, so a trim that did not happen would either
-/// refuse a good token or store a broken one.
+/// refuse a good credential or store a broken one.
 #[tokio::test]
-async fn a_token_pasted_with_a_trailing_space_is_trimmed() {
+async fn an_access_token_pasted_with_a_trailing_space_is_trimmed() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
 
     // What a browser sends for the value "ab+cd ".
-    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_token=ab%2Bcd+", Lang::En)
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_access_token=ab%2Bcd+", Lang::En)
         .await
         .expect("the form is handled");
     assert_eq!(resp.status().as_u16(), 302);
     assert_eq!(
-        stored_token(&app).await,
+        stored_access_token(&app).await,
         "ab+cd",
         "the trailing space must be trimmed, not stored as a `+`"
     );
@@ -378,21 +466,22 @@ async fn a_token_pasted_with_a_trailing_space_is_trimmed() {
 /// field, and treating it as one would wipe the stored credential
 /// over a malformed body.
 #[tokio::test]
-async fn a_token_that_does_not_decode_is_refused() {
+async fn an_access_token_that_does_not_decode_is_refused() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
     app.with_db_res(|db| {
         pangolin_core::db::update_api_settings(
             db,
-            "the-operator-token",
-            "https://dash.example.com/",
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
         )
     })
     .await
     .expect("the row is written");
 
     // `%FF` is not valid UTF-8, so the value does not decode.
-    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_token=%FF", Lang::En)
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_access_token=%FF", Lang::En)
         .await
         .expect("the form is handled");
     assert_eq!(resp.status().as_u16(), 200, "the page is re-rendered");
@@ -402,27 +491,191 @@ async fn a_token_that_does_not_decode_is_refused() {
         "the error must be shown in the dashboard panel: {body}"
     );
     assert_eq!(
-        stored_token(&app).await,
-        "the-operator-token",
-        "a value that does not decode must not clear the stored token"
+        stored_access_token(&app).await,
+        "the-operator-access-token",
+        "a value that does not decode must not clear the stored access token"
+    );
+}
+
+/// A node key that does not decode is refused too.
+#[tokio::test]
+async fn a_node_key_that_does_not_decode_is_refused() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            Some("the-operator-node-key"),
+            Some("the-operator-access-token"),
+            Some("https://dash.example.com/"),
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_node_key=%FF", Lang::En)
+        .await
+        .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 200, "the page is re-rendered");
+    let body = body_of(resp).await;
+    assert!(
+        body.contains(r#"data-testid="dashboard-error""#),
+        "the error must be shown in the dashboard panel: {body}"
+    );
+    assert_eq!(
+        stored_node_key(&app).await,
+        "the-operator-node-key",
+        "a value that does not decode must not clear the stored node key"
+    );
+}
+
+/// A plain-HTTP dashboard address is accepted (issue #366).
+///
+/// The address is the operator's to fill in: a self-hosted deployment
+/// or a test environment has no certificate. The cost of a clear-text
+/// link is documented, not forbidden.
+#[tokio::test]
+async fn a_plain_http_dashboard_address_is_accepted() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let resp = handle_update_dashboard(
+        &app,
+        "csrf",
+        b"dashboard_dash_api=http%3A%2F%2Fdash.example.com%2Fapi%2Fv1%2F",
+        Lang::En,
+    )
+    .await
+    .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302, "the address is accepted");
+    let body = body_of(response(&app, Some(TAB_DASHBOARD)).await).await;
+    assert!(
+        body.contains("http://dash.example.com/api/v1/"),
+        "the address must be stored: {body}"
+    );
+}
+
+/// An address that does not speak http or https is still refused.
+#[tokio::test]
+async fn a_dashboard_address_with_an_unsupported_scheme_is_refused() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let resp = handle_update_dashboard(
+        &app,
+        "csrf",
+        b"dashboard_dash_api=ftp%3A%2F%2Fdash.example.com%2Fapi%2Fv1%2F",
+        Lang::En,
+    )
+    .await
+    .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 200, "the page is re-rendered");
+    let body = body_of(resp).await;
+    assert!(
+        body.contains(r#"data-testid="dashboard-error""#),
+        "the error must be shown in the dashboard panel: {body}"
+    );
+}
+
+/// A plain-HTTP address that leaves the machine is warned about on
+/// the card.
+///
+/// The address is allowed (issue #366), but the operator has to be
+/// told what it costs: the credentials and the command stream travel
+/// in clear text on such a link.
+#[tokio::test]
+async fn the_dashboard_card_warns_about_a_plaintext_remote_address() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            None,
+            None,
+            Some("http://dash.example.com/api/v1/"),
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    assert!(
+        body.contains(r#"data-testid="dashboard-plaintext-warning""#),
+        "the card must warn about a clear-text link: {body}"
+    );
+}
+
+/// A loopback plain-HTTP address is not warned about: nothing else
+/// can be on that link.
+#[tokio::test]
+async fn the_dashboard_card_does_not_warn_about_a_loopback_address() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            None,
+            None,
+            Some("http://127.0.0.1:8080/api/v1/"),
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    assert!(
+        !body.contains(r#"data-testid="dashboard-plaintext-warning""#),
+        "a loopback address must not be warned about: {body}"
+    );
+}
+
+/// A save that does not mention the node key must not blank a key
+/// the channel generated in the meantime.
+///
+/// The "keep" rule is "do not write the column at all" — not "write
+/// back what was read" (issue #366).
+#[tokio::test]
+async fn a_save_without_a_node_key_field_keeps_a_generated_node_key() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    // The channel generated a key and stored it.
+    app.with_db_res(|db| pangolin_core::db::store_node_key_if_absent(db, "the-generated-node-key"))
+        .await
+        .expect("the key is stored");
+
+    // A form that mentions only the access token.
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_access_token=the-token", Lang::En)
+        .await
+        .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302);
+
+    assert_eq!(
+        stored_node_key(&app).await,
+        "the-generated-node-key",
+        "a form that does not mention the node key must not blank it"
     );
 }
 
 // ── The error slots (issue #364) ───────────────────────────────────────────
 
-/// Each panel has its own error slot: a message about the bearer
-/// token belongs next to the token field, not in a panel the operator
+/// Each panel has its own error slot: a message about a credential
+/// belongs next to the credential field, not in a panel the operator
 /// did not submit.
 #[tokio::test]
 async fn the_dashboard_error_lands_in_the_dashboard_panel() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
 
-    // A token with a space cannot travel in a request header, so it
-    // is refused at the door.
-    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_token=the%20token", Lang::En)
-        .await
-        .expect("the form is handled");
+    // A credential with a space cannot travel in a request header, so
+    // it is refused at the door.
+    let resp = handle_update_dashboard(
+        &app,
+        "csrf",
+        b"dashboard_access_token=the%20token",
+        Lang::En,
+    )
+    .await
+    .expect("the form is handled");
     assert_eq!(resp.status().as_u16(), 200, "the page is re-rendered");
     let body = body_of(resp).await;
     assert!(

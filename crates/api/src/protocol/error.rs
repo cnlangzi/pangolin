@@ -22,10 +22,14 @@ pub mod codes {
     pub const TIMESTAMP_OUT_OF_WINDOW: &str = "timestamp_out_of_window";
     /// The bearer token does not match.
     pub const INVALID_TOKEN: &str = "invalid_token";
+    /// The organisation's access token was refused.
+    ///
+    /// The access token is the **enrolment** token (issue #366): the
+    /// dashboard refuses to register a node with one it does not
+    /// know, or one that was rotated or revoked.
+    pub const INVALID_ACCESS_TOKEN: &str = "invalid_access_token";
     /// The nonce was already used inside the window.
     pub const REPLAYED_NONCE: &str = "replayed_nonce";
-    /// The Ed25519 signature does not verify.
-    pub const INVALID_SIGNATURE: &str = "invalid_signature";
     /// The requested resource does not exist.
     pub const NOT_FOUND: &str = "not_found";
     /// The resource already exists.

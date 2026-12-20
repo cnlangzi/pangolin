@@ -409,7 +409,7 @@
             <div>
               <div class="text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">{{ lang.t("settings.dashboard.status") }}</div>
               <p class="text-xs text-slate-500 dark:text-slate-400" data-testid="dashboard-status">
-                {% if !dashboard.has_token %}
+                {% if !dashboard.has_node_key && !dashboard.has_access_token %}
                 {{ lang.t("settings.dashboard.status_not_configured") }}
                 {% else %}
                 {% if dashboard.online %}
@@ -419,7 +419,7 @@
                 {% endif %}
                 {% endif %}
               </p>
-              {% if dashboard.has_token %}
+              {% if dashboard.has_node_key || dashboard.has_access_token %}
               <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
                 {{ lang.t("settings.dashboard.status_last_handshake") }}
                 {% if dashboard.last_handshake_at.is_empty() %}
@@ -448,11 +448,27 @@
               <span class="font-mono" data-testid="dashboard-effective-dash-api">{{ dashboard.effective_dash_api }}</span>
               {{ lang.t("settings.dashboard.dash_api_in_force") }}
             </p>
+            {# A plain-HTTP address that leaves the machine is allowed
+               (issue #366) — but the operator has to know what it
+               costs: the credentials and the command stream travel in
+               clear text there. #}
+            {% if dashboard.plaintext_remote %}
+            <p class="text-xs text-amber-600 dark:text-amber-400 mt-1" data-testid="dashboard-plaintext-warning">
+              {{ lang.t("settings.dashboard.plaintext_warning") }}
+            </p>
+            {% endif %}
           </div>
 
-          {# The token is shown in cleartext: the operator has to be able
-             to read the credential the dashboard handed them, and to
-             correct it by hand. An empty field clears the token.
+          {# The node key is shown in cleartext: the operator has to be
+             able to read the identity the gateway generated, and to
+             correct it by hand when the dashboard issued one of its
+             own. An empty field **keeps** the stored key — the key is
+             the node's identity, and clearing it would enrol a second
+             node under the same hostname.
+
+             The access token is shown in cleartext too: it is the
+             enrolment token the dashboard handed the operator, and an
+             empty field **clears** it.
 
              The **value** is rendered only when the dashboard panel is
              the open one: the panel itself is always in the HTML (the
@@ -460,12 +476,22 @@
              no business riding along in the response of a tab that
              does not show it. #}
           <div>
-            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-token">{{ lang.t("settings.dashboard.token") }}</label>
-            <input type="text" name="dashboard_token" id="dashboard-token" value="{% if active_tab == "dashboard" %}{{ dashboard.token }}{% endif %}"
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-node-key">{{ lang.t("settings.dashboard.node_key") }}</label>
+            <input type="text" name="dashboard_node_key" id="dashboard-node-key" value="{% if active_tab == "dashboard" %}{{ dashboard.node_key }}{% endif %}"
               autocomplete="off" spellcheck="false"
               class="w-full max-w-xl rounded-lg px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              {{ lang.t("settings.dashboard.token_hint_1") }} {{ lang.t("settings.dashboard.token_hint_2") }}
+              {{ lang.t("settings.dashboard.node_key_hint_1") }} {{ lang.t("settings.dashboard.node_key_hint_2") }}
+            </p>
+          </div>
+
+          <div>
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="dashboard-access-token">{{ lang.t("settings.dashboard.access_token") }}</label>
+            <input type="text" name="dashboard_access_token" id="dashboard-access-token" value="{% if active_tab == "dashboard" %}{{ dashboard.access_token }}{% endif %}"
+              autocomplete="off" spellcheck="false"
+              class="w-full max-w-xl rounded-lg px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              {{ lang.t("settings.dashboard.access_token_hint_1") }} {{ lang.t("settings.dashboard.access_token_hint_2") }}
             </p>
           </div>
         </div>

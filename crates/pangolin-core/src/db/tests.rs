@@ -18,19 +18,28 @@ fn dt(s: &str) -> DateTime<Utc> {
 }
 
 /// The `api_config` table carries exactly the columns of the
-/// outbound dashboard channel (issue #262, R10) — and no instance id
-/// any more (issue #364): the node id is the hostname, read at
-/// runtime.
+/// outbound dashboard channel (issue #262, R10) — the node key and the
+/// access token (issue #366) — and no instance id any more (issue
+/// #364): the node id is the hostname, read at runtime.
+///
+/// The **order** of the columns is not pinned: SQLite appends a new
+/// column at the end of the table, so the physical order follows the
+/// append-only migrations. What matters is the set of columns — and
+/// that the row type carries exactly the same five.
 #[test]
 fn the_api_config_table_has_the_outbound_channel_columns() {
     let conn = make_conn();
     let mut stmt = conn.prepare("PRAGMA table_info(api_config)").unwrap();
-    let columns: Vec<String> = stmt
+    let mut columns: Vec<String> = stmt
         .query_map([], |row| row.get(1))
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(columns, vec!["id", "token", "dash_api", "updated_at"]);
+    columns.sort();
+    assert_eq!(
+        columns,
+        vec!["access_token", "dash_api", "id", "node_key", "updated_at"]
+    );
 }
 
 /// The V16 migration keeps the instance id and drops the old
@@ -66,8 +75,12 @@ fn the_api_config_migration_keeps_the_instance_id_and_drops_the_hash() {
         )
         .expect("the row survived");
     assert_eq!(instance_id, "the-instance");
+    // The row is read through the current row type, so the remaining
+    // migrations are applied first: V19 drops the instance id and V20
+    // drops the token.
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 20).unwrap();
     let row = get_api_config(&conn).unwrap().expect("the row survived");
-    assert_eq!(row.token, "", "the old hash cannot become the token");
+    assert_eq!(row.node_key, "", "the old hash cannot become the token");
     assert_eq!(row.dash_api, "", "the dash API is set by the operator");
 }
 
@@ -91,6 +104,50 @@ fn the_api_config_migration_drops_the_instance_id_and_keeps_the_channel_state() 
 
     crate::embedded_migrations::run_migrations_up_to(&mut conn, 19).unwrap();
 
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(api_config)").unwrap();
+        stmt.query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert!(
+        !columns.contains(&"instance_id".to_string()),
+        "the instance id column is gone: {columns:?}"
+    );
+
+    // V20 drops the token and adds the node key — the old shared
+    // secret is dead, so it is not carried over (issue #366).
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 20).unwrap();
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert_eq!(
+        row.node_key, "",
+        "the old token is dead — it is not carried over as the node key"
+    );
+    assert_eq!(row.dash_api, "https://dash.example.com/api/v1/");
+    assert_eq!(row.updated_at, "2026-01-01T00:00:00Z");
+}
+
+/// The V20 migration drops the token and adds the node key and the
+/// access token (issue #366).
+///
+/// The old shared token is **not** carried over: the dashboard does
+/// not know it any more, and a node that presents it would be
+/// refused — a node key the settings page cannot even clear.
+#[test]
+fn the_api_config_migration_drops_the_token_and_adds_the_node_key() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 19).unwrap();
+    conn.execute(
+        "INSERT INTO api_config (id, token, dash_api, updated_at)
+         VALUES (1, 'the-old-shared-token', 'https://dash.example.com/api/v1/',
+                 '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 20).unwrap();
+
     let mut stmt = conn.prepare("PRAGMA table_info(api_config)").unwrap();
     let columns: Vec<String> = stmt
         .query_map([], |row| row.get(1))
@@ -98,14 +155,88 @@ fn the_api_config_migration_drops_the_instance_id_and_keeps_the_channel_state() 
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     assert!(
-        !columns.contains(&"instance_id".to_string()),
-        "the instance id column is gone: {columns:?}"
+        !columns.contains(&"token".to_string()),
+        "the token column is gone: {columns:?}"
+    );
+    assert!(
+        columns.contains(&"node_key".to_string()),
+        "the node key column is there: {columns:?}"
+    );
+    assert!(
+        columns.contains(&"access_token".to_string()),
+        "the access token column is there: {columns:?}"
     );
 
     let row = get_api_config(&conn).unwrap().expect("the row survived");
-    assert_eq!(row.token, "the-token");
+    assert_eq!(
+        row.node_key, "",
+        "the old token is not carried over — the dashboard does not know it"
+    );
+    assert_eq!(
+        row.access_token, "",
+        "the access token is the operator's to fill in"
+    );
     assert_eq!(row.dash_api, "https://dash.example.com/api/v1/");
     assert_eq!(row.updated_at, "2026-01-01T00:00:00Z");
+}
+
+/// The settings form writes **only** the columns it carries
+/// (issue #366).
+///
+/// A form that does not mention the node key must not blank a key
+/// the channel generated in the meantime: "keep the stored value"
+/// means "do not write the column at all", not "write back what was
+/// read".
+#[test]
+fn update_api_settings_writes_only_the_columns_it_carries() {
+    let conn = make_conn();
+    ensure_api_config(&conn).unwrap();
+    update_api_settings(
+        &conn,
+        Some("the-node-key"),
+        Some("the-access-token"),
+        Some("https://dash.example.com/api/v1/"),
+    )
+    .unwrap();
+
+    // A form that mentions the access token only.
+    update_api_settings(&conn, None, Some("another-token"), None).unwrap();
+
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert_eq!(
+        row.node_key, "the-node-key",
+        "a form that does not mention the node key must not touch it"
+    );
+    assert_eq!(row.access_token, "another-token");
+    assert_eq!(
+        row.dash_api, "https://dash.example.com/api/v1/",
+        "a form that does not mention the address must not touch it"
+    );
+}
+
+/// The channel's key generation never overwrites a key the operator
+/// pasted in the meantime (issue #366).
+#[test]
+fn store_node_key_if_absent_does_not_overwrite_an_existing_key() {
+    let conn = make_conn();
+    ensure_api_config(&conn).unwrap();
+    update_api_settings(&conn, Some("the-operator-key"), None, None).unwrap();
+
+    assert!(
+        !store_node_key_if_absent(&conn, "the-generated-key").unwrap(),
+        "an existing key must not be overwritten"
+    );
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert_eq!(row.node_key, "the-operator-key");
+
+    // And it does fill an empty column.
+    update_api_settings(&conn, Some(""), None, None).unwrap();
+    assert!(
+        store_node_key_if_absent(&conn, "the-generated-key").unwrap(),
+        "an empty column must be filled"
+    );
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert_eq!(row.node_key, "the-generated-key");
 }
 
 /// The per-site bot list round trips: what was written is what
@@ -198,15 +329,17 @@ fn schema_version_table_tracks_applied_migrations() {
     // for the outbound dashboard channel of issue #262; V17 adds the
     // revision counters of the two global singletons for issue #273;
     // V18 adds the tun row's last connection error for issue #285;
-    // V19 drops the api_config instance id for issue #364.)
+    // V19 drops the api_config instance id for issue #364; V20
+    // renames the api_config token to the node key and adds the
+    // access token for issue #366.)
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM refinery_schema_history", [], |r| {
             r.get(0)
         })
         .expect("refinery_schema_history must exist after migrate()");
     assert_eq!(
-        count, 19,
-        "expected V1 + V2 + V3 + V4 + V5 + V6 + V7 + V8 + V9 + V10 + V11 + V12 + V13 + V14 + V15 + V16 + V17 + V18 + V19 to be applied"
+        count, 20,
+        "expected V1 + V2 + V3 + V4 + V5 + V6 + V7 + V8 + V9 + V10 + V11 + V12 + V13 + V14 + V15 + V16 + V17 + V18 + V19 + V20 to be applied"
     );
 
     // Verify V2 is recorded.

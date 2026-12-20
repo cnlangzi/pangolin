@@ -1,17 +1,9 @@
-//! The signatures of the dashboard channel (issue #262).
+//! The credentials and the signature of the dashboard channel (issue
+//! #262, reworked by issue #366).
 //!
-//! The channel between the node and the dashboard carries **two**
-//! signatures, one per direction:
+//! The channel between the node and the dashboard carries **one**
+//! signature — the dashboard's:
 //!
-//! * **node → dashboard** — the node proves it holds the shared token
-//!   by signing the canonical string of its request with
-//!   **HMAC-SHA256** under that token. The canonical string carries
-//!   `sha256_hex(token)` rather than the token, and the HMAC binds the
-//!   timestamp, the nonce and the body — so a captured request cannot
-//!   be replayed or edited. The token itself does cross the network,
-//!   as the bearer credential of the `Authorization` header: the
-//!   channel is a TLS session, and the token never leaves it in clear
-//!   text.
 //! * **dashboard → node** — the dashboard proves it holds the
 //!   dashboard's private key by signing the canonical string of its
 //!   response with **Ed25519**. The node verifies it against the
@@ -19,18 +11,20 @@
 //!   that reads a key file and no configuration knob that replaces
 //!   it, so changing the dashboard's key means a new release.
 //!
+//! The node's own direction carries **no** signature any more
+//! (issue #366): the node key travels as the bearer credential of the
+//! `Authorization` header, so a signature under the same key would
+//! say nothing the bearer does not. What is left of the node's side
+//! is the three headers the dashboard needs — the bearer, the
+//! timestamp and the nonce — plus the two enrolment headers of the
+//! connect request.
+//!
 //! `ring` is the crypto library for Ed25519: it is already in the
 //! tree (rustls' provider), so the API adds no new crate to the build.
-//! The HMAC comes from `hmac` — also already in the tree (the DNS
-//! provider's request signing).
 
 use std::sync::Arc;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hmac::{Hmac, KeyInit, Mac};
 use ring::signature::{ED25519, KeyPair as _, UnparsedPublicKey};
-use sha2::Sha256;
 
 /// The length of an Ed25519 public key, in bytes.
 pub const PUBLIC_KEY_LEN: usize = 32;
@@ -50,14 +44,24 @@ pub const DASHBOARD_PUBLIC_KEY_HEX: &str = include_str!("../dashboard.pub");
 
 // ---- The headers of the channel ----------------------------------------
 
-/// The header carrying the bearer token.
+/// The header carrying the bearer credential — the node key.
 pub const HEADER_AUTHORIZATION: &str = "authorization";
 /// The header carrying the node's request timestamp.
 pub const HEADER_NODE_TS: &str = "x-pangolin-node-ts";
 /// The header carrying the node's request nonce.
 pub const HEADER_NODE_NONCE: &str = "x-pangolin-node-nonce";
-/// The header carrying the node's HMAC-SHA256 signature.
-pub const HEADER_NODE_SIG: &str = "x-pangolin-node-sig";
+/// The header carrying the organisation's **access token**.
+///
+/// Only the connect request carries it: it is the enrolment token.
+/// The node presents it on **every** connect request for as long as it
+/// is configured — the dashboard consults it only for a node key it
+/// does not know yet, and ignores it for one it already knows.
+pub const HEADER_ACCESS_TOKEN: &str = "x-pangolin-access-token";
+/// The header carrying the node's hostname.
+///
+/// Readable information only — the hostname is not the node's
+/// identity and takes part in no check.
+pub const HEADER_NODE_HOSTNAME: &str = "x-pangolin-node-hostname";
 /// The header carrying the dashboard's response timestamp.
 pub const HEADER_DASHBOARD_TS: &str = "x-pangolin-dashboard-ts";
 /// The header carrying the dashboard's echoed nonce.
@@ -118,9 +122,10 @@ pub fn verify(public_key: &[u8; PUBLIC_KEY_LEN], message: &[u8], signature: &[u8
 /// Sign `message` with the Ed25519 seed.
 ///
 /// The seed is the 32-byte private key. The dashboard holds it; the
-/// node never does. This lives in the crate because the reference
-/// client — the implementation the dashboard side mirrors — has to
-/// sign.
+/// node never does. It lives in the crate so the **specification**
+/// has one executable copy of it: the dashboard side has moved into
+/// its own repository, and this is the half of the protocol the node
+/// has to be able to check.
 pub fn sign_with_seed(seed: &[u8; 32], message: &[u8]) -> Option<Vec<u8>> {
     let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed).ok()?;
     let sig = pair.sign(message);
@@ -133,22 +138,6 @@ pub fn public_key_from_seed(seed: &[u8; 32]) -> Option<[u8; PUBLIC_KEY_LEN]> {
     let mut key = [0u8; PUBLIC_KEY_LEN];
     key.copy_from_slice(pair.public_key().as_ref());
     Some(key)
-}
-
-/// The HMAC-SHA256 signature of `message` under `key`, base64url
-/// encoded.
-///
-/// The node signs its requests with the **token** as the key, so the
-/// dashboard can recompute the signature and compare it.
-///
-/// The signature binds the timestamp, the nonce and the body, so a
-/// captured request cannot be replayed at the dashboard or edited on
-/// the way. The token itself is the credential of the channel: it
-/// travels in the `Authorization` header, inside the TLS session.
-pub fn hmac_sha256_b64url(key: &[u8], message: &[u8]) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts a key of any length");
-    mac.update(message);
-    URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 }
 
 /// Something that can verify the dashboard's signature.

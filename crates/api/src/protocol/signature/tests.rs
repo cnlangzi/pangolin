@@ -81,20 +81,6 @@ fn comments_and_blank_lines_are_ignored_when_parsing() {
     assert_eq!(parsed, embedded_dashboard_key());
 }
 
-#[test]
-fn the_hmac_is_the_keyed_digest_of_the_message() {
-    // A known-answer test: the same key and message always produce
-    // the same signature, and a different message does not.
-    let sig = hmac_sha256_b64url(b"the-token", b"the-message");
-    assert_eq!(sig, hmac_sha256_b64url(b"the-token", b"the-message"));
-    assert_ne!(sig, hmac_sha256_b64url(b"the-token", b"other-message"));
-    assert_ne!(sig, hmac_sha256_b64url(b"other-token", b"the-message"));
-    // base64url without padding.
-    assert!(!sig.contains('='));
-    assert!(!sig.contains('+'));
-    assert!(!sig.contains('/'));
-}
-
 /// The embedded verifier and the free function agree.
 #[test]
 fn the_embedded_verifier_verifies_a_real_signature() {

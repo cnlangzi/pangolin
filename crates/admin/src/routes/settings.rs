@@ -175,13 +175,19 @@ async fn dashboard_view(app: &Arc<App>) -> DashboardApiView {
         Some(row) => {
             // The effective address is read before the row is moved.
             let effective_dash_api = row.effective_dash_api().to_string();
-            let has_token = !row.token.is_empty();
+            let has_node_key = !row.node_key.trim().is_empty();
+            let has_access_token = !row.access_token.trim().is_empty();
             DashboardApiView {
                 node_id,
                 dash_api: row.dash_api,
+                plaintext_remote: pangolin_core::credential::is_plaintext_remote(
+                    &effective_dash_api,
+                ),
                 effective_dash_api,
-                token: row.token,
-                has_token,
+                node_key: row.node_key,
+                has_node_key,
+                access_token: row.access_token,
+                has_access_token,
                 online: status.online,
                 last_handshake_at: status.last_handshake_at.unwrap_or_default(),
                 last_error: status.last_error.unwrap_or_default(),
@@ -191,8 +197,11 @@ async fn dashboard_view(app: &Arc<App>) -> DashboardApiView {
             node_id,
             dash_api: String::new(),
             effective_dash_api: pangolin_core::db::DEFAULT_DASH_API.to_string(),
-            token: String::new(),
-            has_token: false,
+            plaintext_remote: false,
+            node_key: String::new(),
+            has_node_key: false,
+            access_token: String::new(),
+            has_access_token: false,
             online: false,
             last_handshake_at: String::new(),
             last_error: String::new(),
@@ -200,26 +209,80 @@ async fn dashboard_view(app: &Arc<App>) -> DashboardApiView {
     }
 }
 
+/// What an **empty** field means for a credential.
+#[derive(Debug, Clone, Copy)]
+enum EmptyField {
+    /// The stored value is cleared.
+    Clears,
+    /// The stored value is kept.
+    Keeps,
+}
+
+/// Read one of the dashboard card's credentials out of the form.
+///
+/// `Ok(None)` means "keep the stored value": the field was absent, or
+/// it was empty and `empty` says the value is kept. `Ok(Some(value))`
+/// is the value to write. `Err(())` means the value did not decode or
+/// cannot travel in a request header — the caller shows the error.
+///
+/// The value is read with the **form encoding's own rule** for `+`: a
+/// `+` in the body is a space, and a literal plus arrives
+/// percent-encoded (`%2B`). That is what a browser sends — the
+/// `application/x-www-form-urlencoded` serializer percent-encodes
+/// everything but the unreserved characters and writes a space as a
+/// `+` — so a credential that carries a plus round-trips byte for
+/// byte, and a credential pasted with a stray space is trimmed
+/// instead of being silently rewritten into a different one. A client
+/// that wants a literal plus in a non-browser body has to write
+/// `%2B`, exactly as the content type says.
+fn read_credential(body: &[u8], field: &str, empty: EmptyField) -> Result<Option<String>, ()> {
+    match super::helpers::form_field(body, field, /* plus_as_space */ true) {
+        super::helpers::FormField::Absent => Ok(None),
+        super::helpers::FormField::Undecodable => Err(()),
+        super::helpers::FormField::Value(value) => {
+            let submitted = value.trim();
+            if submitted.is_empty() {
+                return Ok(match empty {
+                    EmptyField::Clears => Some(String::new()),
+                    EmptyField::Keeps => None,
+                });
+            }
+            // The credential travels in an HTTP header on every request,
+            // so it has to be a value a header can carry. One that is
+            // not would kill the channel on its first request.
+            if !pangolin_core::credential::is_valid_token(submitted) {
+                return Err(());
+            }
+            Ok(Some(submitted.to_string()))
+        }
+    }
+}
+
 /// `POST /settings/dashboard` — the dashboard channel's settings.
 ///
-/// The bearer token is rendered **in cleartext** (issue #364): the
-/// operator has to be able to read the credential the dashboard handed
-/// them. The field's meaning is:
+/// The two credentials are rendered **in cleartext** (issue #364): the
+/// operator has to be able to read the node key the gateway
+/// generated, and the access token the dashboard handed them.
+///
+/// The node key's field means:
+///
+/// * a value → the key is replaced by it;
+/// * an empty field or no field at all → the stored key is **kept**.
+///
+/// The node key is the node's **identity** on the channel: clearing
+/// it would enrol a second node under the same hostname. To change
+/// the identity, the operator fills in a different key.
+///
+/// The access token's field means:
 ///
 /// * a value → the token is replaced by it;
 /// * an empty field → the token is **cleared**;
 /// * no field at all → the stored token is kept.
 ///
-/// The token is read with the **form encoding's own rule** for `+`:
-/// a `+` in the body is a space, and a literal plus arrives
-/// percent-encoded (`%2B`). That is what a browser sends — the
-/// `application/x-www-form-urlencoded` serializer percent-encodes
-/// everything but the unreserved characters and writes a space as a
-/// `+` — so a token that carries a plus round-trips byte for byte,
-/// and a token pasted with a stray space is trimmed instead of being
-/// silently rewritten into a different credential. A client that
-/// wants a literal plus in a non-browser body has to write `%2B`,
-/// exactly as the content type says.
+/// A field the form does not mention is **not written at all** — not
+/// written back with the value this handler read. The channel may
+/// have stored a node key in the meantime, and a form that never
+/// mentioned the key must not blank it.
 pub async fn handle_update_dashboard(
     app: &Arc<App>,
     csrf: &str,
@@ -231,7 +294,7 @@ pub async fn handle_update_dashboard(
     let row = app
         .with_db_or(|db| pangolin_core::db::get_api_config(db).unwrap_or(None))
         .await;
-    let Some(row) = row else {
+    if row.is_none() {
         return render_with_dashboard_error(
             app,
             csrf,
@@ -239,57 +302,54 @@ pub async fn handle_update_dashboard(
             lang,
         )
         .await;
+    }
+
+    // The node key: present-and-filled replaces it, present-and-empty
+    // or absent keeps it. A value that does not decode is refused — it
+    // is not an empty field, and treating it as one would wipe the
+    // stored identity over a malformed body.
+    let node_key = match read_credential(body, "dashboard_node_key", EmptyField::Keeps) {
+        Ok(value) => value,
+        Err(()) => {
+            return render_with_dashboard_error(
+                app,
+                csrf,
+                &lang.t("settings.dashboard.bad_token"),
+                lang,
+            )
+            .await;
+        }
     };
 
-    // The token: present-and-empty clears it, present-and-filled
-    // replaces it, absent keeps it. A value that does not decode is
-    // refused — it is not an empty field, and treating it as one
-    // would wipe the stored credential over a malformed body.
-    let token =
-        match super::helpers::form_field(body, "dashboard_token", /* plus_as_space */ true) {
-            super::helpers::FormField::Absent => row.token.clone(),
-            super::helpers::FormField::Undecodable => {
-                return render_with_dashboard_error(
-                    app,
-                    csrf,
-                    &lang.t("settings.dashboard.bad_token"),
-                    lang,
-                )
-                .await;
-            }
-            super::helpers::FormField::Value(value) => {
-                let submitted = value.trim();
-                if submitted.is_empty() {
-                    String::new()
-                } else {
-                    // The token travels in an HTTP header on every request, so it
-                    // has to be a value a header can carry. A token that is not
-                    // would kill the channel on its first request.
-                    if !pangolin_core::credential::is_valid_token(submitted) {
-                        return render_with_dashboard_error(
-                            app,
-                            csrf,
-                            &lang.t("settings.dashboard.bad_token"),
-                            lang,
-                        )
-                        .await;
-                    }
-                    submitted.to_string()
-                }
-            }
-        };
+    // The access token: present-and-empty clears it, present-and-filled
+    // replaces it, absent keeps it.
+    let access_token = match read_credential(body, "dashboard_access_token", EmptyField::Clears) {
+        Ok(value) => value,
+        Err(()) => {
+            return render_with_dashboard_error(
+                app,
+                csrf,
+                &lang.t("settings.dashboard.bad_token"),
+                lang,
+            )
+            .await;
+        }
+    };
 
     // The dashboard's API base address. An empty field clears it, so
     // the built-in default is in force again; a form that does not
     // mention the field at all keeps the stored one.
-    let dash_api = match params.get("dashboard_dash_api") {
-        Some(value) => value.trim().to_string(),
-        None => row.dash_api.clone(),
-    };
-    // The channel carries the token, so the address has to be one the
-    // token may travel to: https, or plain HTTP on the loopback.
-    if !dash_api.is_empty()
-        && let Err(e) = pangolin_core::credential::validate_dash_api(&dash_api)
+    let dash_api = params
+        .get("dashboard_dash_api")
+        .map(|value| value.trim().to_string());
+    // The address has to be one the channel may dial: an http or an
+    // https URL. The protocol does not insist on TLS — the address is
+    // the operator's to fill in (issue #366) — but a scheme that is
+    // neither is a typo, and a typo is refused here rather than at
+    // the dial.
+    if let Some(value) = dash_api.as_deref()
+        && !value.is_empty()
+        && let Err(e) = pangolin_core::credential::validate_dash_api(value)
     {
         let message = match e {
             pangolin_core::credential::DashApiError::NotAUrl => {
@@ -298,7 +358,7 @@ pub async fn handle_update_dashboard(
             pangolin_core::credential::DashApiError::NoHost => {
                 lang.t("settings.dashboard.bad_dash_api_host")
             }
-            pangolin_core::credential::DashApiError::NotSecure => {
+            pangolin_core::credential::DashApiError::UnsupportedScheme => {
                 lang.t("settings.dashboard.bad_dash_api_scheme")
             }
         };
@@ -306,11 +366,18 @@ pub async fn handle_update_dashboard(
     }
 
     {
-        // Only the two columns this form owns are written.
+        // Only the columns this form carries are written.
         //
         // The write runs on the blocking pool (issue #254).
         let written = app
-            .with_db_res(move |db| pangolin_core::db::update_api_settings(db, &token, &dash_api))
+            .with_db_res(move |db| {
+                pangolin_core::db::update_api_settings(
+                    db,
+                    node_key.as_deref(),
+                    access_token.as_deref(),
+                    dash_api.as_deref(),
+                )
+            })
             .await;
         if let Err(e) = written {
             return render_with_dashboard_error(

@@ -12,15 +12,17 @@
 //!   dashboard instead of exposing a management port. A gateway behind
 //!   a NAT — or on a private network — is reachable, because it is the
 //!   one that opens the connection;
-//! * its own authentication: the node signs every request it sends
-//!   with an HMAC-SHA256 under the shared token, and the dashboard
-//!   signs every response with its Ed25519 key. The node verifies that
-//!   key against the one **compiled into the binary**.
+//! * its own authentication: the node presents its **node key** as the
+//!   bearer credential (issue #366 — the node's requests carry no
+//!   signature any more), and the dashboard signs every response with
+//!   its Ed25519 key. The node verifies that key against the one
+//!   **compiled into the binary**.
 //!
 //! ## The pieces
 //!
-//! * [`protocol`] — the wire protocol: the canonical string, the two
-//!   signatures, the replay cache and the error envelope.
+//! * [`protocol`] — the wire protocol: the canonical string, the
+//!   credentials of the channel, the dashboard's signature and the
+//!   error envelope.
 //! * [`dto`] — the request bodies and the response views.
 //! * [`server`] — the router and the handlers.
 //! * [`client`] — the reference client the dashboard side mirrors.

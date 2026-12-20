@@ -7,12 +7,12 @@
 //! string.
 //!
 //! ```text
-//! PANGOLIN-API-V3\n
+//! PANGOLIN-API-V4\n
 //! {METHOD}\n
 //! {PATH}\n
 //! {TS}\n
 //! {NONCE}\n
-//! {sha256_hex(token)}\n
+//! {sha256_hex(bearer)}\n
 //! {sha256_hex(body)}\n
 //! ```
 //!
@@ -22,27 +22,26 @@
 //!   puts on the wire.
 //! * `TS` — the decimal Unix timestamp in seconds.
 //! * `NONCE` — the nonce, verbatim.
-//! * `sha256_hex(token)` — the SHA-256 hex digest of the bearer token.
-//!   The token is the shared secret of the channel: the node signs
-//!   with it, the dashboard verifies with it, and neither puts it on
-//!   the wire.
+//! * `sha256_hex(bearer)` — the SHA-256 hex digest of the bearer
+//!   credential — the node key (issue #366). The dashboard signs its
+//!   answers over the same digest, so the node can verify them
+//!   against the key it holds.
 //! * `sha256_hex(body)` — the SHA-256 hex digest of the raw request
 //!   body. An empty body hashes the empty string.
 //!
-//! The **v3** prefix marks the write semantics of issue #273: the
-//! two global singletons are **replaced** by a dashboard write
-//! instead of merged, so a dashboard written against v2 would
-//! silently clear the fields it does not mention. The shape of the
-//! string did not change — the version line names the protocol so a
-//! future change to the shape cannot be produced by an old client by
-//! accident.
+//! The **v4** prefix marks the enrolment protocol of issue #366: the
+//! endpoints were renamed, the node's requests are no longer signed,
+//! and the node key is the node's own identity. The shape of the
+//! string did not change otherwise — the version line names the
+//! protocol so a future change to the shape cannot be produced by an
+//! old client by accident.
 
 use sha2::{Digest, Sha256};
 
 /// The first line of every canonical string. It names the protocol
-/// version, so a future v4 can change the shape without a v3 client
-/// ever producing a v4 string by accident.
-pub const CANONICAL_PREFIX: &str = "PANGOLIN-API-V3";
+/// version, so a future v5 can change the shape without a v4 client
+/// ever producing a v5 string by accident.
+pub const CANONICAL_PREFIX: &str = "PANGOLIN-API-V4";
 
 /// How far the request's timestamp may be from the node's clock, in
 /// seconds. A request older or newer than that is refused.
@@ -77,8 +76,8 @@ pub struct CanonicalRequest<'a> {
     pub ts: i64,
     /// The nonce.
     pub nonce: &'a str,
-    /// The bearer token.
-    pub token: &'a str,
+    /// The bearer credential — the node key.
+    pub bearer: &'a str,
     /// The raw request body.
     pub body: &'a [u8],
 }
@@ -98,7 +97,7 @@ pub fn canonical_string(req: &CanonicalRequest<'_>) -> String {
     out.push('\n');
     out.push_str(req.nonce);
     out.push('\n');
-    out.push_str(&sha256_hex(req.token.as_bytes()));
+    out.push_str(&sha256_hex(req.bearer.as_bytes()));
     out.push('\n');
     out.push_str(&sha256_hex(req.body));
     out.push('\n');
