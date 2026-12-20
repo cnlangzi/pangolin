@@ -142,6 +142,12 @@ breaks a contract an operator already depends on.
     directory or be named `tests.rs`: it would leave the scan without a word.
     ([codeql](.github/workflows/codeql.yml))
 
+### Compatibility
+
+20. **No compatibility work nobody asked for.** A change drops the old code
+    path, the old data and the old wording instead of carrying them along; the
+    user asks for compatibility, and rules 6, 8 and 9 ask for it themselves.
+
 ## Documentation Rules
 
 1. **The document is the source of truth, the code follows it.** A behaviour
