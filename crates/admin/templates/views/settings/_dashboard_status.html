@@ -2,11 +2,13 @@
 {# #}
 {# Refreshed through htmx from GET /api/settings/dashboard/status: the #}
 {# operator must not have to reload the page to see the channel come #}
-{# up.  The block replaces itself, so it carries its own poll — and    #}
-{# the "reconnect now" button points at a form that lives outside the #}
-{# settings form (a nested form is invalid HTML, and a button that   #}
-{# submitted the settings form would carry the access token with it). #}
-<div data-testid="dashboard-status"
+{# up.  The block replaces itself, so it carries its own poll.        #}
+{# #}
+{# Nothing interactive lives inside it: the block is destroyed and    #}
+{# recreated every three seconds, and a button that vanishes under   #}
+{# the pointer swallows the click.  The "reconnect now" button is a   #}
+{# sibling of this block, in the page's left column.                   #}
+<div id="dashboard-status" data-testid="dashboard-status"
      hx-get="/api/settings/dashboard/status"
      hx-trigger="every 3s"
      hx-swap="outerHTML"
@@ -54,9 +56,5 @@
   </p>
   {% endif %}
 
-  <button type="submit" form="dashboard-reconnect-form" data-testid="dashboard-reconnect"
-          class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
-    {{ lang.t("settings.dashboard.reconnect") }}
-  </button>
   {% endif %}
 </div>

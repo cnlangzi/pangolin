@@ -52,10 +52,12 @@ over the other.
 The operator may not type a key, for one reason: a key of their own
 would be an identity the dashboard has never seen, and a node that
 loses its key without an access token cannot enrol itself again. A
-rotation has the same constraint — **it needs an access token**, or
-the dashboard would refuse the new key and the node would be locked
-out of its own channel with no way back. The settings page refuses
-the rotation in that case and says why.
+rotation has the same constraint — **it needs a usable access
+token**, or the dashboard would refuse the new key and the node would
+be locked out of its own channel with no way back. "Usable" means the
+token can travel in a request header: the channel refuses to dial
+with one that cannot, and a row edited by hand may hold one. The
+settings page refuses the rotation in that case and says why.
 
 The channel keeps a fallback: a row with an access token but no key
 gets one generated on the read path. It is not the only way a key
@@ -80,6 +82,18 @@ The state block is polled by htmx (`GET /api/settings/dashboard/status`,
 every three seconds, `Cache-Control: no-store`). The operator must
 not have to reload the page to see the channel come up — and the
 block must not be cached, because it is a snapshot of a moment.
+
+Three things the polled block has to get right:
+
+| rule | why |
+|---|---|
+| it is rendered **only on the dashboard tab** | the three panels share one page, and a live element on a hidden panel would poll for nothing |
+| the **reconnect button is not inside it** | the block is destroyed and recreated every three seconds, and a button that vanishes under the pointer swallows the click |
+| the fragment **marks its own answer** (`X-Pangolin-Fragment`) | an expired session makes the admin redirect to `/login`; the XHR follows it, and htmx would swap the login page into the status card — taking the element that carries the poll with it. The page's `htmx:beforeSwap` guard skips the swap when the marker is missing. |
+
+A render that fails answers **5xx**, not an empty 200: htmx swaps a
+200 body unconditionally, so an empty one would take the status block
+— and the poll that re-arms it — out of the page.
 
 The state has **three** values, not two:
 

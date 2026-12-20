@@ -60,6 +60,44 @@ fn panel_is_hidden(body: &str, panel: &str) -> bool {
     body[start..end].contains("hidden")
 }
 
+/// The end of the element that opens at `start`.
+///
+/// A tiny tag counter: the settings page is a fixed template, and the
+/// only thing a test needs is where the polled block ends — the
+/// reconnect button must not be **inside** it.
+fn element_end(body: &str, start: usize) -> usize {
+    // The opening tag is the last `<div` before the marker.
+    let mut cursor = body[..start].rfind("<div").expect("the element opens");
+    let mut depth = 0i32;
+    while cursor < body.len() {
+        let rest = &body[cursor..];
+        let open = rest.find("<div");
+        let close = rest.find("</div>");
+        // Whichever tag comes **first** is the next one: a closing tag
+        // that sits before the next opening tag still closes an
+        // element.
+        match (open, close) {
+            (Some(o), Some(c)) if o < c => {
+                cursor += o + 4;
+                depth += 1;
+            }
+            (_, Some(c)) => {
+                cursor += c + 6;
+                depth -= 1;
+                if depth == 0 {
+                    return cursor;
+                }
+            }
+            (Some(o), None) => {
+                cursor += o + 4;
+                depth += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    panic!("the element does not close");
+}
+
 /// The text of the element with the given `data-testid`.
 fn element_text(body: &str, testid: &str) -> String {
     let marker = format!(r#"data-testid="{testid}""#);
@@ -905,6 +943,131 @@ async fn rotating_the_node_key_wakes_the_channel() {
     )
     .await;
     assert!(woken.is_ok(), "the rotation must wake the channel");
+}
+
+/// The polled fragment marks its own answer.
+///
+/// An expired session makes the admin redirect to `/login`; the XHR
+/// follows it and htmx would swap the login page into the status card
+/// — taking the element that carries the poll with it. The marker is
+/// what tells the page's guard that the answer is the fragment
+/// (issue #368).
+#[tokio::test]
+async fn the_status_fragment_marks_its_own_answer() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let resp = handle_status_fragment(&app, Lang::En)
+        .await
+        .expect("the fragment renders");
+    assert_eq!(
+        resp.headers()
+            .get("X-Pangolin-Fragment")
+            .and_then(|v| v.to_str().ok()),
+        Some("dashboard-status"),
+        "the fragment must mark its own answer"
+    );
+}
+
+/// The status block polls only on the dashboard tab.
+///
+/// The panels share one page, and a live element on a hidden panel
+/// would poll for nothing (issue #368).
+#[tokio::test]
+async fn the_status_block_is_only_polled_on_the_dashboard_tab() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    assert!(
+        body.contains(r#"hx-get="/api/settings/dashboard/status""#),
+        "the dashboard tab must poll the status: {body}"
+    );
+
+    for tab in [None, Some(TAB_GATEWAY), Some(TAB_REPUTATION)] {
+        let body = page_of(&app, tab).await;
+        assert!(
+            !body.contains(r#"hx-get="/api/settings/dashboard/status""#),
+            "the {tab:?} tab must not poll the dashboard status: {body}"
+        );
+    }
+}
+
+/// The reconnect button is not part of the polled block.
+///
+/// The block is destroyed and recreated every three seconds: a button
+/// that vanishes under the pointer swallows the click — and a
+/// keyboard user's focus is lost with it (issue #368).
+#[tokio::test]
+async fn the_reconnect_button_lives_outside_the_polled_block() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    let block = body
+        .find(r#"id="dashboard-status""#)
+        .expect("the status block is on the page");
+    let button = body
+        .find(r#"data-testid="dashboard-reconnect""#)
+        .expect("the reconnect button is on the page");
+    let end = element_end(&body, block);
+    assert!(
+        button > end,
+        "the reconnect button must not be inside the polled block: {body}"
+    );
+}
+
+/// The panel says why the rotation is not available.
+///
+/// The button is disabled without a usable access token — a dead
+/// control with no explanation is not help (issue #368).
+#[tokio::test]
+async fn the_panel_explains_why_the_rotation_is_not_available() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    assert!(
+        body.contains(r#"data-testid="dashboard-rotate-needs-token""#),
+        "the panel must say why the rotation is not available: {body}"
+    );
+}
+
+/// A rotation is refused when the access token cannot travel in a
+/// request header.
+///
+/// The channel refuses to dial with such a token, so the dashboard
+/// would never enrol the new key — and the old key is gone for good
+/// (issue #368). A row edited by hand can hold one.
+#[tokio::test]
+async fn rotating_the_node_key_is_refused_when_the_access_token_is_unusable() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            Some("the-stored-node-key"),
+            Some("a token with a space"),
+            None,
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_rotate_node_key(&app, "csrf", Lang::En)
+        .await
+        .expect("the rotation is handled");
+    assert_eq!(resp.status().as_u16(), 200, "the page is re-rendered");
+    let body = body_of(resp).await;
+    assert!(
+        body.contains(r#"data-testid="dashboard-error""#),
+        "the error must be shown in the dashboard panel: {body}"
+    );
+    assert_eq!(
+        stored_node_key(&app).await,
+        "the-stored-node-key",
+        "a refused rotation must not touch the stored node key"
+    );
 }
 
 // ── The error slots (issue #364) ───────────────────────────────────────────

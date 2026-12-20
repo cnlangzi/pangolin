@@ -1815,6 +1815,31 @@ pub fn store_node_key_if_absent(conn: &Connection, node_key: &str) -> rusqlite::
     Ok(changed > 0)
 }
 
+/// Make sure the row carries a node key, and return the key to use.
+///
+/// The key is **generated** when the column is empty, and the write is
+/// **conditional** — two writers may reach it at once (the admin UI
+/// and the outbound channel), and neither may decide the node's
+/// identity over the other.
+///
+/// The key that comes back is the one that is **in the row**: the one
+/// that was just written, or the one that was already there. A
+/// caller that dials with the key has to use that one — an operator
+/// who set a key of their own must not lose it to a key the gateway
+/// made up in the meantime.
+///
+/// `None` when there is no row at all: there is no node to give an
+/// identity to.
+pub fn ensure_node_key(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    let generated = crate::credential::generate_node_key();
+    if store_node_key_if_absent(conn, &generated)? {
+        return Ok(Some(generated));
+    }
+    // The row has a key already: read it back rather than using the
+    // one just made.
+    Ok(get_api_config(conn)?.map(|row| row.node_key))
+}
+
 // ---- Row mappers ----
 
 fn row_to_site(row: &rusqlite::Row<'_>) -> rusqlite::Result<Site> {

@@ -557,6 +557,35 @@ async fn the_node_id_is_not_an_editable_field() {
     );
 }
 
+/// The polled fragment marks its own answer.
+///
+/// An expired session makes the admin redirect to `/login`; the XHR
+/// follows it and htmx would swap the login page into the status card
+/// — taking the element that carries the poll with it. The marker is
+/// what tells the page's guard that the answer is the fragment
+/// (issue #368).
+#[tokio::test]
+async fn the_dashboard_status_fragment_marks_its_own_answer() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let resp = client.get("/api/settings/dashboard/status").await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("X-Pangolin-Fragment")
+            .and_then(|v| v.to_str().ok()),
+        Some("dashboard-status"),
+        "the fragment must mark its own answer"
+    );
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains(r#"data-testid="dashboard-status""#),
+        "the fragment is the status block: {body}"
+    );
+}
+
 /// The connection status lives in the **left** column, and the right
 /// column does not repeat it (issue #368).
 #[tokio::test]

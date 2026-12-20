@@ -408,18 +408,31 @@ impl DashboardClient {
             if shutdown.is_cancelled() {
                 break;
             }
-            let config = self.read_config().await;
-            let Some(config) = config else {
+            let config = match self.read_config().await {
+                Ok(Some(config)) => config,
                 // No row yet — the gateway has not been set up.
-                self.publish_offline(None);
-                active = None;
-                // The wait ends at once when the admin UI writes the
-                // row: the operator must not wait out the idle poll
-                // for the channel to notice what they just saved.
-                if !self.sleep_until_signal(IDLE_POLL_INTERVAL, &shutdown).await {
-                    break;
+                Ok(None) => {
+                    self.publish_offline(None);
+                    active = None;
+                    // The wait ends at once when the admin UI writes
+                    // the row: the operator must not wait out the
+                    // idle poll for the channel to notice what they
+                    // just saved.
+                    if !self.sleep_until_signal(IDLE_POLL_INTERVAL, &shutdown).await {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
+                // The database is unhappy: that is a failure of the
+                // channel, and it is reported like one.
+                Err(e) => {
+                    log::warn!("dashboard: the channel failed: {e}");
+                    self.publish_offline(Some(e.to_string()));
+                    if !self.sleep_until_signal(IDLE_POLL_INTERVAL, &shutdown).await {
+                        break;
+                    }
+                    continue;
+                }
             };
             if config.node_key.trim().is_empty() && config.access_token.trim().is_empty() {
                 // Neither an access token nor a node key: the node has
@@ -539,10 +552,18 @@ impl DashboardClient {
     ///
     /// The signal carries one permit: a wake that changes nothing ends
     /// one wait and no more, so this cannot become a hot loop.
+    ///
+    /// A reconnect request that is still standing is **dropped** here:
+    /// the channel has nothing to dial with, so there is nothing to
+    /// reconnect — and a request that outlives its moment would tear
+    /// down a subscription the operator never asked to lose.
     async fn sleep_until_signal(&self, delay: Duration, shutdown: &CancellationToken) -> bool {
         tokio::select! {
             _ = shutdown.cancelled() => false,
-            _ = self.app.dashboard_signal.notified() => true,
+            _ = self.app.dashboard_signal.notified() => {
+                let _ = self.app.take_dashboard_reconnect();
+                true
+            }
             _ = tokio::time::sleep(delay) => true,
         }
     }
@@ -564,12 +585,21 @@ impl DashboardClient {
     /// settings returns the very same key, so `config_changed` does
     /// not mistake the generation for an operator's edit and
     /// reconnect for nothing.
-    async fn read_config(&self) -> Option<ChannelConfig> {
+    ///
+    /// `Ok(None)` means "there is no row" — the gateway has not been
+    /// set up. A read that **fails** is an error, not a missing row:
+    /// the two are told apart, because a database that is briefly
+    /// unhappy must not look like an operator's edit.
+    async fn read_config(&self) -> anyhow::Result<Option<ChannelConfig>> {
         // The read runs on the blocking pool (issue #254).
         let row = self
             .app
-            .with_db_or(|db| pangolin_core::db::get_api_config(db).unwrap_or(None))
-            .await?;
+            .with_db_res(pangolin_core::db::get_api_config)
+            .await
+            .map_err(|e| anyhow::anyhow!("the dashboard settings could not be read: {e}"))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
         // The effective address is read before the row is moved.
         let dash_api = row.effective_dash_api().to_string();
         let node_key = row.node_key.trim().to_string();
@@ -584,43 +614,28 @@ impl DashboardClient {
             // column. An operator who pasted a node key of their own
             // in the meantime keeps it — the gateway does not get to
             // decide the node's identity over the operator's.
-            let generated = pangolin_core::credential::generate_node_key();
-            let written = generated.clone();
             let persisted = self
                 .app
-                .with_db_res(move |db| {
-                    if pangolin_core::db::store_node_key_if_absent(db, &written)? {
-                        return Ok(Some(written));
-                    }
-                    // The row has a key already: the operator's. Read
-                    // it back rather than using the one just made.
-                    Ok(pangolin_core::db::get_api_config(db)?.map(|row| row.node_key))
-                })
-                .await;
+                .with_db_res(pangolin_core::db::ensure_node_key)
+                .await
+                .map_err(|e| anyhow::anyhow!("the node key could not be stored: {e}"))?;
             match persisted {
-                Ok(Some(key)) => key,
-                Ok(None) => {
-                    log::warn!("dashboard: the node key could not be stored — the row is gone");
-                    return None;
-                }
-                Err(e) => {
-                    log::warn!("dashboard: the node key could not be stored: {e}");
-                    // The key is not persisted, so it cannot be used:
-                    // the next attempt makes a new one. The channel
-                    // stays down rather than running with a key the
-                    // dashboard would never learn.
-                    return None;
+                Some(key) => key,
+                None => {
+                    // The row is gone — the gateway has not been set
+                    // up after all.
+                    return Ok(None);
                 }
             }
         } else {
             node_key
         };
 
-        Some(ChannelConfig {
+        Ok(Some(ChannelConfig {
             node_key,
             access_token,
             dash_api,
-        })
+        }))
     }
 
     /// Open the subscription and serve the commands that arrive on it.
@@ -678,19 +693,31 @@ impl DashboardClient {
         // must not park the channel for ever. The bound is not on the
         // whole exchange — the answer is an event stream that stays
         // open for as long as the subscription lives.
-        let response = match tokio::time::timeout(CONNECT_HEADER_TIMEOUT, builder.send()).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(e)) => {
-                anyhow::bail!("the connect request to {} failed: {e}", connect.url);
+        //
+        // The settings may change while the request is on its way: the
+        // operator's save must not wait out the bound. The dial is
+        // abandoned and the channel reconnects with the new settings.
+        let response = tokio::select! {
+            _ = self.app.dashboard_signal.notified() => {
+                // The request is abandoned — the channel dials again
+                // with the settings the operator just saved.
+                let _ = self.app.take_dashboard_reconnect();
+                return Ok(Disconnect::Reconfigured);
             }
-            Err(_) => {
-                anyhow::bail!(
-                    "the dashboard accepted the connection to {} but did not answer with headers \
-                     within {}s",
-                    connect.url,
-                    CONNECT_HEADER_TIMEOUT.as_secs()
-                );
-            }
+            result = tokio::time::timeout(CONNECT_HEADER_TIMEOUT, builder.send()) => match result {
+                Ok(Ok(response)) => response,
+                Ok(Err(e)) => {
+                    anyhow::bail!("the connect request to {} failed: {e}", connect.url);
+                }
+                Err(_) => {
+                    anyhow::bail!(
+                        "the dashboard accepted the connection to {} but did not answer with headers \
+                         within {}s",
+                        connect.url,
+                        CONNECT_HEADER_TIMEOUT.as_secs()
+                    );
+                }
+            },
         };
 
         let status = response.status();
@@ -844,10 +871,19 @@ impl DashboardClient {
     }
 
     /// Whether the operator changed the connection settings.
+    ///
+    /// A read that **fails** is not a change: the settings may well be
+    /// the same, and a database that is briefly unhappy must not tear
+    /// down a healthy subscription.
     async fn config_changed(&self, current: &ChannelConfig) -> bool {
         match self.read_config().await {
-            Some(config) => config != *current,
-            None => true,
+            Ok(Some(config)) => config != *current,
+            // The row is gone: the operator removed the configuration.
+            Ok(None) => true,
+            Err(e) => {
+                log::warn!("dashboard: the settings could not be read: {e}");
+                false
+            }
         }
     }
 

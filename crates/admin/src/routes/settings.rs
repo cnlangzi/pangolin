@@ -45,6 +45,19 @@ pub const TAB_REPUTATION: &str = "reputation";
 /// The tab of the dashboard channel's settings.
 pub const TAB_DASHBOARD: &str = "dashboard";
 
+/// The header a polled fragment marks its own answer with.
+///
+/// The admin redirects an unauthenticated request to `/login`, and the
+/// browser's XHR follows that redirect: htmx would then swap the
+/// **login page** into the region it polls. The marker tells the
+/// page's `htmx:beforeSwap` guard that the answer is the fragment it
+/// asked for.
+const FRAGMENT_MARKER_HEADER: &str = "X-Pangolin-Fragment";
+
+/// The value of [`FRAGMENT_MARKER_HEADER`] for the dashboard status
+/// fragment.
+const DASHBOARD_STATUS_FRAGMENT_MARKER_VALUE: &str = "dashboard-status";
+
 /// The tab a request asks for.
 ///
 /// An unknown or missing value falls back to the gateway tab: the
@@ -150,6 +163,10 @@ async fn render_page(
             }
         }
     };
+    // The dashboard row is read once for the whole page: the panel
+    // shows the settings and the state of the channel, and both come
+    // out of the same row.
+    let dashboard_row = read_dashboard_row(app).await;
     let template = SettingsTemplate {
         provider: cfg.provider.as_str(),
         providers,
@@ -166,8 +183,8 @@ async fn render_page(
         revision: cfg.revision,
         synced_revision: cfg.synced_revision,
         badbots,
-        dashboard: dashboard_view(app, messages.notice).await,
-        dashboard_status: dashboard_status(app).await,
+        dashboard: dashboard_view(dashboard_row.as_ref(), messages.notice),
+        dashboard_status: dashboard_status(app.dashboard_status(), dashboard_row.as_ref()),
         active_tab: tab,
         error: messages.gateway,
         badbots_error: messages.reputation,
@@ -206,25 +223,37 @@ pub async fn handle_render_settings(
     .await
 }
 
+/// The dashboard channel's row, read once.
+///
+/// The panel shows the settings **and** the state of the channel, and
+/// both come out of this one row: one read, one round trip.
+async fn read_dashboard_row(app: &Arc<App>) -> Option<pangolin_core::db::ApiConfigRow> {
+    // The read runs on the blocking pool (issue #254).
+    app.with_db_or(|db| pangolin_core::db::get_api_config(db).unwrap_or(None))
+        .await
+}
+
 /// The dashboard channel's settings as the page shows them.
 ///
 /// A gateway that has never been set up has no row yet — the card
 /// then shows the empty state and the operator has to restart the
 /// gateway once (the row is seeded on the first boot).
-async fn dashboard_view(app: &Arc<App>, notice: Option<String>) -> DashboardApiView {
-    // The read runs on the blocking pool (issue #254).
-    let row = app
-        .with_db_or(|db| pangolin_core::db::get_api_config(db).unwrap_or(None))
-        .await;
+fn dashboard_view(
+    row: Option<&pangolin_core::db::ApiConfigRow>,
+    notice: Option<String>,
+) -> DashboardApiView {
     // The node id is the machine's hostname, read at runtime
     // (issue #364) — it is not stored anywhere.
     let node_id = pangolin_core::node_id();
-    // A rotation without an access token would lock the node out of
-    // its own channel (issue #368): the dashboard cannot enrol the
-    // new key, and the old one is gone from the database.
-    let can_rotate = row
-        .as_ref()
-        .is_some_and(|row| !row.access_token.trim().is_empty());
+    // A rotation without a **usable** access token would lock the node
+    // out of its own channel (issue #368): the dashboard cannot enrol
+    // the new key, and the old one is gone from the database.
+    //
+    // "Usable" means the token can travel in a request header — the
+    // channel refuses to dial with one that cannot, and a row edited
+    // by hand may hold one.
+    let can_rotate =
+        row.is_some_and(|row| pangolin_core::credential::is_valid_token(row.access_token.trim()));
     match row {
         Some(row) => {
             // The effective address is read before the row is moved.
@@ -232,14 +261,14 @@ async fn dashboard_view(app: &Arc<App>, notice: Option<String>) -> DashboardApiV
             let has_node_key = !row.node_key.trim().is_empty();
             DashboardApiView {
                 node_id,
-                dash_api: row.dash_api,
+                dash_api: row.dash_api.clone(),
                 plaintext_remote: pangolin_core::credential::is_plaintext_remote(
                     &effective_dash_api,
                 ),
                 effective_dash_api,
-                node_key: row.node_key,
+                node_key: row.node_key.clone(),
                 has_node_key,
-                access_token: row.access_token,
+                access_token: row.access_token.clone(),
                 can_rotate,
                 notice,
             }
@@ -262,11 +291,10 @@ async fn dashboard_view(app: &Arc<App>, notice: Option<String>) -> DashboardApiV
 ///
 /// The block is polled by htmx, so the same view is rendered into the
 /// page and served as the fragment (issue #368).
-async fn dashboard_status(app: &Arc<App>) -> DashboardStatusView {
-    let status = app.dashboard_status();
-    let row = app
-        .with_db_or(|db| pangolin_core::db::get_api_config(db).unwrap_or(None))
-        .await;
+fn dashboard_status(
+    status: pangolin_core::DashboardStatus,
+    row: Option<&pangolin_core::db::ApiConfigRow>,
+) -> DashboardStatusView {
     // Without a credential the node does not dial at all: the block
     // says so instead of showing a channel that is merely down.
     let configured = row
@@ -429,7 +457,10 @@ pub async fn handle_update_dashboard(
             return render_with_dashboard_error(
                 app,
                 csrf,
-                &format!("Writing the dashboard settings failed: {e}"),
+                &lang.tf(
+                    "settings.dashboard.write_failed",
+                    [("error", e.to_string())],
+                ),
                 lang,
             )
             .await;
@@ -464,15 +495,10 @@ pub async fn handle_update_dashboard(
 /// empty. A key that is already there is the node's identity, and
 /// neither a save nor the channel's own fallback may overwrite it.
 async fn generate_node_key_if_absent(app: &Arc<App>) {
-    let written = app
-        .with_db_res(|db| {
-            let key = pangolin_core::credential::generate_node_key();
-            pangolin_core::db::store_node_key_if_absent(db, &key)
-        })
-        .await;
+    let written = app.with_db_res(pangolin_core::db::ensure_node_key).await;
     match written {
-        Ok(true) => log::info!("settings: the dashboard channel got a node key"),
-        Ok(false) => {}
+        Ok(Some(_)) => log::info!("settings: the dashboard channel has a node key"),
+        Ok(None) => log::warn!("settings: the dashboard channel has no row — no node key yet"),
         Err(e) => log::warn!("settings: the node key could not be stored: {e}"),
     }
 }
@@ -484,11 +510,15 @@ async fn generate_node_key_if_absent(app: &Arc<App>) {
 /// operator may **rotate** it: the old key stops working and the
 /// dashboard enrols the new one with the access token.
 ///
-/// A rotation **without** an access token is refused: the dashboard
-/// would not know the new key, so it would refuse it — and the node
-/// would be locked out of its own channel with no way back, because
-/// the old key is gone from the database and the panel cannot show it
-/// any more.
+/// A rotation **without a usable access token** is refused: the
+/// dashboard would not know the new key, so it would refuse it — and
+/// the node would be locked out of its own channel with no way back,
+/// because the old key is gone from the database and the panel cannot
+/// show it any more.
+///
+/// "Usable" means the token can travel in a request header: the
+/// channel refuses to dial with one that cannot, and a row edited by
+/// hand may hold one.
 pub async fn handle_rotate_node_key(
     app: &Arc<App>,
     csrf: &str,
@@ -506,7 +536,7 @@ pub async fn handle_rotate_node_key(
         )
         .await;
     };
-    if row.access_token.trim().is_empty() {
+    if !pangolin_core::credential::is_valid_token(row.access_token.trim()) {
         return render_with_dashboard_error(
             app,
             csrf,
@@ -524,7 +554,10 @@ pub async fn handle_rotate_node_key(
         return render_with_dashboard_error(
             app,
             csrf,
-            &format!("Writing the node key failed: {e}"),
+            &lang.tf(
+                "settings.dashboard.node_key_write_failed",
+                [("error", e.to_string())],
+            ),
             lang,
         )
         .await;
@@ -560,16 +593,42 @@ pub async fn handle_reconnect(app: &Arc<App>) -> http::Result<Response<Full<Byte
 ///
 /// The response carries `Cache-Control: no-store`: it is a snapshot
 /// of a moment, and a cached one would be stale by definition.
+///
+/// The fragment marks its own answer with
+/// [`FRAGMENT_MARKER_HEADER`]: an expired session makes the admin
+/// redirect to `/login`, the browser's XHR follows that redirect, and
+/// htmx would swap the **login page** into the status card — taking
+/// the element that carries the poll with it. The page's
+/// `htmx:beforeSwap` guard skips the swap when the marker is missing.
 pub async fn handle_status_fragment(
     app: &Arc<App>,
     lang: Lang,
 ) -> http::Result<Response<Full<Bytes>>> {
+    let row = read_dashboard_row(app).await;
     let template = DashboardStatusTemplate {
-        dashboard_status: dashboard_status(app).await,
+        dashboard_status: dashboard_status(app.dashboard_status(), row.as_ref()),
         lang,
     };
-    let html = template.render().unwrap_or_default();
-    ok_html_no_store(html)
+    let html = match template.render() {
+        Ok(html) => html,
+        Err(e) => {
+            // A failed render answers 5xx, not an empty 200: htmx
+            // swaps a 200 body unconditionally, so an empty one would
+            // take the status block — and the poll that re-arms it —
+            // out of the page. htmx leaves the DOM alone on a 5xx, so
+            // the last good markup survives until the next poll.
+            log::error!("dashboard status fragment error: {e}");
+            return super::helpers::internal_error_html(
+                "The dashboard connection status could not be rendered.",
+            );
+        }
+    };
+    let mut resp = ok_html_no_store(html)?;
+    resp.headers_mut().insert(
+        FRAGMENT_MARKER_HEADER,
+        http::HeaderValue::from_static(DASHBOARD_STATUS_FRAGMENT_MARKER_VALUE),
+    );
+    Ok(resp)
 }
 
 /// `POST /settings` — validate, persist, redirect; or re-render

@@ -380,8 +380,25 @@
 
           {# The connection state, polled by htmx: the operator must not
              have to reload the page to see the channel come up
-             (issue #368). #}
+             (issue #368).
+
+             The block is only rendered on the dashboard tab: the
+             panels share one page, and a live element on a hidden
+             panel would poll for nothing. #}
+          {% if active_tab == "dashboard" %}
           {% include "views/settings/_dashboard_status.html" %}
+
+          {# The "reconnect now" button is a **sibling** of the polled
+             block, not a part of it: the block is destroyed and
+             recreated every three seconds, and a button that vanishes
+             under the pointer swallows the click. It points at the
+             form outside the settings form, so it submits the CSRF
+             token and nothing else. #}
+          <button type="submit" form="dashboard-reconnect-form" data-testid="dashboard-reconnect"
+                  class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
+            {{ lang.t("settings.dashboard.reconnect") }}
+          </button>
+          {% endif %}
 
           <div class="text-xs text-slate-500 dark:text-slate-400">
             {{ lang.t("settings.dashboard.database_hint") }}
@@ -463,7 +480,13 @@
                       class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 px-3 py-1.5 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed">
                 {{ lang.t("settings.dashboard.node_key_rotate") }}
               </button>
+              {% if dashboard.can_rotate %}
               <span class="text-xs text-slate-500 dark:text-slate-400">{{ lang.t("settings.dashboard.node_key_rotate_hint") }}</span>
+              {% else %}
+              {# The button is disabled — say **why**, or the operator
+                 is left with a dead control. #}
+              <span class="text-xs text-amber-600 dark:text-amber-400" data-testid="dashboard-rotate-needs-token">{{ lang.t("settings.dashboard.rotate_needs_token") }}</span>
+              {% endif %}
             </div>
           </div>
 
@@ -484,7 +507,13 @@
        form: a nested form is invalid HTML, and a button that submitted
        the settings form would carry the access token field with it —
        which would clear the token from a panel that does not even show
-       it (issue #368). #}
+       it (issue #368).
+
+       Both buttons therefore reload the page, and a half-typed
+       address or token is lost with it.  That is the price of not
+       touching the stored credentials behind the operator's back —
+       the alternative (a button inside the settings form) would
+       submit the access token field as well. #}
     <form id="dashboard-rotate-form" method="POST" action="/settings/dashboard/rotate" class="hidden">
       {% include "components/_csrf.html" %}
     </form>
@@ -492,5 +521,26 @@
       {% include "components/_csrf.html" %}
     </form>
   </section>
+
+  {% if active_tab == "dashboard" %}
+  <script>
+    // The connection status is polled every three seconds. An expired
+    // session makes the admin redirect to /login; the browser's XHR
+    // follows that redirect and hands htmx a 200 carrying the login
+    // page, which would replace the status card with a login form —
+    // and take the element that carries the poll with it. The
+    // fragment marks its own answer; without the marker, keep the
+    // markup the operator is reading.
+    document.body.addEventListener("htmx:beforeSwap", function (e) {
+      const detail = e.detail || {};
+      // Another region on the page: not ours to guard.
+      if (detail.target && detail.target.id !== "dashboard-status") return;
+      const xhr = detail.xhr;
+      if (!xhr || xhr.getResponseHeader("X-Pangolin-Fragment") !== "dashboard-status") {
+        detail.shouldSwap = false;
+      }
+    });
+  </script>
+  {% endif %}
 </main>
 {% endblock %}
