@@ -488,16 +488,18 @@ async fn settings_page_renders_the_dashboard_card() {
         body.contains(r#"action="/settings/dashboard""#),
         "the dashboard form must be present"
     );
-    for field in [
-        "dashboard_dash_api",
-        "dashboard_node_key",
-        "dashboard_access_token",
-    ] {
+    for field in ["dashboard_dash_api", "dashboard_access_token"] {
         assert!(
             body.contains(&format!(r#"name="{field}""#)),
             "{field} input missing"
         );
     }
+    // The node key is not a field any more: the gateway generates it
+    // and the operator may only rotate it (issue #368).
+    assert!(
+        !body.contains(r#"name="dashboard_node_key""#),
+        "the node key must not be a form field"
+    );
     // The node id is shown — it is how the dashboard knows the node,
     // and it is the machine's hostname.
     assert!(
@@ -518,6 +520,173 @@ async fn settings_page_renders_the_dashboard_card() {
     assert!(
         !body.contains("dashboard_token_clear"),
         "the access token must not have a 'remove' checkbox"
+    );
+}
+
+/// The node id is shown as **text**, not as an input.
+///
+/// It is the hostname, read at runtime — it never was a form field,
+/// and an input that cannot be edited still looks like one that can
+/// (issue #368).
+#[tokio::test]
+async fn the_node_id_is_not_an_editable_field() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let body = client
+        .get("/settings?tab=dashboard")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    let selector = Selector::parse("#dashboard-node-id").expect("the selector");
+    let element = doc
+        .select(&selector)
+        .next()
+        .expect("the node id is on the page");
+    assert!(
+        element.value().name() != "input",
+        "the node id must not be an input: {element:?}"
+    );
+    assert!(
+        body.contains(r#"data-testid="dashboard-node-id-readonly""#),
+        "the node id must carry a read-only badge: {body}"
+    );
+}
+
+/// The polled fragment marks its own answer.
+///
+/// An expired session makes the admin redirect to `/login`; the XHR
+/// follows it and htmx would swap the login page into the status card
+/// — taking the element that carries the poll with it. The marker is
+/// what tells the page's guard that the answer is the fragment
+/// (issue #368).
+#[tokio::test]
+async fn the_dashboard_status_fragment_marks_its_own_answer() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let resp = client.get("/api/settings/dashboard/status").await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("X-Pangolin-Fragment")
+            .and_then(|v| v.to_str().ok()),
+        Some("dashboard-status"),
+        "the fragment must mark its own answer"
+    );
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains(r#"data-testid="dashboard-status""#),
+        "the fragment is the status block: {body}"
+    );
+}
+
+/// The connection status lives in the **left** column, and the right
+/// column does not repeat it (issue #368).
+#[tokio::test]
+async fn the_connection_status_lives_in_the_left_column() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let body = client
+        .get("/settings?tab=dashboard")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    let status = Selector::parse("[data-testid=dashboard-status]").expect("the selector");
+    let status = doc
+        .select(&status)
+        .next()
+        .expect("the status block is on the page");
+    // The status block is a descendant of the left column.
+    let mut ancestor = status.parent();
+    let mut in_the_left_column = false;
+    while let Some(node) = ancestor {
+        if node
+            .value()
+            .as_element()
+            .and_then(|e| e.attr("data-testid"))
+            == Some("dashboard-side")
+        {
+            in_the_left_column = true;
+            break;
+        }
+        ancestor = node.parent();
+    }
+    assert!(
+        in_the_left_column,
+        "the status block must live inside the left column"
+    );
+}
+
+/// The panel shows the node key the gateway generated (issue #368).
+///
+/// The key is the node's identity on the channel: the operator has to
+/// be able to read it, and it is shown as text — the panel has no
+/// field for it.
+#[tokio::test]
+async fn the_dashboard_panel_shows_the_generated_node_key() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let csrf = client
+        .csrf_token(&client.get("/settings").await.unwrap().text().await.unwrap())
+        .expect("csrf on /settings");
+    let resp = client
+        .post_form(
+            "/settings/dashboard",
+            &[
+                ("_csrf", &csrf),
+                ("dashboard_access_token", "the-operator-access-token"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302);
+
+    let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
+    let node_key: String = conn
+        .query_row("SELECT node_key FROM api_config WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .expect("the row exists");
+    assert_eq!(
+        node_key.len(),
+        43,
+        "the generated node key is 43 base64url characters: {node_key}"
+    );
+
+    let body = client
+        .get("/settings?tab=dashboard")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    let selector = Selector::parse("#dashboard-node-key").expect("the selector");
+    let element = doc
+        .select(&selector)
+        .next()
+        .expect("the node key is on the page");
+    assert!(
+        element.value().name() != "input",
+        "the node key must not be a form field: {element:?}"
+    );
+    assert_eq!(
+        element.text().collect::<String>().trim(),
+        node_key,
+        "the panel must show the generated node key"
     );
 }
 
@@ -641,9 +810,10 @@ async fn settings_post_dashboard_refuses_an_unsupported_dashboard_scheme() {
     assert_eq!(dash_api, "", "a refused form must not write");
 }
 
-/// The dashboard form writes the row — the node key and the access
-/// token in the clear — and the page shows them back, so the operator
-/// can read the credentials (issue #364, issue #366).
+/// The dashboard form writes the row — the access token in the clear
+/// and the node key the gateway generated — and the page shows them
+/// back, so the operator can read the credentials (issue #364,
+/// issue #366, issue #368).
 #[tokio::test]
 async fn settings_post_dashboard_saves_the_row_and_shows_the_credentials_back() {
     let ngx = start_ngx().await;
@@ -659,7 +829,6 @@ async fn settings_post_dashboard_saves_the_row_and_shows_the_credentials_back() 
             "/settings/dashboard",
             &[
                 ("_csrf", &csrf),
-                ("dashboard_node_key", "the-operator-node-key"),
                 ("dashboard_access_token", "the-operator-access-token"),
                 ("dashboard_dash_api", "https://dash.example.com/api/v1/"),
             ],
@@ -673,11 +842,12 @@ async fn settings_post_dashboard_saves_the_row_and_shows_the_credentials_back() 
     );
     assert_eq!(
         resp.headers().get("location").and_then(|v| v.to_str().ok()),
-        Some("/settings?tab=dashboard"),
+        Some("/settings?tab=dashboard&notice=saved"),
         "the operator stays on the dashboard tab"
     );
 
-    // The row carries the new settings.
+    // The row carries the new settings — and a node key the gateway
+    // made up, because the operator cannot type one.
     let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
     let (node_key, access_token, dash_api): (String, String, String) = conn
         .query_row(
@@ -687,8 +857,9 @@ async fn settings_post_dashboard_saves_the_row_and_shows_the_credentials_back() 
         )
         .expect("the row exists");
     assert_eq!(
-        node_key, "the-operator-node-key",
-        "the node key must be stored"
+        node_key.len(),
+        43,
+        "the save must generate a node key: {node_key}"
     );
     assert_eq!(
         access_token, "the-operator-access-token",
@@ -710,13 +881,13 @@ async fn settings_post_dashboard_saves_the_row_and_shows_the_credentials_back() 
         .unwrap();
     let doc = Html::parse_document(&body);
     let selector = Selector::parse("#dashboard-node-key").expect("the selector");
-    let field = doc
+    let element = doc
         .select(&selector)
         .next()
-        .expect("the node key field is on the page");
+        .expect("the node key is on the page");
     assert_eq!(
-        field.value().attr("value"),
-        Some("the-operator-node-key"),
+        element.text().collect::<String>().trim(),
+        node_key,
         "the node key must be rendered in cleartext"
     );
     let selector = Selector::parse("#dashboard-access-token").expect("the selector");
@@ -733,7 +904,7 @@ async fn settings_post_dashboard_saves_the_row_and_shows_the_credentials_back() 
     // The other tabs do not carry the credentials.
     let body = client.get("/settings").await.unwrap().text().await.unwrap();
     assert!(
-        !body.contains("the-operator-node-key"),
+        !body.contains(&node_key),
         "the node key must not ride along on a tab that does not show it: {body}"
     );
     assert!(
@@ -759,13 +930,23 @@ async fn settings_post_dashboard_clears_the_access_token_when_the_field_is_empty
             "/settings/dashboard",
             &[
                 ("_csrf", &csrf),
-                ("dashboard_node_key", "the-operator-node-key"),
                 ("dashboard_access_token", "the-operator-access-token"),
                 ("dashboard_dash_api", "https://dash.example.com/api/v1/"),
             ],
         )
         .await
         .unwrap();
+
+    // The save generated the node key.
+    let generated = {
+        let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
+        let node_key: String = conn
+            .query_row("SELECT node_key FROM api_config WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .expect("the row exists");
+        node_key
+    };
 
     // A second save with an empty access token field clears the
     // stored one.
@@ -798,62 +979,8 @@ async fn settings_post_dashboard_clears_the_access_token_when_the_field_is_empty
         "an empty access token field must clear the stored access token"
     );
     assert_eq!(
-        node_key, "the-operator-node-key",
+        node_key, generated,
         "the access token field must not touch the node key"
-    );
-}
-
-/// An empty node key field **keeps** the stored node key.
-///
-/// The node key is the node's identity on the channel: clearing it
-/// would enrol a second node under the same hostname (issue #366).
-#[tokio::test]
-async fn settings_post_dashboard_keeps_the_node_key_when_the_field_is_empty() {
-    let ngx = start_ngx().await;
-    let client = AdminClient::new(&ngx);
-    client.login("admin", "admin").await.unwrap();
-
-    let csrf = client
-        .csrf_token(&client.get("/settings").await.unwrap().text().await.unwrap())
-        .expect("csrf on /settings");
-    client
-        .post_form(
-            "/settings/dashboard",
-            &[
-                ("_csrf", &csrf),
-                ("dashboard_node_key", "the-operator-node-key"),
-                ("dashboard_access_token", "the-operator-access-token"),
-            ],
-        )
-        .await
-        .unwrap();
-
-    // A save with an empty node key field keeps the stored one.
-    let csrf = client
-        .csrf_token(&client.get("/settings").await.unwrap().text().await.unwrap())
-        .expect("csrf on /settings");
-    let resp = client
-        .post_form(
-            "/settings/dashboard",
-            &[
-                ("_csrf", &csrf),
-                ("dashboard_node_key", ""),
-                ("dashboard_access_token", "the-operator-access-token"),
-            ],
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status().as_u16(), 302);
-
-    let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
-    let node_key: String = conn
-        .query_row("SELECT node_key FROM api_config WHERE id = 1", [], |r| {
-            r.get(0)
-        })
-        .expect("the row exists");
-    assert_eq!(
-        node_key, "the-operator-node-key",
-        "an empty node key field must keep the stored node key"
     );
 }
 
@@ -872,12 +999,22 @@ async fn settings_post_dashboard_keeps_the_credentials_when_the_fields_are_absen
             "/settings/dashboard",
             &[
                 ("_csrf", &csrf),
-                ("dashboard_node_key", "the-operator-node-key"),
                 ("dashboard_access_token", "the-operator-access-token"),
             ],
         )
         .await
         .unwrap();
+
+    // The save generated the node key.
+    let generated = {
+        let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
+        let node_key: String = conn
+            .query_row("SELECT node_key FROM api_config WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .expect("the row exists");
+        node_key
+    };
 
     // A save that carries no credential field at all keeps the stored
     // ones.
@@ -899,7 +1036,7 @@ async fn settings_post_dashboard_keeps_the_credentials_when_the_fields_are_absen
         )
         .expect("the row exists");
     assert_eq!(
-        node_key, "the-operator-node-key",
+        node_key, generated,
         "a form that does not mention the node key must keep it"
     );
     assert_eq!(
@@ -1228,7 +1365,9 @@ async fn a_successful_save_comes_back_to_the_same_tab() {
     assert_eq!(resp.status().as_u16(), 302);
     assert_eq!(
         resp.headers().get("location").and_then(|v| v.to_str().ok()),
-        Some("/settings?tab=dashboard")
+        // The dashboard panel's redirect carries the notice of the
+        // action that brought the operator back (issue #368).
+        Some("/settings?tab=dashboard&notice=saved")
     );
 
     let resp = client

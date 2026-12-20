@@ -11,6 +11,7 @@
 use askama::Template;
 
 use crate::i18n::Lang;
+use pangolin_core::ChannelState;
 
 use crate::routes::provider::ProviderRangeStatus;
 
@@ -85,6 +86,12 @@ pub struct SettingsTemplate<'a> {
     pub badbots: BadbotsSettingsView,
     /// The dashboard API's connection settings (issue #185).
     pub dashboard: DashboardApiView,
+    /// The dashboard channel's connection status (issue #368).
+    ///
+    /// The status block is a fragment of its own — the panel polls it
+    /// — so it is rendered from a view of its own and not from the
+    /// settings view.
+    pub dashboard_status: DashboardStatusView,
     /// The tab the page shows: `"gateway"`, `"reputation"` or
     /// `"dashboard"`.
     ///
@@ -136,13 +143,13 @@ pub struct BadbotsSettingsView {
 }
 
 /// The dashboard channel's settings as the settings page renders them
-/// (issue #185, reworked by issue #262, reworked again by issue #364
-/// and issue #366).
+/// (issue #185, reworked by issue #262, reworked again by issue #364,
+/// issue #366 and issue #368).
 ///
-/// The two credentials are rendered **in cleartext**: the operator
-/// has to be able to read the node key the gateway generated — and to
-/// correct it by hand when the dashboard issued one of its own. The
-/// page that carries them is served with `Cache-Control: no-store`.
+/// The credentials are rendered **in cleartext**: the operator has to
+/// be able to read the node key the gateway generated and the access
+/// token the dashboard handed them. The page that carries them is
+/// served with `Cache-Control: no-store`.
 #[derive(Clone)]
 pub struct DashboardApiView {
     /// The id this node is known by in the dashboard: the machine's
@@ -156,14 +163,22 @@ pub struct DashboardApiView {
     pub effective_dash_api: String,
     /// The node key, in cleartext — the node's own credential on the
     /// channel.
+    ///
+    /// It is shown as **text**, not as a field: the operator cannot
+    /// type a key any more (issue #368) — the gateway generates it,
+    /// and the operator may only rotate it.
     pub node_key: String,
     /// Whether a node key is configured.
     pub has_node_key: bool,
     /// The organisation's access token, in cleartext — the enrolment
     /// token the dashboard issued.
     pub access_token: String,
-    /// Whether an access token is configured.
-    pub has_access_token: bool,
+    /// Whether the operator may rotate the node key.
+    ///
+    /// A rotation without an access token would lock the node out of
+    /// its own channel: the dashboard cannot enrol the new key, and
+    /// the old one is gone from the database (issue #368).
+    pub can_rotate: bool,
     /// Whether the address in force puts the channel on the wire in
     /// clear text — a plain-HTTP address that leaves the machine.
     ///
@@ -171,14 +186,13 @@ pub struct DashboardApiView {
     /// the operator has to be told: the credentials **and** the command
     /// stream travel in clear text there.
     pub plaintext_remote: bool,
-    /// Whether the channel is up.
-    pub online: bool,
-    /// When the last successful handshake happened. Empty when there
-    /// was none yet.
-    pub last_handshake_at: String,
-    /// The last error the channel ran into. Empty when there was
-    /// none.
-    pub last_error: String,
+    /// The notice of the last action, if any — the text the panel
+    /// shows.
+    ///
+    /// The admin UI has no flash mechanism (issue #368): the success
+    /// of a save, a rotation or a manual reconnect travels in the
+    /// query string of the redirect, and the panel reads it back.
+    pub notice: Option<String>,
 }
 
 /// The view without the credentials.
@@ -196,11 +210,58 @@ impl std::fmt::Debug for DashboardApiView {
             .field("node_key", &"<redacted>")
             .field("has_node_key", &self.has_node_key)
             .field("access_token", &"<redacted>")
-            .field("has_access_token", &self.has_access_token)
+            .field("can_rotate", &self.can_rotate)
             .field("plaintext_remote", &self.plaintext_remote)
-            .field("online", &self.online)
-            .field("last_handshake_at", &self.last_handshake_at)
-            .field("last_error", &self.last_error)
+            .field("notice", &self.notice)
             .finish()
     }
+}
+
+/// The dashboard channel's connection status, as the status block
+/// shows it (issue #368).
+///
+/// The block is polled by htmx: the operator must not have to reload
+/// the page to see the channel come up. The same view is rendered
+/// into the page and served as the polled fragment.
+#[derive(Clone, Debug)]
+pub struct DashboardStatusView {
+    /// Where the channel is: offline, connecting or online.
+    pub state: ChannelState,
+    /// When the last successful handshake happened. Empty when there
+    /// was none yet.
+    pub last_handshake_at: String,
+    /// The last error the channel ran into. Empty when there was
+    /// none.
+    pub last_error: String,
+    /// Whether the channel has anything to dial with at all.
+    ///
+    /// Without a credential the node does not dial: the block says so
+    /// instead of showing a channel that is merely down.
+    pub configured: bool,
+}
+
+impl DashboardStatusView {
+    /// Whether the channel holds a verified subscription.
+    pub fn is_online(&self) -> bool {
+        self.state.is_online()
+    }
+
+    /// Whether the channel is dialing.
+    pub fn is_connecting(&self) -> bool {
+        self.state == ChannelState::Connecting
+    }
+}
+
+/// The connection status block — the fragment the panel polls.
+///
+/// The template is rendered twice: into the settings page and on its
+/// own, for the poll. The fields are named the way the settings page
+/// names them, so the page can `{% include %}` the fragment.
+#[derive(Template)]
+#[template(path = "views/settings/_dashboard_status.html")]
+pub struct DashboardStatusTemplate {
+    /// The status, as the block shows it.
+    pub dashboard_status: DashboardStatusView,
+    /// The interface language this block is rendered in.
+    pub lang: Lang,
 }

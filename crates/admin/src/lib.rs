@@ -345,8 +345,18 @@ pub async fn handle(
             // The tab is a query parameter: the settings page shows
             // one of its three panels at a time (issue #364).
             let tab = query_param_opt(&merged_params, "tab");
-            routes::settings::handle_render_settings(&app, &csrf_token, tab.as_deref(), lang)
-                .await?
+            // The notice is the other query parameter: the success of
+            // a save, a rotation or a manual reconnect travels in the
+            // redirect (issue #368).
+            let notice = query_param_opt(&merged_params, "notice");
+            routes::settings::handle_render_settings(
+                &app,
+                &csrf_token,
+                tab.as_deref(),
+                notice.as_deref(),
+                lang,
+            )
+            .await?
         }
         ("settings", "POST") => {
             routes::settings::handle_update_settings(&app, &csrf_token, &merged_params, lang)
@@ -361,6 +371,21 @@ pub async fn handle(
         ("settings/dashboard", "POST") => {
             routes::settings::handle_update_dashboard(&app, &csrf_token, &merged_params, lang)
                 .await?
+        }
+        // Issue #368: the node key is the gateway's own — the operator
+        // may rotate it, not type it.
+        ("settings/dashboard/rotate", "POST") => {
+            routes::settings::handle_rotate_node_key(&app, &csrf_token, lang).await?
+        }
+        // Issue #368: the operator may ask the channel to dial again
+        // now, instead of waiting out its backoff.
+        ("settings/dashboard/reconnect", "POST") => {
+            routes::settings::handle_reconnect(&app).await?
+        }
+        // Issue #368: the panel polls the connection state, so the
+        // operator does not have to reload the page to see it.
+        ("api/settings/dashboard/status", "GET") => {
+            routes::settings::handle_status_fragment(&app, lang).await?
         }
         ("settings/badbots", "POST") => {
             routes::badbots::handle_update_badbots(&app, &csrf_token, &merged_params, lang).await?

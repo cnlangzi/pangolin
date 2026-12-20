@@ -70,8 +70,8 @@ pub use config::{
     BotLogConfig, Config, LogConfig, PidConfig, RefererLogConfig, ReloadConfig, TrafficConfig,
     TunLogConfig, init_logger, load_config_and_init_logger,
 };
-pub use credential::{DashApiError, is_valid_token, validate_dash_api};
-pub use dashboard::DashboardStatus;
+pub use credential::{DashApiError, generate_node_key, is_valid_token, validate_dash_api};
+pub use dashboard::{ChannelState, DashboardStatus};
 pub use error::{DbError, PangolinError, Result};
 pub use events::{AccessLogBuffer, AccessLogEntry, Event, EventBuffer, EventType, MAX_EVENTS};
 pub use index::{

@@ -5,6 +5,32 @@
 //! them again before it dials — the database can be edited by hand,
 //! and a channel that dials an address it must not is worse than no
 //! channel at all.
+//!
+//! The node key is **made** here too (issue #368): the admin UI
+//! generates one when the operator saves the settings, and the
+//! outbound client generates one as a fallback — and both have to
+//! produce the same shape, so there is one implementation.
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand::RngCore;
+use rand::rngs::OsRng;
+
+/// How many bytes the node key is made of.
+const NODE_KEY_BYTES: usize = 32;
+
+/// Generate a node key.
+///
+/// 32 bytes of cryptographic randomness, base64url without padding —
+/// 43 characters. The value travels in the `Authorization` header, so
+/// it has to be a value a header can carry: base64url is visible
+/// ASCII without spaces, which is exactly what
+/// [`is_valid_token`] demands.
+pub fn generate_node_key() -> String {
+    let mut bytes = [0u8; NODE_KEY_BYTES];
+    OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
 
 /// Whether a token may be sent in an `Authorization` header.
 ///

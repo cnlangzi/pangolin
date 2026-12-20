@@ -1629,9 +1629,11 @@ pub struct ApiConfigRow {
     /// only ever records it — it does not generate it and does not
     /// hand it down.
     ///
-    /// An operator may also **set** it by hand — to take the node
-    /// under a key of their own. Empty means "the node has no key
-    /// yet"; the channel generates one when it needs it.
+    /// The operator does not type it (issue #368): the column is
+    /// filled once, when it is empty, and only a **rotation**
+    /// changes it afterwards. Empty means "the node has no key yet";
+    /// the settings page fills it on the operator's first save, and
+    /// the channel fills it as a fallback.
     ///
     /// The key travels in the `Authorization` header of every
     /// request, inside the TLS session — and a database dump carries
@@ -1811,6 +1813,31 @@ pub fn store_node_key_if_absent(conn: &Connection, node_key: &str) -> rusqlite::
         params![node_key, Utc::now().to_rfc3339()],
     )?;
     Ok(changed > 0)
+}
+
+/// Make sure the row carries a node key, and return the key to use.
+///
+/// The key is **generated** when the column is empty, and the write is
+/// **conditional** — two writers may reach it at once (the admin UI
+/// and the outbound channel), and neither may decide the node's
+/// identity over the other.
+///
+/// The key that comes back is the one that is **in the row**: the one
+/// that was just written, or the one that was already there. A
+/// caller that dials with the key has to use that one — an operator
+/// who set a key of their own must not lose it to a key the gateway
+/// made up in the meantime.
+///
+/// `None` when there is no row at all: there is no node to give an
+/// identity to.
+pub fn ensure_node_key(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    let generated = crate::credential::generate_node_key();
+    if store_node_key_if_absent(conn, &generated)? {
+        return Ok(Some(generated));
+    }
+    // The row has a key already: read it back rather than using the
+    // one just made.
+    Ok(get_api_config(conn)?.map(|row| row.node_key))
 }
 
 // ---- Row mappers ----

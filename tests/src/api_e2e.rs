@@ -425,7 +425,7 @@ async fn the_node_does_not_dial_without_a_credential() {
     );
     assert_eq!(dashboard.connects(), 0, "the dashboard must not be called");
     assert!(
-        !node.app.dashboard_status().online,
+        !node.app.dashboard_status().state.is_online(),
         "the channel must not report itself online"
     );
 }
@@ -668,6 +668,140 @@ async fn the_node_reconnects_after_the_subscription_ends() {
         rejoined,
         "the node has to reconnect after the subscription ended (connects: {})",
         dashboard.connects()
+    );
+}
+
+/// A dashboard that accepts the connection and then says nothing must
+/// not park the channel.
+///
+/// The connect request has a bound on its **headers**: without one,
+/// the node would neither back off nor reconnect, and the operator
+/// would watch a channel that is neither online nor offline
+/// (issue #368).
+#[tokio::test]
+async fn a_dashboard_that_answers_never_does_not_park_the_channel() {
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    dashboard.hold_the_connect(true).await;
+    let node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
+
+    // The node gives up on the attempt — and says why.
+    let failed = wait_for(
+        || {
+            node.app
+                .dashboard_status()
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("accepted the connection"))
+        },
+        Duration::from_secs(40),
+    )
+    .await;
+    assert!(
+        failed,
+        "the node must give up on the silent dashboard: {:?}",
+        node.app.dashboard_status().last_error
+    );
+
+    // And it tries again.
+    let reconnected = wait_for(|| dashboard.connects() >= 2, Duration::from_secs(30)).await;
+    assert!(
+        reconnected,
+        "the node has to back off and try again (connects: {})",
+        dashboard.connects()
+    );
+}
+
+/// The node dials the new address at once when the operator changes
+/// the settings.
+///
+/// The channel is sitting out a backoff, and the operator points it
+/// somewhere else: the change must not wait out the backoff
+/// (issue #368).
+///
+/// The row is written **without** a signal: the admin UI and the
+/// channel are not always in the same process, and the poll is what
+/// makes the change take effect then.
+#[tokio::test]
+async fn the_node_reconnects_at_once_when_the_settings_change() {
+    // A dashboard that is not there: the node fails and backs off.
+    let node = start_node("http://127.0.0.1:1/api/v1/", "", ACCESS_TOKEN).await;
+    // Let the node fail a few times, so the backoff has grown.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // The operator points the node at a dashboard that is there.
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    {
+        let db = node.app.db.lock().await;
+        pangolin_core::db::update_api_settings(&db, None, None, Some(dashboard.base_url()))
+            .expect("the operator saves the new address");
+    }
+
+    let connected = wait_for(|| dashboard.connects() >= 1, Duration::from_secs(10)).await;
+    assert!(
+        connected,
+        "the node must dial the new address at once (connects: {})",
+        dashboard.connects()
+    );
+}
+
+/// The node reconnects when the operator asks for it.
+///
+/// The "reconnect now" button: the channel may be sitting out a
+/// backoff, and the operator wants the dial to happen without waiting
+/// for it (issue #368).
+#[tokio::test]
+async fn the_node_reconnects_when_the_operator_asks_for_it() {
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
+
+    let joined = wait_for(|| dashboard.connects() >= 1, Duration::from_secs(10)).await;
+    assert!(joined, "the node has to subscribe at least once");
+
+    // The operator asks for a reconnect.
+    node.app.request_dashboard_reconnect();
+
+    let rejoined = wait_for(|| dashboard.connects() >= 2, Duration::from_secs(15)).await;
+    assert!(
+        rejoined,
+        "the node must reconnect when the operator asks for it (connects: {})",
+        dashboard.connects()
+    );
+}
+
+/// The channel dials with the **new** key after a rotation.
+///
+/// The rotation is the one thing the operator may do with the node
+/// key — and it has to take effect at once: the channel comes back
+/// with the new bearer (issue #368).
+#[tokio::test]
+async fn the_channel_dials_with_the_rotated_node_key() {
+    let dashboard = MockDashboard::start(ACCESS_TOKEN).await;
+    let node = start_node(dashboard.base_url(), "", ACCESS_TOKEN).await;
+
+    let joined = wait_for(|| dashboard.connects() >= 1, Duration::from_secs(10)).await;
+    assert!(joined, "the node has to subscribe at least once");
+
+    // The operator rotates the node key.
+    let rotated = pangolin_core::credential::generate_node_key();
+    {
+        let db = node.app.db.lock().await;
+        pangolin_core::db::update_api_settings(&db, Some(&rotated), None, None)
+            .expect("the operator rotates the key");
+    }
+    // The admin UI wakes the channel after it wrote the row.
+    node.app.notify_dashboard_changed();
+
+    let rejoined = wait_for(|| dashboard.connects() >= 2, Duration::from_secs(15)).await;
+    assert!(
+        rejoined,
+        "the node must reconnect after the rotation (connects: {})",
+        dashboard.connects()
+    );
+    let headers = dashboard.connect_headers().await;
+    assert_eq!(
+        headers.get("authorization").and_then(|v| v.to_str().ok()),
+        Some(format!("Bearer {rotated}").as_str()),
+        "the channel must present the new key"
     );
 }
 

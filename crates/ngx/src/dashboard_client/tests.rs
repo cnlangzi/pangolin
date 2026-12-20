@@ -22,27 +22,6 @@ fn a_base_without_a_trailing_slash_still_resolves_to_a_child() {
     assert_eq!(endpoint.target, "/api/v1/connect");
 }
 
-/// The generated node key is a value an `Authorization` header can
-/// carry — 43 base64url characters, no padding.
-#[test]
-fn a_generated_node_key_is_a_header_safe_value() {
-    let key = generate_node_key();
-    assert_eq!(key.len(), 43, "{key}");
-    assert!(
-        pangolin_core::credential::is_valid_token(&key),
-        "the node key has to travel in a header: {key}"
-    );
-    assert!(!key.contains('='), "base64url without padding: {key}");
-    assert!(!key.contains('+'), "base64url, not base64: {key}");
-    assert!(!key.contains('/'), "base64url, not base64: {key}");
-}
-
-/// Two generated node keys are two keys.
-#[test]
-fn two_generated_node_keys_differ() {
-    assert_ne!(generate_node_key(), generate_node_key());
-}
-
 /// The channel dials a plain-HTTP address on any host (issue #366).
 ///
 /// The address is the operator's to fill in: a self-hosted deployment
@@ -109,4 +88,112 @@ fn the_backoff_is_reset_when_the_channel_comes_up() {
     backoff.reset();
     let delay = backoff.next();
     assert!(delay <= BACKOFF_BASE, "{delay:?}");
+}
+
+/// A gateway with an empty database.
+async fn test_app() -> (Arc<App>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("test.db");
+    let app = Arc::new(
+        App::new(
+            db_path.to_str().expect("utf8"),
+            pangolin_core::Config::default(),
+            pangolin_core::CertManager::default(),
+        )
+        .expect("App::new"),
+    );
+    (app, dir)
+}
+
+/// The settings the channel is running on.
+fn running_on() -> ChannelConfig {
+    ChannelConfig {
+        node_key: "the-node-key".into(),
+        access_token: "the-access-token".into(),
+        dash_api: "https://dash.example.com/".into(),
+    }
+}
+
+/// Write the row the channel is running on.
+///
+/// The write runs on the blocking pool (issue #254) — a test takes
+/// the same rule as a route.
+async fn seed(app: &Arc<App>, dash_api: &str) {
+    let dash_api = dash_api.to_string();
+    app.with_db_res(move |db| {
+        pangolin_core::db::upsert_api_config(
+            db,
+            &pangolin_core::db::ApiConfigRow {
+                id: 1,
+                node_key: "the-node-key".into(),
+                access_token: "the-access-token".into(),
+                dash_api: dash_api.clone(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
+            },
+        )
+    })
+    .await
+    .expect("the row is seeded");
+}
+
+/// The wait ends at once when the settings change (issue #368).
+///
+/// The operator saves a new address while the channel is sitting out
+/// a backoff: the wait must not make them wait for it.
+#[tokio::test]
+async fn the_wait_ends_at_once_when_the_settings_change() {
+    let (app, _dir) = test_app().await;
+    seed(&app, "https://dash.example.com/").await;
+
+    // The operator points the node somewhere else.
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(db, None, None, Some("https://other.example.com/"))
+    })
+    .await
+    .expect("the operator saves the new address");
+    // The admin UI wakes the channel after it wrote the row.
+    app.notify_dashboard_changed();
+
+    let client = DashboardClient::new(app.clone(), api::protocol::signature::dashboard_key())
+        .expect("the outbound client");
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.wait_for_a_change(
+            &running_on(),
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the wait ends");
+    assert_eq!(outcome, Wait::Changed);
+}
+
+/// A wake that changes nothing does not end the wait (issue #368).
+///
+/// The signal carries no payload: a stale permit must not turn the
+/// backoff into a hot loop.
+#[tokio::test]
+async fn a_wake_that_changes_nothing_does_not_end_the_wait() {
+    let (app, _dir) = test_app().await;
+    seed(&app, "https://dash.example.com/").await;
+
+    // A signal that arrives when nothing changed.
+    app.notify_dashboard_changed();
+
+    let client = DashboardClient::new(app.clone(), api::protocol::signature::dashboard_key())
+        .expect("the outbound client");
+    let outcome = tokio::time::timeout(
+        Duration::from_millis(500),
+        client.wait_for_a_change(
+            &running_on(),
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+        ),
+    )
+    .await;
+    assert!(
+        outcome.is_err(),
+        "a wake that changes nothing must not end the wait"
+    );
 }

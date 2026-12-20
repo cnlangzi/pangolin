@@ -18,7 +18,7 @@ async fn start() -> (Arc<App>, tempfile::TempDir) {
 
 /// The response of the settings page.
 async fn response(app: &Arc<App>, tab: Option<&str>) -> http::Response<Full<Bytes>> {
-    handle_render_settings(app, "the-csrf-token", tab, Lang::En)
+    handle_render_settings(app, "the-csrf-token", tab, None, Lang::En)
         .await
         .expect("the page renders")
 }
@@ -58,6 +58,44 @@ fn panel_is_hidden(body: &str, panel: &str) -> bool {
         .unwrap_or_else(|| panic!("the {panel} panel is on the page"));
     let end = body[start..].find('>').expect("the tag is closed") + start;
     body[start..end].contains("hidden")
+}
+
+/// The end of the element that opens at `start`.
+///
+/// A tiny tag counter: the settings page is a fixed template, and the
+/// only thing a test needs is where the polled block ends — the
+/// reconnect button must not be **inside** it.
+fn element_end(body: &str, start: usize) -> usize {
+    // The opening tag is the last `<div` before the marker.
+    let mut cursor = body[..start].rfind("<div").expect("the element opens");
+    let mut depth = 0i32;
+    while cursor < body.len() {
+        let rest = &body[cursor..];
+        let open = rest.find("<div");
+        let close = rest.find("</div>");
+        // Whichever tag comes **first** is the next one: a closing tag
+        // that sits before the next opening tag still closes an
+        // element.
+        match (open, close) {
+            (Some(o), Some(c)) if o < c => {
+                cursor += o + 4;
+                depth += 1;
+            }
+            (_, Some(c)) => {
+                cursor += c + 6;
+                depth -= 1;
+                if depth == 0 {
+                    return cursor;
+                }
+            }
+            (Some(o), None) => {
+                cursor += o + 4;
+                depth += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    panic!("the element does not close");
 }
 
 /// The text of the element with the given `data-testid`.
@@ -225,6 +263,10 @@ async fn the_dashboard_panel_shows_the_node_id_and_no_fingerprint() {
 /// The two credentials are rendered in cleartext: the operator has to
 /// be able to read the node key the gateway generated and the access
 /// token the dashboard handed them.
+///
+/// The node key is **text**, not a field: the operator cannot type a
+/// key any more (issue #368) — the gateway generates it, and the
+/// operator may only rotate it.
 #[tokio::test]
 async fn the_dashboard_panel_shows_the_credentials_in_cleartext() {
     let (app, _dir) = start().await;
@@ -243,19 +285,134 @@ async fn the_dashboard_panel_shows_the_credentials_in_cleartext() {
     let body = page_of(&app, Some(TAB_DASHBOARD)).await;
     assert!(
         body.contains(r#"id="dashboard-node-key""#),
-        "the node key field must be on the page: {body}"
+        "the node key must be on the page: {body}"
+    );
+    assert!(
+        body.contains("the-operator-node-key"),
+        "the node key must be rendered in cleartext: {body}"
     );
     assert!(
         body.contains(r#"id="dashboard-access-token""#),
         "the access token field must be on the page: {body}"
     );
     assert!(
-        body.contains(r#"value="the-operator-node-key""#),
-        "the node key must be rendered in cleartext: {body}"
-    );
-    assert!(
         body.contains(r#"value="the-operator-access-token""#),
         "the access token must be rendered in cleartext: {body}"
+    );
+}
+
+/// The node key is not a form field: the operator may only rotate it.
+///
+/// A field the operator can type into is an invitation to paste a key
+/// of their own — and the gateway would then run under an identity the
+/// dashboard never saw (issue #368).
+#[tokio::test]
+async fn the_dashboard_panel_has_no_node_key_field() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    assert!(
+        !body.contains(r#"name="dashboard_node_key""#),
+        "the node key must not be a form field: {body}"
+    );
+    assert!(
+        body.contains(r#"id="dashboard-rotate-form""#),
+        "the page must carry the rotate form: {body}"
+    );
+    assert!(
+        body.contains(r#"form="dashboard-rotate-form""#),
+        "the rotate button must point at its own form: {body}"
+    );
+}
+
+/// The node id is the hostname, read at runtime — it is not a field
+/// and never was. An input that looks editable but is not is a bug.
+#[tokio::test]
+async fn the_node_id_is_not_an_editable_field() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    let start = body
+        .find(r#"id="dashboard-node-id""#)
+        .expect("the node id is on the page");
+    // The element that carries the id must not be an input.
+    let open = body[..start].rfind('<').expect("the tag opens");
+    let tag = &body[open..start];
+    assert!(
+        !tag.contains("<input"),
+        "the node id must not be an input: {tag}"
+    );
+    assert!(
+        body.contains(r#"data-testid="dashboard-node-id-readonly""#),
+        "the node id must carry a read-only badge: {body}"
+    );
+}
+
+/// The connection status lives in the **left** column, and the right
+/// column does not repeat it (issue #368).
+#[tokio::test]
+async fn the_connection_status_lives_in_the_left_column() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    let side = body
+        .find(r#"data-testid="dashboard-side""#)
+        .expect("the left column is on the page");
+    let status = body
+        .find(r#"data-testid="dashboard-status""#)
+        .expect("the status block is on the page");
+    let right = body
+        .find(r#"data-testid="dashboard-right""#)
+        .expect("the right column is on the page");
+    assert!(
+        side < status && status < right,
+        "the status block must live in the left column: {body}"
+    );
+}
+
+/// The status block polls itself, so the operator does not have to
+/// reload the page to see the channel come up (issue #368).
+#[tokio::test]
+async fn the_status_block_polls_itself() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    assert!(
+        body.contains(r#"hx-get="/api/settings/dashboard/status""#),
+        "the status block must poll itself: {body}"
+    );
+    assert!(
+        body.contains(r#"hx-trigger="every 3s""#),
+        "the status block must poll every three seconds: {body}"
+    );
+}
+
+/// The polled fragment is a snapshot of a moment: a cached one would
+/// be stale by definition.
+#[tokio::test]
+async fn the_status_fragment_is_not_cached() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let resp = handle_status_fragment(&app, Lang::En)
+        .await
+        .expect("the fragment renders");
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers()
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "the fragment must not be cached"
+    );
+    let body = body_of(resp).await;
+    assert!(
+        body.contains(r#"data-testid="dashboard-status""#),
+        "the fragment is the status block: {body}"
     );
 }
 
@@ -317,7 +474,7 @@ async fn an_empty_access_token_field_clears_the_stored_access_token() {
         resp.headers()
             .get(http::header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some("/settings?tab=dashboard"),
+        Some("/settings?tab=dashboard&notice=saved"),
         "the operator stays on the dashboard tab"
     );
 
@@ -330,37 +487,6 @@ async fn an_empty_access_token_field_clears_the_stored_access_token() {
         stored_node_key(&app).await,
         "the-operator-node-key",
         "the access token field must not touch the node key"
-    );
-}
-
-/// An empty node key field **keeps** the stored node key.
-///
-/// The node key is the node's identity on the channel: clearing it
-/// would enrol a second node under the same hostname. To change the
-/// identity, the operator fills in a different key (issue #366).
-#[tokio::test]
-async fn an_empty_node_key_field_keeps_the_stored_node_key() {
-    let (app, _dir) = start().await;
-    seed_api_config(&app).await;
-    app.with_db_res(|db| {
-        pangolin_core::db::update_api_settings(
-            db,
-            Some("the-operator-node-key"),
-            Some("the-operator-access-token"),
-            Some("https://dash.example.com/"),
-        )
-    })
-    .await
-    .expect("the row is written");
-
-    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_node_key=", Lang::En)
-        .await
-        .expect("the form is handled");
-    assert_eq!(resp.status().as_u16(), 302);
-    assert_eq!(
-        stored_node_key(&app).await,
-        "the-operator-node-key",
-        "an empty node key field must keep the stored node key"
     );
 }
 
@@ -394,24 +520,6 @@ async fn a_form_without_a_credential_field_keeps_the_stored_credentials() {
         "the-operator-access-token",
         "a form that does not mention the access token must keep it"
     );
-}
-
-/// A node key the operator sets by hand replaces the stored one.
-#[tokio::test]
-async fn a_node_key_the_operator_sets_replaces_the_stored_one() {
-    let (app, _dir) = start().await;
-    seed_api_config(&app).await;
-
-    let resp = handle_update_dashboard(
-        &app,
-        "csrf",
-        b"dashboard_node_key=the-new-node-key",
-        Lang::En,
-    )
-    .await
-    .expect("the form is handled");
-    assert_eq!(resp.status().as_u16(), 302);
-    assert_eq!(stored_node_key(&app).await, "the-new-node-key");
 }
 
 /// A `+` in the access token survives the round trip byte for byte.
@@ -497,9 +605,13 @@ async fn an_access_token_that_does_not_decode_is_refused() {
     );
 }
 
-/// A node key that does not decode is refused too.
+/// A form that carries a node key field cannot change the node key.
+///
+/// The operator may only rotate the key (issue #368): a field the
+/// panel does not render must not be able to write the identity of
+/// the node.
 #[tokio::test]
-async fn a_node_key_that_does_not_decode_is_refused() {
+async fn a_form_that_mentions_a_node_key_cannot_change_it() {
     let (app, _dir) = start().await;
     seed_api_config(&app).await;
     app.with_db_res(|db| {
@@ -513,19 +625,19 @@ async fn a_node_key_that_does_not_decode_is_refused() {
     .await
     .expect("the row is written");
 
-    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_node_key=%FF", Lang::En)
-        .await
-        .expect("the form is handled");
-    assert_eq!(resp.status().as_u16(), 200, "the page is re-rendered");
-    let body = body_of(resp).await;
-    assert!(
-        body.contains(r#"data-testid="dashboard-error""#),
-        "the error must be shown in the dashboard panel: {body}"
-    );
+    let resp = handle_update_dashboard(
+        &app,
+        "csrf",
+        b"dashboard_node_key=the-new-node-key",
+        Lang::En,
+    )
+    .await
+    .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302);
     assert_eq!(
         stored_node_key(&app).await,
         "the-operator-node-key",
-        "a value that does not decode must not clear the stored node key"
+        "a form must not be able to write the node key"
     );
 }
 
@@ -653,6 +765,308 @@ async fn a_save_without_a_node_key_field_keeps_a_generated_node_key() {
         stored_node_key(&app).await,
         "the-generated-node-key",
         "a form that does not mention the node key must not blank it"
+    );
+}
+
+// ── The node key (issue #368) ─────────────────────────────────────────────
+
+/// A save generates the node key when the row has none.
+///
+/// The panel has to show the node's identity — and the identity is
+/// the gateway's own business: the operator cannot type a key any
+/// more. The generation does **not** depend on an access token: a
+/// node that only has a node key needs one just as much.
+#[tokio::test]
+async fn saving_the_dashboard_settings_generates_a_node_key_when_there_is_none() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_dash_api=", Lang::En)
+        .await
+        .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302);
+
+    let key = stored_node_key(&app).await;
+    assert_eq!(
+        key.len(),
+        43,
+        "the generated node key is 43 base64url characters: {key}"
+    );
+    assert!(
+        key.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+        "the generated node key is base64url: {key}"
+    );
+}
+
+/// A save leaves a stored node key alone.
+///
+/// The node key is the node's **identity** on the channel. Silently
+/// replacing it would make the dashboard see a stranger — and a node
+/// without an access token would lock itself out (issue #368).
+#[tokio::test]
+async fn saving_the_dashboard_settings_leaves_a_stored_node_key_alone() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(db, Some("the-stored-node-key"), None, None)
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_access_token=the-token", Lang::En)
+        .await
+        .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302);
+
+    assert_eq!(
+        stored_node_key(&app).await,
+        "the-stored-node-key",
+        "a save must not replace the stored node key"
+    );
+}
+
+/// A rotation replaces the stored node key.
+///
+/// The rotation is the **only** way the node key changes: the
+/// operator asks for a new identity and the channel picks it up.
+#[tokio::test]
+async fn rotating_the_node_key_replaces_the_stored_one() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            Some("the-stored-node-key"),
+            Some("the-access-token"),
+            None,
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_rotate_node_key(&app, "csrf", Lang::En)
+        .await
+        .expect("the rotation is handled");
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(
+        resp.headers()
+            .get(http::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/settings?tab=dashboard&notice=rotated"),
+        "the operator stays on the dashboard tab"
+    );
+
+    let key = stored_node_key(&app).await;
+    assert_eq!(
+        key.len(),
+        43,
+        "the rotated node key is 43 base64url characters: {key}"
+    );
+    assert_ne!(
+        key, "the-stored-node-key",
+        "the rotation must replace the stored node key"
+    );
+}
+
+/// A rotation without an access token is refused.
+///
+/// The dashboard would not know the new key, and the old one is gone
+/// from the database for good: the node would be locked out of its
+/// own channel with no way back (issue #368).
+#[tokio::test]
+async fn rotating_the_node_key_without_an_access_token_is_refused() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(db, Some("the-stored-node-key"), None, None)
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_rotate_node_key(&app, "csrf", Lang::En)
+        .await
+        .expect("the rotation is handled");
+    assert_eq!(resp.status().as_u16(), 200, "the page is re-rendered");
+    let body = body_of(resp).await;
+    assert!(
+        body.contains(r#"data-testid="dashboard-error""#),
+        "the error must be shown in the dashboard panel: {body}"
+    );
+    assert_eq!(
+        stored_node_key(&app).await,
+        "the-stored-node-key",
+        "a refused rotation must not touch the stored node key"
+    );
+}
+
+/// A save wakes the channel: the new settings take effect at once
+/// instead of after the backoff (issue #368).
+#[tokio::test]
+async fn saving_the_dashboard_settings_wakes_the_channel() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let resp = handle_update_dashboard(&app, "csrf", b"dashboard_access_token=the-token", Lang::En)
+        .await
+        .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302);
+
+    let woken = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        app.dashboard_signal.notified(),
+    )
+    .await;
+    assert!(woken.is_ok(), "the save must wake the channel");
+}
+
+/// A rotation wakes the channel too: it has to reconnect with the new
+/// key (issue #368).
+#[tokio::test]
+async fn rotating_the_node_key_wakes_the_channel() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(db, None, Some("the-access-token"), None)
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_rotate_node_key(&app, "csrf", Lang::En)
+        .await
+        .expect("the rotation is handled");
+    assert_eq!(resp.status().as_u16(), 302);
+
+    let woken = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        app.dashboard_signal.notified(),
+    )
+    .await;
+    assert!(woken.is_ok(), "the rotation must wake the channel");
+}
+
+/// The polled fragment marks its own answer.
+///
+/// An expired session makes the admin redirect to `/login`; the XHR
+/// follows it and htmx would swap the login page into the status card
+/// — taking the element that carries the poll with it. The marker is
+/// what tells the page's guard that the answer is the fragment
+/// (issue #368).
+#[tokio::test]
+async fn the_status_fragment_marks_its_own_answer() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let resp = handle_status_fragment(&app, Lang::En)
+        .await
+        .expect("the fragment renders");
+    assert_eq!(
+        resp.headers()
+            .get("X-Pangolin-Fragment")
+            .and_then(|v| v.to_str().ok()),
+        Some("dashboard-status"),
+        "the fragment must mark its own answer"
+    );
+}
+
+/// The status block polls only on the dashboard tab.
+///
+/// The panels share one page, and a live element on a hidden panel
+/// would poll for nothing (issue #368).
+#[tokio::test]
+async fn the_status_block_is_only_polled_on_the_dashboard_tab() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    assert!(
+        body.contains(r#"hx-get="/api/settings/dashboard/status""#),
+        "the dashboard tab must poll the status: {body}"
+    );
+
+    for tab in [None, Some(TAB_GATEWAY), Some(TAB_REPUTATION)] {
+        let body = page_of(&app, tab).await;
+        assert!(
+            !body.contains(r#"hx-get="/api/settings/dashboard/status""#),
+            "the {tab:?} tab must not poll the dashboard status: {body}"
+        );
+    }
+}
+
+/// The reconnect button is not part of the polled block.
+///
+/// The block is destroyed and recreated every three seconds: a button
+/// that vanishes under the pointer swallows the click — and a
+/// keyboard user's focus is lost with it (issue #368).
+#[tokio::test]
+async fn the_reconnect_button_lives_outside_the_polled_block() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    let block = body
+        .find(r#"id="dashboard-status""#)
+        .expect("the status block is on the page");
+    let button = body
+        .find(r#"data-testid="dashboard-reconnect""#)
+        .expect("the reconnect button is on the page");
+    let end = element_end(&body, block);
+    assert!(
+        button > end,
+        "the reconnect button must not be inside the polled block: {body}"
+    );
+}
+
+/// The panel says why the rotation is not available.
+///
+/// The button is disabled without a usable access token — a dead
+/// control with no explanation is not help (issue #368).
+#[tokio::test]
+async fn the_panel_explains_why_the_rotation_is_not_available() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+
+    let body = page_of(&app, Some(TAB_DASHBOARD)).await;
+    assert!(
+        body.contains(r#"data-testid="dashboard-rotate-needs-token""#),
+        "the panel must say why the rotation is not available: {body}"
+    );
+}
+
+/// A rotation is refused when the access token cannot travel in a
+/// request header.
+///
+/// The channel refuses to dial with such a token, so the dashboard
+/// would never enrol the new key — and the old key is gone for good
+/// (issue #368). A row edited by hand can hold one.
+#[tokio::test]
+async fn rotating_the_node_key_is_refused_when_the_access_token_is_unusable() {
+    let (app, _dir) = start().await;
+    seed_api_config(&app).await;
+    app.with_db_res(|db| {
+        pangolin_core::db::update_api_settings(
+            db,
+            Some("the-stored-node-key"),
+            Some("a token with a space"),
+            None,
+        )
+    })
+    .await
+    .expect("the row is written");
+
+    let resp = handle_rotate_node_key(&app, "csrf", Lang::En)
+        .await
+        .expect("the rotation is handled");
+    assert_eq!(resp.status().as_u16(), 200, "the page is re-rendered");
+    let body = body_of(resp).await;
+    assert!(
+        body.contains(r#"data-testid="dashboard-error""#),
+        "the error must be shown in the dashboard panel: {body}"
+    );
+    assert_eq!(
+        stored_node_key(&app).await,
+        "the-stored-node-key",
+        "a refused rotation must not touch the stored node key"
     );
 }
 

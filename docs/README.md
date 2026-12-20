@@ -50,6 +50,7 @@ New to Pangolin? Start here:
 - [Providers + origin guard](design/provider.md) — the front-CDN registry (header names + published source-IP ranges), the per-site provider inheritance chain, the peer-based origin guard and the background range fetch (issue #122)
 - [Cert link + in-memory cache](design/cert-link.md) — pre-computed domain→cert map for the SNI callback (branch `fix/cert_www`): single-level wildcard fallback, derived view over `domains` × `certs`, CRUD sync flow
 - [SSE reconnection](design/sse-reconnect.md) — the contract for SSE and long-lived connections that disconnect and reconnect
+- [The dashboard channel](design/dashboard-channel.md) — the node's outbound subscription to the dashboard: the node key's generation and rotation, the reconnect contract, the timeouts of every stage, the backoff and the state machine the settings page shows (issue #368)
 
 ## Admin UI (zh)
 
