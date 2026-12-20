@@ -25,7 +25,7 @@ fn dt(s: &str) -> DateTime<Utc> {
 /// The **order** of the columns is not pinned: SQLite appends a new
 /// column at the end of the table, so the physical order follows the
 /// append-only migrations. What matters is the set of columns — and
-/// that the row type carries exactly the same five.
+/// that the row type carries exactly the same six.
 #[test]
 fn the_api_config_table_has_the_outbound_channel_columns() {
     let conn = make_conn();
@@ -38,8 +38,92 @@ fn the_api_config_table_has_the_outbound_channel_columns() {
     columns.sort();
     assert_eq!(
         columns,
-        vec!["access_token", "dash_api", "id", "node_key", "updated_at"]
+        vec![
+            "access_token",
+            "dash_api",
+            "id",
+            "is_cluster",
+            "node_key",
+            "updated_at"
+        ]
     );
+}
+
+/// The V21 migration derives the runtime mode from the facts the row
+/// already carried (issue #371, R2).
+///
+/// A row with a node key or an access token was dialling the dashboard
+/// before the migration, so it is a **cluster** node. A row without any
+/// credential never dialled, so it stays **standalone**. The upgrade
+/// changes no node's behaviour — the flag only records what was
+/// already true.
+#[test]
+fn the_api_config_migration_derives_the_runtime_mode_from_the_existing_row() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 20).unwrap();
+    conn.execute(
+        "INSERT INTO api_config (id, node_key, access_token, dash_api, updated_at)
+         VALUES (1, 'the-node-key', '', 'https://dash.example.com/api/v1/',
+                 '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 21).unwrap();
+
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert!(
+        row.is_cluster,
+        "a row that dialled the dashboard is a cluster node"
+    );
+    assert_eq!(row.node_key, "the-node-key");
+    assert_eq!(row.dash_api, "https://dash.example.com/api/v1/");
+}
+
+/// A row without any credential stays standalone across the upgrade.
+#[test]
+fn the_api_config_migration_leaves_a_credential_less_row_standalone() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 20).unwrap();
+    conn.execute(
+        "INSERT INTO api_config (id, node_key, access_token, dash_api, updated_at)
+         VALUES (1, '', '', '', '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 21).unwrap();
+
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert!(
+        !row.is_cluster,
+        "a row that never dialled the dashboard stays standalone"
+    );
+}
+
+/// A fresh node is a standalone node (issue #371, R1).
+#[test]
+fn ensure_api_config_seeds_a_standalone_node() {
+    let conn = make_conn();
+    let row = ensure_api_config(&conn).unwrap();
+    assert!(!row.is_cluster, "a fresh node dials nobody");
+    let stored = get_api_config(&conn).unwrap().expect("the row is there");
+    assert!(
+        !stored.is_cluster,
+        "the seeded row really carries the standalone mode"
+    );
+}
+
+/// The mode is a flag, not an enum: any non-zero integer is the
+/// cluster mode (issue #371, R1).
+#[test]
+fn get_api_config_reads_any_non_zero_mode_as_cluster() {
+    let conn = make_conn();
+    ensure_api_config(&conn).unwrap();
+    conn.execute("UPDATE api_config SET is_cluster = 2 WHERE id = 1", [])
+        .unwrap();
+    let row = get_api_config(&conn).unwrap().expect("the row is there");
+    assert!(row.is_cluster, "a non-zero mode is the cluster mode");
 }
 
 /// The V16 migration keeps the instance id and drops the old
@@ -76,9 +160,9 @@ fn the_api_config_migration_keeps_the_instance_id_and_drops_the_hash() {
         .expect("the row survived");
     assert_eq!(instance_id, "the-instance");
     // The row is read through the current row type, so the remaining
-    // migrations are applied first: V19 drops the instance id and V20
-    // drops the token.
-    crate::embedded_migrations::run_migrations_up_to(&mut conn, 20).unwrap();
+    // migrations are applied first: V19 drops the instance id, V20
+    // drops the token and V21 adds the runtime mode.
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 21).unwrap();
     let row = get_api_config(&conn).unwrap().expect("the row survived");
     assert_eq!(row.node_key, "", "the old hash cannot become the token");
     assert_eq!(row.dash_api, "", "the dash API is set by the operator");
@@ -117,8 +201,9 @@ fn the_api_config_migration_drops_the_instance_id_and_keeps_the_channel_state() 
     );
 
     // V20 drops the token and adds the node key — the old shared
-    // secret is dead, so it is not carried over (issue #366).
-    crate::embedded_migrations::run_migrations_up_to(&mut conn, 20).unwrap();
+    // secret is dead, so it is not carried over (issue #366). V21
+    // adds the runtime mode (issue #371).
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 21).unwrap();
     let row = get_api_config(&conn).unwrap().expect("the row survived");
     assert_eq!(
         row.node_key, "",
@@ -146,7 +231,7 @@ fn the_api_config_migration_drops_the_token_and_adds_the_node_key() {
     )
     .unwrap();
 
-    crate::embedded_migrations::run_migrations_up_to(&mut conn, 20).unwrap();
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 21).unwrap();
 
     let mut stmt = conn.prepare("PRAGMA table_info(api_config)").unwrap();
     let columns: Vec<String> = stmt
@@ -196,11 +281,12 @@ fn update_api_settings_writes_only_the_columns_it_carries() {
         Some("the-node-key"),
         Some("the-access-token"),
         Some("https://dash.example.com/api/v1/"),
+        None,
     )
     .unwrap();
 
     // A form that mentions the access token only.
-    update_api_settings(&conn, None, Some("another-token"), None).unwrap();
+    update_api_settings(&conn, None, Some("another-token"), None, None).unwrap();
 
     let row = get_api_config(&conn).unwrap().expect("the row survived");
     assert_eq!(
@@ -214,13 +300,35 @@ fn update_api_settings_writes_only_the_columns_it_carries() {
     );
 }
 
+/// The runtime mode is written like every other optional column: the
+/// form carries it or it does not (issue #371, R1).
+#[test]
+fn update_api_settings_writes_the_runtime_mode_only_when_it_carries_it() {
+    let conn = make_conn();
+    ensure_api_config(&conn).unwrap();
+
+    update_api_settings(&conn, None, None, None, Some(true)).unwrap();
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert!(row.is_cluster, "the mode was written");
+
+    // A form that does not mention the mode keeps it.
+    update_api_settings(&conn, Some("a-node-key"), None, None, None).unwrap();
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert!(row.is_cluster, "the mode was kept");
+    assert_eq!(row.node_key, "a-node-key");
+
+    update_api_settings(&conn, None, None, None, Some(false)).unwrap();
+    let row = get_api_config(&conn).unwrap().expect("the row survived");
+    assert!(!row.is_cluster, "the mode was written back");
+}
+
 /// The channel's key generation never overwrites a key the operator
 /// pasted in the meantime (issue #366).
 #[test]
 fn store_node_key_if_absent_does_not_overwrite_an_existing_key() {
     let conn = make_conn();
     ensure_api_config(&conn).unwrap();
-    update_api_settings(&conn, Some("the-operator-key"), None, None).unwrap();
+    update_api_settings(&conn, Some("the-operator-key"), None, None, None).unwrap();
 
     assert!(
         !store_node_key_if_absent(&conn, "the-generated-key").unwrap(),
@@ -230,7 +338,7 @@ fn store_node_key_if_absent_does_not_overwrite_an_existing_key() {
     assert_eq!(row.node_key, "the-operator-key");
 
     // And it does fill an empty column.
-    update_api_settings(&conn, Some(""), None, None).unwrap();
+    update_api_settings(&conn, Some(""), None, None, None).unwrap();
     assert!(
         store_node_key_if_absent(&conn, "the-generated-key").unwrap(),
         "an empty column must be filled"
@@ -331,15 +439,16 @@ fn schema_version_table_tracks_applied_migrations() {
     // V18 adds the tun row's last connection error for issue #285;
     // V19 drops the api_config instance id for issue #364; V20
     // renames the api_config token to the node key and adds the
-    // access token for issue #366.)
+    // access token for issue #366; V21 adds the node's runtime mode
+    // for issue #371.)
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM refinery_schema_history", [], |r| {
             r.get(0)
         })
         .expect("refinery_schema_history must exist after migrate()");
     assert_eq!(
-        count, 20,
-        "expected V1 + V2 + V3 + V4 + V5 + V6 + V7 + V8 + V9 + V10 + V11 + V12 + V13 + V14 + V15 + V16 + V17 + V18 + V19 + V20 to be applied"
+        count, 21,
+        "expected V1 + V2 + V3 + V4 + V5 + V6 + V7 + V8 + V9 + V10 + V11 + V12 + V13 + V14 + V15 + V16 + V17 + V18 + V19 + V20 + V21 to be applied"
     );
 
     // Verify V2 is recorded.
