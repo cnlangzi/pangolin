@@ -1,5 +1,26 @@
 use super::*;
 
+/// The generated node key is a value an `Authorization` header can
+/// carry — 43 base64url characters, no padding.
+#[test]
+fn a_generated_node_key_is_a_header_safe_value() {
+    let key = generate_node_key();
+    assert_eq!(key.len(), 43, "{key}");
+    assert!(
+        is_valid_token(&key),
+        "the node key has to travel in a header: {key}"
+    );
+    assert!(!key.contains('='), "base64url without padding: {key}");
+    assert!(!key.contains('+'), "base64url, not base64: {key}");
+    assert!(!key.contains('/'), "base64url, not base64: {key}");
+}
+
+/// Two generated node keys are two keys.
+#[test]
+fn two_generated_node_keys_differ() {
+    assert_ne!(generate_node_key(), generate_node_key());
+}
+
 #[test]
 fn a_token_must_be_visible_ascii() {
     assert!(is_valid_token("the-token"));

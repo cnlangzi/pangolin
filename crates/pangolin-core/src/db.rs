@@ -1629,9 +1629,11 @@ pub struct ApiConfigRow {
     /// only ever records it — it does not generate it and does not
     /// hand it down.
     ///
-    /// An operator may also **set** it by hand — to take the node
-    /// under a key of their own. Empty means "the node has no key
-    /// yet"; the channel generates one when it needs it.
+    /// The operator does not type it (issue #368): the column is
+    /// filled once, when it is empty, and only a **rotation**
+    /// changes it afterwards. Empty means "the node has no key yet";
+    /// the settings page fills it on the operator's first save, and
+    /// the channel fills it as a fallback.
     ///
     /// The key travels in the `Authorization` header of every
     /// request, inside the TLS session — and a database dump carries

@@ -24,6 +24,12 @@ sha2.workspace = true
 # The dash API address the dashboard channel dials (issue #262).
 url = "2"
 tokio = { workspace = true }
+# The node key is generated here (issue #368): the admin UI and the
+# outbound channel share one implementation, so both sides agree on
+# the shape of the key. The same version the admin and the gateway
+# already carry.
+rand = "0.8"
+base64.workspace = true
 parking_lot.workspace = true
 # The request path's read-only snapshots are published through an
 # `ArcSwap` (issue #331) — see the root Cargo.toml and
