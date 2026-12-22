@@ -308,7 +308,7 @@ tls:
 #   drain_timeout_secs: 20
 
 log:
-  level: debug          # env_logger filter: trace|debug|info|warn|error
+  level: error          # env_logger filter: trace|debug|info|warn|error
   file: ""              # log file path; "" = stderr only
   # ── Access log viewer (issue #73) ──────────────────────────────────
   # Two related knobs; both can be 0 to disable their respective
