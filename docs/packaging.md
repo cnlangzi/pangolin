@@ -142,6 +142,8 @@ uid                      Pangolin Archive Key <noreply@github.com>
 
 两个包的路径集合不相交：源站机只装 `pangolin-tun` 就行，不会跟它自己的 nginx 抢 80/443。
 
+**网关的入站端口：80/TCP、443/TCP 和 443/UDP。** 443 的 UDP 端口是 HTTP/3 端点 —— 它和 HTTPS 监听器**共用同一个端口号**（一个走 UDP、一个走 TCP），所以放行 443 的防火墙规则要**同时**放行 TCP 和 UDP。只放行 TCP 的话 HTTP/3 握手会失败，客户端回落到 HTTP/2 和 HTTP/1.1（功能正常，只是少了 h3）。隧道节点的 9001 端口同理：QUIC 走 UDP 9001，WebSocket/TCP 回退走 TCP 9001。
+
 ### 配置文件是 conffile
 
 `/etc/pangolin/ngx.yml` 和 `/etc/pangolin/tun.yml` 是 `config|noreplace` 类型的 conffile：

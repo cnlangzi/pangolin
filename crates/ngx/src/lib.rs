@@ -11,6 +11,7 @@ pub mod cert_provider;
 pub mod dashboard_cert;
 pub mod dashboard_client;
 pub mod dns;
+pub mod http3;
 pub mod http_client;
 pub mod provider_ip;
 pub mod proxy;

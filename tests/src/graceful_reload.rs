@@ -1249,3 +1249,60 @@ async fn the_reload_command_fails_when_the_gateway_is_not_running() {
         "the error has to say that the gateway is not running: {stderr}"
     );
 }
+
+/// The handover fails when the HTTP/3 endpoint cannot bind.
+///
+/// The HTTP/3 endpoint is part of the handover group: a generation
+/// that came up without it would push every h3 client onto TCP for
+/// good, and the handover would look like it worked (issue #377,
+/// R13).
+///
+/// The first generation degrades — it logs a warning and serves
+/// HTTP/1.1 and HTTP/2 only — and the generation of the handover may
+/// not degrade at all.
+#[tokio::test]
+async fn a_handover_fails_when_the_http3_endpoint_cannot_bind() {
+    let ngx = NgxProcess::start_with_h3_blocked(|_| {}).await;
+    let supervisor = supervisor_pid(&ngx);
+    let before = generation_pid(ngx.admin_port)
+        .await
+        .expect("the gateway reports the generation's pid");
+    let path = install_challenge(&ngx.cert_dir(), "h3-handover");
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+
+    // The first generation degraded: it says so.
+    assert!(
+        crate::harness::wait_for_log(
+            &ngx.log,
+            "h3: could not bind the HTTP/3 listener",
+            Duration::from_secs(30)
+        )
+        .await,
+        "the first generation must say that the endpoint is off:\n{}",
+        ngx.log_string()
+    );
+
+    request_handover(supervisor);
+
+    assert!(
+        crate::harness::wait_for_log(&ngx.log, "the handover failed", Duration::from_secs(30))
+            .await,
+        "the supervisor must report the failed handover:\n{}",
+        ngx.log_string()
+    );
+
+    // The running generation is untouched and still serving.
+    let after = generation_pid(ngx.admin_port)
+        .await
+        .expect("the generation still answers");
+    assert_eq!(after, before, "the running generation must not be replaced");
+    let (status, body) = try_probe(&addr, &path)
+        .await
+        .expect("the running gateway must keep serving");
+    assert_eq!(
+        status,
+        200,
+        "the running gateway must keep serving: {body}\nngx log:\n{}",
+        ngx.log_string()
+    );
+}

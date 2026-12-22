@@ -48,9 +48,12 @@ use pingora::cache::cache_control::CacheControl;
 use pingora::cache::key::HashBinary;
 use pingora::cache::{CacheKey, CacheMeta, NoCacheReason, PurgeAction, RespCacheable};
 use pingora::http::{RequestHeader, ResponseHeader};
-use pingora::proxy::{ProxyHttp, Session};
+use pingora::proxy::{HttpProxy, ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
+use pingora_core::apps::{HttpServerApp, ReusedHttpStream};
 use pingora_core::prelude::*;
+use pingora_core::protocols::http::ServerSession;
+use pingora_core::server::ShutdownWatch;
 
 use pangolin_core::tun_log::error_kind;
 use pangolin_core::{
@@ -223,6 +226,14 @@ pub struct RequestState {
     /// so `logging` never re-takes the indexes lock.
     pub traffic_route: pangolin_core::TrafficRoute,
     pub traffic_kind: pangolin_core::TrafficKind,
+    /// The **effective** provider of the site that serves the
+    /// request: `direct`, `cloudflare` or `custom_lb`.
+    ///
+    /// Read once, with the routing revision the site lookup already
+    /// holds, and carried here because the response filter needs it:
+    /// the `Alt-Svc` header is advertised only for a site the
+    /// client talks to directly (issue #377, R6).
+    pub provider: pangolin_core::provider::ProviderKey,
     pub host_known: bool,
     /// The raw `Referer` header, captured once per request in
     /// `request_filter`. `None` when the client sent none, when the
@@ -361,6 +372,7 @@ impl Default for RequestState {
             peer_ip: None,
             traffic_route: pangolin_core::TrafficRoute::Unknown,
             traffic_kind: pangolin_core::TrafficKind::Http,
+            provider: pangolin_core::provider::ProviderKey::Direct,
             host_known: false,
             referer: None,
             referer_hit: None,
@@ -557,6 +569,10 @@ impl ProxyHttp for AppProxy {
             .get(&site.name)
             .cloned()
             .unwrap_or_else(|| Arc::new(pangolin_core::provider::SiteProviderConfig::default()));
+        // The effective provider travels with the request: the
+        // response filter needs it to decide whether the `Alt-Svc`
+        // header may be advertised (issue #377, R6).
+        ctx.provider = provider_cfg.provider;
 
         // ── Referer classification (inbound external referrals) ──
         //
@@ -1311,12 +1327,25 @@ impl ProxyHttp for AppProxy {
             Some("https") => Scheme::Https,
             _ => Scheme::Http,
         };
+        // The `Host` header of the upstream request.
+        //
+        // An HTTP/3 request carries its host in the `:authority`
+        // pseudo-header and no `Host` header at all — RFC 9114 §4.3
+        // forbids the header — so the request the upstream sees has
+        // no `Host` of its own. The authority *is* the host, and the
+        // h1 upstream needs the header.
+        //
+        // The rule is "no `Host` header yet": an h1 request always
+        // carries one, and pingora synthesizes one for an h2
+        // request, so the fallback only ever fires for HTTP/3
+        // (issue #377).
+        if !upstream.headers.contains_key("host") && !ctx.host.is_empty() {
+            upstream.insert_header("Host", ctx.host.as_bytes()).ok();
+        }
+
         let Some(site) = ctx.site.clone() else {
             // No site: the request never got past the site lookup.
             // Keep the client's Host.
-            if !ctx.host.is_empty() {
-                upstream.insert_header("Host", ctx.host.as_bytes()).ok();
-            }
             return Ok(());
         };
 
@@ -1401,6 +1430,35 @@ impl ProxyHttp for AppProxy {
                 cache.counters().record_miss();
             }
         }
+        // The `Alt-Svc` header (issue #377, R6): it tells the client
+        // that the same origin is reachable over HTTP/3 on another
+        // port.
+        //
+        // It is advertised only when the operator said which UDP port
+        // the **client** reaches (`tls.alt_svc_port`) — the gateway
+        // cannot know it, and a wrong port would make every client
+        // try a dead endpoint before it falls back to TCP — and only
+        // for a site the client talks to **directly**. A site behind
+        // a front CDN or load balancer never sees the client, so an
+        // `Alt-Svc` would send it to a port the front end does not
+        // serve.
+        //
+        // The header is written when HTTP/3 is actually on: an
+        // `Alt-Svc` for a protocol the gateway does not serve is a
+        // lie the client pays for on every connection. The endpoint
+        // being **bound** is the test — the operator's port and the
+        // configuration's switch say nothing about whether the
+        // socket could be taken (issue #377, R6).
+        if crate::http3::endpoint_bound()
+            && let Some(port) = self.app.config.tls.alt_svc_port
+            && ctx.site.is_some()
+            && ctx.provider == pangolin_core::provider::ProviderKey::Direct
+        {
+            upstream_response
+                .insert_header("Alt-Svc", alt_svc_value(port).as_bytes())
+                .ok();
+        }
+
         // Issue #73: construct AccessLogEntry and push to App
         let status = upstream_response.status.as_u16();
         record_access_log(
@@ -2012,6 +2070,18 @@ pub fn rewrite_upstream_headers(
         set_first_header(upstream, "X-Forwarded-Proto", xfp);
     }
 }
+
+/// The `Alt-Svc` value the gateway advertises for `port`.
+///
+/// `ma` is the number of seconds the client may remember the
+/// advertisement: a bounded window, so a UDP port that later becomes
+/// unreachable stops being tried after five minutes.
+fn alt_svc_value(port: u16) -> String {
+    format!("h3=\":{port}\"; ma={ALT_SVC_MAX_AGE}")
+}
+
+/// How long the client may remember the `Alt-Svc` advertisement.
+const ALT_SVC_MAX_AGE: u16 = 300;
 
 /// Replace the **first** value under `name` and keep the rest.
 ///
@@ -2840,6 +2910,50 @@ fn effective_host(req: &RequestHeader) -> String {
         .map(|s| s.to_string())
         .or_else(|| req.uri.authority().map(|a| a.as_str().to_string()))
         .unwrap_or_default()
+}
+
+/// The pingora service that owns the shared proxy.
+///
+/// pingora's `http_proxy_service` takes the proxy **by value**, and
+/// the HTTP/3 endpoint needs the very same instance: one `AppProxy`,
+/// one upstream client and one keepalive pool for the whole process
+/// (issue #377, R8 — the pool's global cap of
+/// `min(workers × 256, 4096)` must not double).
+///
+/// The service therefore holds an `Arc` and forwards every request to
+/// the proxy inside it.
+pub struct SharedProxy {
+    /// The proxy both the TCP and the HTTP/3 path use.
+    proxy: Arc<HttpProxy<AppProxy, ()>>,
+}
+
+impl SharedProxy {
+    /// Build the service around `proxy`.
+    pub fn new(proxy: Arc<HttpProxy<AppProxy, ()>>) -> Self {
+        Self { proxy }
+    }
+}
+
+#[async_trait]
+impl HttpServerApp for SharedProxy {
+    /// Hand the request to the shared proxy.
+    ///
+    /// The blanket `ServerApp` implementation does the rest: it
+    /// reads the request off the connection and calls this method,
+    /// which is exactly what pingora's own service does.
+    async fn process_new_http(
+        self: &Arc<Self>,
+        session: ServerSession,
+        shutdown: &ShutdownWatch,
+    ) -> Option<ReusedHttpStream> {
+        self.proxy.process_new_http(session, shutdown).await
+    }
+
+    /// The proxy's own cleanup: it flags the shutdown so the
+    /// keep-alive requests stop.
+    async fn http_cleanup(&self) {
+        self.proxy.http_cleanup().await;
+    }
 }
 
 #[cfg(test)]

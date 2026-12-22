@@ -1362,6 +1362,38 @@ impl App {
         }
     }
 
+    /// The effective provider of the site that serves `host`.
+    ///
+    /// The provider is **effective**: the site's own override wins,
+    /// the global default comes next, and `direct` is the last
+    /// resort — the same chain `docs/design/provider.md` describes.
+    /// The index build already applied it, so this is one lookup in
+    /// the published revision.
+    ///
+    /// `None` when no site owns the host: the request never had a
+    /// site to begin with. The HTTP/3 endpoint reads this during the
+    /// QUIC handshake, where the only thing the client has sent is
+    /// the SNI, and refuses the handshake for a site behind a front
+    /// CDN or load balancer — those terminate the client's connection
+    /// themselves, so offering h3 to them would be a false offer.
+    ///
+    /// Sync on purpose: the QUIC certificate resolver runs inside the
+    /// TLS handshake and cannot await. The read is a short-lived
+    /// `load_full()` (issue #331) — the revision is owned by the
+    /// caller, not borrowed past this function.
+    pub fn provider_for_host(&self, host: &str) -> Option<ProviderKey> {
+        let indexes = self.indexes.load_full();
+        let site = crate::index::site_of_host(&indexes.domain, host)?;
+        // The index carries **one** provider entry per site — the
+        // effective provider, the site's own override with the
+        // global defaults filled in (see `docs/design/provider.md`).
+        // A site without an entry is a revision the index build does
+        // not produce, so the answer is "no provider": the HTTP/3
+        // gate refuses it rather than guessing `direct` and letting
+        // a front CDN's site through.
+        Some(indexes.providers.get(&site.name)?.provider)
+    }
+
     /// The transport a tun's Active session runs on.
     ///
     /// `None` when the tun has no session — it is offline, or it never

@@ -77,6 +77,9 @@ fn write_blob(dir: &Path, name: &str, cn: &str) -> (std::path::PathBuf, ParsedCe
         leaf: X509::from_pem(cert_pem.as_bytes()).expect("leaf"),
         chain: Vec::new(),
         key: PKey::private_key_from_pem(key_pem.as_bytes()).expect("key"),
+        // The rustls view of the same material — the QUIC handshake
+        // presents the certificate through rustls (issue #377).
+        rustls: None,
         source: path.clone(),
         stamp: FileStamp::of(&path).expect("stamp"),
     };

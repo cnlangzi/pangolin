@@ -53,6 +53,23 @@ quinn = { version = "0.11", default-features = false, features = [
     "log",
 ] }
 
+# HTTP/3 on the public edge (issue #377).  pingora 0.9.1 has no
+# HTTP/3 and the tree does not fork it (AGENTS.md rule 7), so the
+# gateway terminates HTTP/3 itself and hands the requests back to
+# pingora through its public custom-session seam.  `h3-quinn` is the
+# QUIC transport for `h3`; it wants `quinn ^0.11.7`, which the tree
+# already carries — so this adds a dependency edge, not a second
+# copy of quinn.
+#
+# A `0.0.x` requirement pins **exactly** that version: `^0.0.9` is
+# `>=0.0.9, <0.0.10`, so a `0.0.10` — with whatever fix it carries —
+# needs a manifest edit, not a `cargo update`.  That is the price of
+# the two crates being pre-1.0, and it is paid on purpose: the h3
+# path is a transport the gateway owns, so it moves with the gateway
+# rather than under it.
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+
 futures-util = "0.3"
 
 # parking_lot::Mutex / RwLock are used in three places:

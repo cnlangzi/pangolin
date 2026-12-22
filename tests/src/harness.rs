@@ -772,6 +772,10 @@ pub struct NgxProcess {
     /// Held so the occupied UDP port stays occupied for the lifetime
     /// of the process (see [`NgxProcess::start_with_quic_blocked`]).
     _udp_blocker: Option<std::net::UdpSocket>,
+    /// Held so the occupied HTTP/3 UDP port stays occupied for the
+    /// lifetime of the process (see
+    /// [`NgxProcess::start_with_h3_blocked`]).
+    _h3_udp_blocker: Option<std::net::UdpSocket>,
     /// Held so the occupied admin port stays occupied for the
     /// lifetime of the process (see
     /// [`NgxProcess::start_with_admin_port_blocked`]).
@@ -801,7 +805,7 @@ impl NgxProcess {
     /// which seed data is visible without an explicit
     /// `reload_indexes` admin call.
     pub async fn start<F: FnOnce(&Path)>(seed_db: F) -> Self {
-        Self::start_inner(seed_db, false, false, "", "").await
+        Self::start_inner(seed_db, false, false, "", "", false).await
     }
 
     /// Spawn `pangolin-ngx` with extra top-level YAML merged into its
@@ -813,7 +817,7 @@ impl NgxProcess {
     /// is a top-level section, so indenting it would nest it under
     /// the section above it, where the loader ignores it.
     pub async fn start_with_config<F: FnOnce(&Path)>(seed_db: F, extra_config: &str) -> Self {
-        Self::start_inner(seed_db, false, false, "", extra_config).await
+        Self::start_inner(seed_db, false, false, "", extra_config, false).await
     }
 
     /// Spawn `pangolin-ngx` with extra keys merged into its `[log]`
@@ -838,7 +842,7 @@ impl NgxProcess {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        Self::start_inner(seed_db, false, false, &indented, "").await
+        Self::start_inner(seed_db, false, false, &indented, "", false).await
     }
 
     /// Start ngx with the tunnel's **UDP** port already occupied by a
@@ -850,7 +854,18 @@ impl NgxProcess {
     /// That is the "the network blocks UDP" case, exercised without
     /// touching the host's firewall.
     pub async fn start_with_quic_blocked<F: FnOnce(&Path)>(seed_db: F) -> Self {
-        Self::start_inner(seed_db, true, false, "", "").await
+        Self::start_inner(seed_db, true, false, "", "", false).await
+    }
+
+    /// Start ngx with the **HTTP/3** UDP port already occupied by a
+    /// socket that never answers.
+    ///
+    /// The gateway's HTTP/3 endpoint cannot bind then, so it logs a
+    /// warning and serves HTTP/1.1 and HTTP/2 only — and the
+    /// generation of a handover may not degrade at all (issue #377,
+    /// R13).
+    pub async fn start_with_h3_blocked<F: FnOnce(&Path)>(seed_db: F) -> Self {
+        Self::start_inner(seed_db, false, false, "", "", true).await
     }
 
     /// Start ngx with its **admin port** already occupied by another
@@ -864,7 +879,7 @@ impl NgxProcess {
     /// The harness does **not** wait for the admin port to answer:
     /// it never will.
     pub async fn start_with_admin_port_blocked<F: FnOnce(&Path)>(seed_db: F) -> Self {
-        Self::start_inner(seed_db, false, true, "", "").await
+        Self::start_inner(seed_db, false, true, "", "", false).await
     }
 
     async fn start_inner<F: FnOnce(&Path)>(
@@ -873,6 +888,7 @@ impl NgxProcess {
         occupy_admin: bool,
         extra_log: &str,
         extra_config: &str,
+        occupy_h3_udp: bool,
     ) -> Self {
         let tmpdir = tempfile::Builder::new()
             .prefix("pangolin-e2e-ngx-")
@@ -901,6 +917,18 @@ impl NgxProcess {
             Some(
                 std::net::UdpSocket::bind(("127.0.0.1", tunnel_port))
                     .expect("bind the udp port to block quic"),
+            )
+        } else {
+            None
+        };
+
+        // The HTTP/3 port is occupied before the gateway starts: the
+        // gateway's QUIC endpoint cannot bind it, so it serves
+        // HTTP/1.1 and HTTP/2 only (issue #377).
+        let _h3_udp_blocker = if occupy_h3_udp {
+            Some(
+                std::net::UdpSocket::bind(("127.0.0.1", tls_port))
+                    .expect("bind the udp port to block http/3"),
             )
         } else {
             None
@@ -1034,6 +1062,7 @@ acme:
             child: Some(child),
             log_tasks,
             _udp_blocker,
+            _h3_udp_blocker,
             _admin_blocker,
             http_port,
             tls_port,

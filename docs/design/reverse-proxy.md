@@ -54,6 +54,13 @@ connection to the backend or into a tunnel byte stream. The tun never
 sees a request: it reads a `CONNECT <host>:<port>` line, dials the
 target and copies bytes in both directions.
 
+The **transport** in front of that path is not part of it. A request
+arrives over HTTP/1.1, over HTTP/2 or over HTTP/3 (issue #377), and
+all three reach the same `AppProxy` through the same executor: the
+h3 path hands its request to pingora's public custom-session seam and
+is forwarded by the very same proxy, upstream client and keepalive
+pool as the TCP one. See [http3.md](http3.md).
+
 ---
 
 ## 2. The three orthogonal dimensions
@@ -863,6 +870,7 @@ published crate's own unit tests.
 | I-40 | The path of a `file://` request is percent-decoded **before** the guards run on it: an illegal escape, an encoded slash and an encoded NUL are a 400, the decoded path has to be valid UTF-8, and `..` and hidden files are still refused | `serve_file_decodes_percent_escapes`, `serve_file_rejects_encoded_traversal`, `serve_file_rejects_encoded_slash`, `serve_file_rejects_invalid_percent_escape`, `serve_file_rejects_nul_byte`, `serve_file_rejects_a_non_utf8_path`, `serve_file_hidden_file_after_decoding_is_forbidden`, `real_e2e_static_file_percent_encoded_path` |
 | I-41 | A `file://` error carries no `Connection` header, and the 304 carries the same `Cache-Control` as the 200 | `serve_file_errors_carry_no_connection_header`, `serve_file_304_carries_cache_control` |
 | I-42 | The access log carries the status the **client** received: a file the gateway cannot open is a 500 the log knows about, not a 500 only the client sees | `a_file_body_that_cannot_be_opened_becomes_a_500`, `access_log_file_backend_reports_the_status_the_client_got` |
+| I-43 | The transport does not change the answer: an HTTP/3 request comes out of the gateway with the same status code, the same body and the same `P-*` gateway headers as the HTTP/1.1 request for the same site | `real_e2e_http3_matches_the_h1_response` |
 
 ---
 

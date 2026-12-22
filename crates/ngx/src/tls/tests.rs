@@ -455,3 +455,84 @@ fn normalize_sni_lowercases_only_when_it_has_to() {
     // Non-ASCII falls back to the Unicode-aware lowercase.
     assert_eq!(normalize_sni("ÉXAMPLE.com"), "éxample.com");
 }
+
+// ---- parse_blob tests (issue #377) ----
+
+/// A real self-signed certificate: `parse_blob` has to produce two
+/// usable representations out of it, and neither openssl nor rustls
+/// accepts a PEM-looking string.
+fn real_self_signed(cn: &str) -> (String, String) {
+    use openssl::ec::{EcGroup, EcKey};
+    use openssl::nid::Nid;
+    use openssl::x509::X509NameBuilder;
+    use openssl::x509::extension::BasicConstraints;
+
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).expect("curve");
+    let key = EcKey::generate(&group).expect("key");
+    let key_pem = String::from_utf8(key.private_key_to_pem().expect("key pem")).expect("utf8");
+    let pkey = openssl::pkey::PKey::from_ec_key(key).expect("pkey");
+
+    let mut builder = X509::builder().expect("builder");
+    builder.set_version(2).expect("version");
+    let mut name = X509NameBuilder::new().expect("name builder");
+    name.append_entry_by_text("CN", cn).expect("cn");
+    let name = name.build();
+    builder.set_subject_name(&name).expect("subject");
+    builder.set_issuer_name(&name).expect("issuer");
+    builder.set_pubkey(&pkey).expect("pubkey");
+    builder
+        .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).expect("not before"))
+        .expect("set not before");
+    builder
+        .set_not_after(&openssl::asn1::Asn1Time::days_from_now(365).expect("not after"))
+        .expect("set not after");
+    let mut serial = openssl::bn::BigNum::new().expect("bn");
+    serial
+        .rand(64, openssl::bn::MsbOption::MAYBE_ZERO, false)
+        .expect("serial");
+    builder
+        .set_serial_number(&serial.to_asn1_integer().expect("serial integer"))
+        .expect("set serial");
+    builder
+        .append_extension(BasicConstraints::new().critical().ca().build().expect("bc"))
+        .expect("append extension");
+    builder
+        .sign(&pkey, openssl::hash::MessageDigest::sha256())
+        .expect("sign");
+
+    (
+        key_pem,
+        String::from_utf8(builder.build().to_pem().expect("cert pem")).expect("utf8"),
+    )
+}
+
+/// One parse of one blob produces **both** representations: the
+/// OpenSSL objects the TCP handshake installs and the rustls
+/// `CertifiedKey` the QUIC handshake presents.
+///
+/// Two representations of the same key material in **one** cache
+/// entry: a second cache would be a second truth about the same
+/// certificate, and the two could drift (issue #377, R10).
+#[test]
+fn parse_blob_produces_the_openssl_and_the_rustls_representation() {
+    let (key_pem, cert_pem) = real_self_signed("app.example.com");
+    let blob = format!("{}\n{}\n", key_pem.trim_end(), cert_pem.trim_end());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("app.example.com");
+    std::fs::write(&source, &blob).expect("write");
+    let stamp = FileStamp::of(&source).expect("stamp");
+
+    let cert = parse_blob(&blob, source.clone(), stamp).expect("the blob parses");
+
+    assert!(
+        cert.chain.is_empty(),
+        "a self-signed certificate has no chain"
+    );
+    let key = cert.rustls.expect("the rustls view of the certificate");
+    assert_eq!(key.cert.len(), 1, "the leaf is the only certificate");
+    assert_eq!(
+        key.cert[0].as_ref(),
+        cert.leaf.to_der().expect("der"),
+        "both representations describe the same certificate"
+    );
+}

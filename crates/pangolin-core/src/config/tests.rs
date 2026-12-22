@@ -612,6 +612,59 @@ fn tls_enable_h2_explicit_false() {
 }
 
 #[test]
+fn tls_enable_h3_defaults_to_true() {
+    // The QUIC endpoint is on by default: it binds the same port
+    // number as `addr.https` over UDP, and a site behind a front CDN
+    // never reaches it (the provider gate refuses the handshake).
+    figment::Jail::expect_with(|jail| {
+        jail.clear_env();
+        let c = Config::from_str("").unwrap();
+        assert!(c.tls.enable_h3);
+        Ok(())
+    });
+}
+
+#[test]
+fn tls_enable_h3_explicit_false() {
+    figment::Jail::expect_with(|jail| {
+        jail.clear_env();
+        let s = r#"
+                tls:
+                  enable_h3: false
+            "#;
+        let c = Config::from_str(s).unwrap();
+        assert!(!c.tls.enable_h3);
+        Ok(())
+    });
+}
+
+#[test]
+fn tls_alt_svc_port_defaults_to_none() {
+    // No `Alt-Svc` header unless the operator says which UDP port the
+    // client reaches — the gateway cannot know it.
+    figment::Jail::expect_with(|jail| {
+        jail.clear_env();
+        let c = Config::from_str("").unwrap();
+        assert_eq!(c.tls.alt_svc_port, None);
+        Ok(())
+    });
+}
+
+#[test]
+fn tls_alt_svc_port_parses_when_set() {
+    figment::Jail::expect_with(|jail| {
+        jail.clear_env();
+        let s = r#"
+                tls:
+                  alt_svc_port: 443
+            "#;
+        let c = Config::from_str(s).unwrap();
+        assert_eq!(c.tls.alt_svc_port, Some(443));
+        Ok(())
+    });
+}
+
+#[test]
 fn tunnel_tls_fields_default_to_none() {
     // Commit 0 schema extension: new optional TLS fields. When
     // absent, both must default to None (plaintext ws:// mode)

@@ -61,6 +61,9 @@ use pangolin_tun::TransportKind;
 use pingora::listeners::TlsAccept;
 use pingora_core::protocols::tls::TlsRef;
 use pingora_core::tls::ssl::NameType;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::sign::CertifiedKey;
 
 use crate::cert_cache::{FileStamp, ParsedCert, ParsedCertCache};
 
@@ -156,8 +159,16 @@ impl SniCertCallback {
                 return None;
             }
         };
-        let (key_pem, cert_pems) = match split_blob(&blob) {
-            Ok(p) => p,
+
+        let cert = match parse_and_publish(
+            &self.parsed_certs,
+            &cert_domain,
+            epoch,
+            &blob,
+            blob_path.clone(),
+            stamp,
+        ) {
+            Ok(c) => c,
             Err(e) => {
                 log::error!(
                     "TLS: failed to parse cert blob {}: {}",
@@ -167,54 +178,6 @@ impl SniCertCallback {
                 return None;
             }
         };
-
-        let pkey = match PKey::private_key_from_pem(key_pem.as_bytes()) {
-            Ok(k) => k,
-            Err(e) => {
-                log::error!("TLS: private key parse failed: {}", e);
-                return None;
-            }
-        };
-
-        // Parse every cert block in order: the first is the leaf,
-        // the rest are intermediates (and optionally the root) that
-        // Let's Encrypt returns leaf-first. We must install the
-        // intermediates on the SSL object too — otherwise the TLS
-        // `Certificate` message ships only the leaf, the client can't
-        // build the chain, and Chrome (which has disabled AIA
-        // fetching) shows "Your connection is not secure" even though
-        // the leaf itself is valid.
-        let mut parsed_certs = Vec::with_capacity(cert_pems.len());
-        for pem in &cert_pems {
-            match X509::from_pem(pem.as_bytes()) {
-                Ok(c) => parsed_certs.push(c),
-                Err(e) => {
-                    log::error!("TLS: certificate parse failed: {}", e);
-                    return None;
-                }
-            }
-        }
-        // `split_blob` always returns at least the leaf.
-        let leaf = parsed_certs.remove(0);
-        let intermediates = parsed_certs;
-
-        let cert = Arc::new(ParsedCert {
-            leaf,
-            chain: intermediates,
-            key: pkey,
-            source: blob_path.clone(),
-            stamp,
-        });
-
-        // Publish under the epoch guard. A refused publish only costs
-        // one extra parse later; publishing a stale parse would serve
-        // the old certificate until the next fallback round.
-        if !self.parsed_certs.publish(&cert_domain, epoch, cert.clone()) {
-            log::debug!(
-                "TLS: cert for '{}' was not cached — it was invalidated while it was parsed",
-                cert_domain
-            );
-        }
 
         Some(cert)
     }
@@ -227,13 +190,28 @@ impl SniCertCallback {
     /// is — the fallback round then drops it. The other order would
     /// make a stale entry look fresh.
     fn blob_path(&self, cert_domain: &str) -> Option<(PathBuf, FileStamp)> {
-        let ecdsa = self.cert_dir.join(cert_domain);
-        if let Some(stamp) = FileStamp::of(&ecdsa) {
-            return Some((ecdsa, stamp));
-        }
-        let rsa = self.cert_dir.join(format!("{}+rsa", cert_domain));
-        FileStamp::of(&rsa).map(|stamp| (rsa, stamp))
+        blob_path(&self.cert_dir, cert_domain)
     }
+}
+
+/// The blob file of a cert primary domain, with its fingerprint.
+///
+/// `None` when neither the ECDSA nor the `+rsa` file is there. The
+/// fingerprint is taken **before** the blob is read, so a concurrent
+/// replacement leaves the entry looking older than it is — the
+/// fallback round then drops it. The other order would make a stale
+/// entry look fresh.
+///
+/// Shared by the TCP handshake and the QUIC one: the two must look at
+/// the same file, or one of them would present a different
+/// certificate than the other (issue #377, R10).
+pub(crate) fn blob_path(cert_dir: &Path, cert_domain: &str) -> Option<(PathBuf, FileStamp)> {
+    let ecdsa = cert_dir.join(cert_domain);
+    if let Some(stamp) = FileStamp::of(&ecdsa) {
+        return Some((ecdsa, stamp));
+    }
+    let rsa = cert_dir.join(format!("{}+rsa", cert_domain));
+    FileStamp::of(&rsa).map(|stamp| (rsa, stamp))
 }
 
 #[async_trait]
@@ -290,7 +268,11 @@ impl TlsAccept for SniCertCallback {
 /// ASCII string without uppercase letters *is* its own lowercase
 /// form. Anything else falls back to `str::to_lowercase`, which is
 /// Unicode-aware.
-fn normalize_sni(sni: &str) -> Cow<'_, str> {
+///
+/// The QUIC resolver normalizes the SNI the same way (issue #377):
+/// the provider gate and the certificate lookup have to classify the
+/// host exactly like the TCP path does.
+pub(crate) fn normalize_sni(sni: &str) -> Cow<'_, str> {
     if sni.is_ascii() && !sni.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Borrowed(sni)
     } else {
@@ -350,6 +332,129 @@ pub(crate) fn split_blob(blob: &str) -> anyhow::Result<(String, Vec<String>)> {
     }
 
     Ok((key_part, certs))
+}
+
+/// Parse the blob of `cert_domain` and publish it in the cache.
+///
+/// The caller has already read the blob — the TCP path awaits
+/// `tokio::fs`, the QUIC path reads it synchronously because rustls'
+/// resolver cannot await — and has taken the epoch **before** the
+/// read. This does the rest, so the two paths cannot drift apart: the
+/// epoch ordering and the publish semantics are one piece of code,
+/// not two that have to be kept in step by hand.
+pub(crate) fn parse_and_publish(
+    parsed_certs: &ParsedCertCache,
+    cert_domain: &str,
+    epoch: u64,
+    blob: &str,
+    source: PathBuf,
+    stamp: FileStamp,
+) -> anyhow::Result<Arc<ParsedCert>> {
+    let cert = Arc::new(parse_blob(blob, source, stamp)?);
+    // A refused publish only costs one extra parse later; publishing
+    // a stale parse would serve the old certificate until the next
+    // fallback round.
+    if !parsed_certs.publish(cert_domain, epoch, cert.clone()) {
+        log::debug!(
+            "the cert for '{}' was not cached — it was invalidated while it was parsed",
+            cert_domain
+        );
+    }
+    Ok(cert)
+}
+
+/// Parse a combined key+cert PEM blob into a [`ParsedCert`].
+///
+/// The blob is parsed **once**, and the entry carries **both**
+/// representations of it: the OpenSSL objects the TCP handshake
+/// installs and the rustls [`CertifiedKey`] the QUIC handshake
+/// presents (issue #377, R10). One parse, one cache entry, two
+/// consumers — a second cache would be a second truth about the same
+/// key material, and the two could drift.
+///
+/// The function is **pure**: it takes the blob's text and hands back
+/// the entry. Reading the file is the caller's job, because the two
+/// callers read it differently — the TCP path awaits
+/// `tokio::fs`, the QUIC path (a synchronous resolver) reads the
+/// file in one blocking call.
+///
+/// The rustls representation is optional: a key rustls' provider
+/// cannot use is logged and left out, so the OpenSSL path keeps its
+/// certificate. Only the QUIC handshake is refused then.
+pub(crate) fn parse_blob(
+    blob: &str,
+    source: PathBuf,
+    stamp: FileStamp,
+) -> anyhow::Result<ParsedCert> {
+    let (key_pem, cert_pems) = split_blob(blob)?;
+
+    let pkey = PKey::private_key_from_pem(key_pem.as_bytes())
+        .map_err(|e| anyhow::anyhow!("private key parse failed: {e}"))?;
+
+    // Parse every cert block in order: the first is the leaf,
+    // the rest are intermediates (and optionally the root) that
+    // Let's Encrypt returns leaf-first. We must install the
+    // intermediates on the SSL object too — otherwise the TLS
+    // `Certificate` message ships only the leaf, the client can't
+    // build the chain, and Chrome (which has disabled AIA
+    // fetching) shows "Your connection is not secure" even though
+    // the leaf itself is valid.
+    let mut parsed_certs = Vec::with_capacity(cert_pems.len());
+    for pem in &cert_pems {
+        parsed_certs.push(
+            X509::from_pem(pem.as_bytes())
+                .map_err(|e| anyhow::anyhow!("certificate parse failed: {e}"))?,
+        );
+    }
+    // `split_blob` always returns at least the leaf.
+    let leaf = parsed_certs.remove(0);
+    let intermediates = parsed_certs;
+
+    // The rustls view of the same material. A failure here is a
+    // warning, not an error: the certificate is still good for the
+    // OpenSSL handshake.
+    let rustls = match rustls_key(&key_pem, &cert_pems) {
+        Ok(k) => Some(k),
+        Err(e) => {
+            log::warn!(
+                "TLS: the certificate in {} cannot be presented over QUIC ({}); \
+                 it stays available over TCP",
+                source.display(),
+                e
+            );
+            None
+        }
+    };
+
+    Ok(ParsedCert {
+        leaf,
+        chain: intermediates,
+        key: pkey,
+        rustls,
+        source,
+        stamp,
+    })
+}
+
+/// The rustls view of a blob: the chain in DER and the signing key.
+///
+/// The key may be PKCS#8, PKCS#1 or SEC1 — the ACME client writes
+/// ECDSA keys as SEC1 and RSA keys as PKCS#1, and a hand-installed
+/// blob may be PKCS#8. `PrivateKeyDer`'s own PEM reader tells the
+/// three apart.
+fn rustls_key(key_pem: &str, cert_pems: &[String]) -> anyhow::Result<Arc<CertifiedKey>> {
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|e| anyhow::anyhow!("rustls private key parse failed: {e}"))?;
+    let mut chain = Vec::with_capacity(cert_pems.len());
+    for pem in cert_pems {
+        chain.push(
+            CertificateDer::from_pem_slice(pem.as_bytes())
+                .map_err(|e| anyhow::anyhow!("rustls certificate parse failed: {e}"))?,
+        );
+    }
+    let signing = rustls::crypto::ring::sign::any_supported_type(&key)
+        .map_err(|e| anyhow::anyhow!("rustls does not support this key: {e}"))?;
+    Ok(Arc::new(CertifiedKey::new(chain, signing)))
 }
 
 /// Build a `TlsSettings` configured with the SNI cert callback AND a
