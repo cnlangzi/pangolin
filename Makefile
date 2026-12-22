@@ -633,7 +633,7 @@ play-tun: warn-env-fallback
 start-ngx: build-css build-ngx warn-env-fallback
 	@$(MAKE) --no-print-directory init-data
 	@$(MAKE) --no-print-directory stop-local-ngx
-	$(ENV_LOAD) ./bin/pangolin-ngx
+	./bin/pangolin-ngx
 
 # Dev bot logs for History and Stats. Overwrites
 # `./logs/bots/bot-<today>.jsonl` and the six UTC days before it.
