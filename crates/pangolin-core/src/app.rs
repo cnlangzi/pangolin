@@ -1384,16 +1384,14 @@ impl App {
     pub fn provider_for_host(&self, host: &str) -> Option<ProviderKey> {
         let indexes = self.indexes.load_full();
         let site = crate::index::site_of_host(&indexes.domain, host)?;
-        Some(
-            indexes
-                .providers
-                .get(&site.name)
-                .map(|cfg| cfg.provider)
-                // A site without an entry in the provider table
-                // inherits the global default, and the global
-                // default's provider is `direct`.
-                .unwrap_or(ProviderKey::Direct),
-        )
+        // The index carries **one** provider entry per site — the
+        // effective provider, the site's own override with the
+        // global defaults filled in (see `docs/design/provider.md`).
+        // A site without an entry is a revision the index build does
+        // not produce, so the answer is "no provider": the HTTP/3
+        // gate refuses it rather than guessing `direct` and letting
+        // a front CDN's site through.
+        Some(indexes.providers.get(&site.name)?.provider)
     }
 
     /// The transport a tun's Active session runs on.

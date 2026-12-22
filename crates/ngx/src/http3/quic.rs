@@ -197,8 +197,18 @@ impl ResolvesServerCert for SniResolver {
             }
         };
 
-        let cert = match crate::tls::parse_blob(&blob, blob_path.clone(), stamp) {
-            Ok(c) => Arc::new(c),
+        // The parse and the publish are the TCP path's code: the two
+        // must not drift apart, or the QUIC handshake would present a
+        // different certificate than the TCP one.
+        let cert = match crate::tls::parse_and_publish(
+            &self.parsed_certs,
+            &cert_domain,
+            epoch,
+            &blob,
+            blob_path.clone(),
+            stamp,
+        ) {
+            Ok(c) => c,
             Err(e) => {
                 warn!(
                     "h3: failed to parse cert blob {}: {}",
@@ -208,15 +218,6 @@ impl ResolvesServerCert for SniResolver {
                 return None;
             }
         };
-
-        // Publish under the epoch guard. A refused publish only costs
-        // one extra parse later.
-        if !self.parsed_certs.publish(&cert_domain, epoch, cert.clone()) {
-            debug!(
-                "h3: cert for '{}' was not cached — it was invalidated while it was parsed",
-                cert_domain
-            );
-        }
 
         cert.rustls.clone()
     }
@@ -265,7 +266,7 @@ pub fn bind_endpoint(
     let quic_config = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| anyhow::anyhow!("the h3 quic configuration: {e}"))?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic_config));
-    config.transport_config(Arc::new(transport_config()));
+    config.transport_config(Arc::new(transport_config()?));
 
     quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -286,14 +287,16 @@ pub fn bind_endpoint(
 /// The keep-alive is what carries the connection through a NAT that
 /// forgets it: it has to be **shorter** than the idle timeout, or the
 /// connection dies before the first keep-alive goes out.
-fn transport_config() -> quinn::TransportConfig {
+fn transport_config() -> anyhow::Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
-    transport.max_idle_timeout(Some(
-        quinn::IdleTimeout::try_from(std::time::Duration::from_secs(60))
-            .unwrap_or(quinn::IdleTimeout::try_from(std::time::Duration::from_secs(10)).unwrap()),
-    ));
-    transport
+    // The conversion only fails for a duration beyond the varint
+    // range — a minute is nowhere near it, so the error is a
+    // formality rather than a branch worth taking.
+    let idle = quinn::IdleTimeout::try_from(std::time::Duration::from_secs(60))
+        .map_err(|e| anyhow::anyhow!("the h3 idle timeout: {e}"))?;
+    transport.max_idle_timeout(Some(idle));
+    Ok(transport)
 }
 
 #[cfg(test)]

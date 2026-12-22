@@ -71,6 +71,35 @@ fills it in when the upstream request has none, which only happens
 for HTTP/3 (an h1 request always carries one, and pingora
 synthesizes one for an h2 request).
 
+### The request body
+
+RFC 9114 §4.1 makes the `Content-Length` header **optional**: the
+body is delimited by the DATA frames and ends with the stream's FIN.
+A client that streams an upload (a file, a JSON patch) sends no
+length at all.
+
+So "no `Content-Length`" does not mean "no body". The session asks
+two questions, in this order:
+
+1. a `Content-Length` decides it — zero is no body, anything above
+   zero is a body;
+2. without one, the **method** decides it. `POST`, `PUT`, `PATCH` and
+   `DELETE` may carry a body; `GET`, `HEAD`, `OPTIONS`, `TRACE` and
+   `CONNECT` do not (RFC 9110 §9.3).
+
+The second question is what keeps the framing the same as on the h1
+path: a `GET` without a length has no body on h1 either, so the
+upstream request is framed the same way on both paths. A `POST`
+without a length may have one, and the upstream request is then
+chunked-framed — the HTTP/1.1 way of saying "a body of unknown
+length".
+
+The body itself is read under a **60-second read timeout** — the
+same default pingora's own HTTP/1.1 session carries. A client that
+opens a stream and then stalls must not pin a request task, its
+connection and a worker for ever: the transport's keep-alive keeps
+the connection open, so the QUIC idle timeout never fires.
+
 ## The provider gate
 
 A site behind a front CDN or a load balancer never sees HTTP/3: the
@@ -116,6 +145,15 @@ lookups and no file system call, exactly like the TCP path. A miss
 costs one **blocking** read of the blob: the price of a cold
 certificate on the QUIC path, paid once per certificate.
 
+The read runs on the endpoint's driver task, so a **slow** `cert_dir`
+(one on a network filesystem, or a cold page cache) holds the
+endpoint's packet processing for the length of the read. That is the
+price of the synchronous resolver, and it is paid once per
+certificate — the endpoint is warm from the second handshake on. If
+it ever shows up in a load test, the remedy is to publish the parsed
+certificate when the ACME client writes the blob and to warm the
+cache at startup, so that the handshake never reads the disk at all.
+
 ## The port
 
 The endpoint binds the **same port number** as `addr.https`, over
@@ -149,8 +187,20 @@ At the end of the drain the endpoint is closed **explicitly**: the
 UDP socket leaves the `SO_REUSEPORT` group, so no QUIC handshake is
 left pointing at a socket nobody answers.
 
-The accept loop stops first, then the in-flight requests are awaited
-(bounded by the drain's own deadline), then the endpoint closes.
+The order is:
+
+1. the accept loop stops, and the endpoint **drops its server
+   configuration**. The socket is still in the `SO_REUSEPORT` group,
+   so the kernel keeps hashing new connections to it; quinn would
+   answer their handshakes and queue them for an accept that never
+   comes, and the client would hang until its own timeout. Without
+   the server configuration quinn answers with a stateless reset
+   instead: the client fails at once and retries against the
+   incoming generation.
+2. the connections stop accepting new requests — the generation is
+   draining — and the in-flight ones are awaited (bounded by the
+   drain's own deadline).
+3. the endpoint closes.
 
 ## The runtime
 
@@ -202,6 +252,12 @@ The `Alt-Svc` header is written only for a site the client talks to
 a front CDN never sees the client, so an `Alt-Svc` would send it to a
 port the front end does not serve.
 
+It is written only when the endpoint is **actually bound**, too: the
+operator's port and the configuration's switch say nothing about
+whether the socket could be taken. A gateway that advertises an
+endpoint it does not have sends every client to a dead UDP port
+before it falls back to TCP — for the whole `ma` window.
+
 ```
 Alt-Svc: h3=":443"; ma=300
 ```
@@ -224,6 +280,20 @@ unreachable stops being tried after five minutes.
   (issue #377, R11).
 - **No DNS records.** The gateway publishes no HTTPS/SVCB record; the
   operator's DNS says where the gateway is.
+
+## What an upgrade changes
+
+`tls.enable_h3` is **on** by default, so an existing deployment that
+upgrades starts a UDP listener on the port number of `addr.https` —
+a port it never asked for. Two consequences:
+
+* the firewall has to let the UDP port through, or the clients fall
+  back to TCP (silently, and correctly);
+* the **handover** refuses to happen when the UDP port cannot be
+  bound. A generation that comes up without its HTTP/3 endpoint
+  would push every h3 client onto TCP for good, and the handover
+  would look like it worked. An operator whose environment cannot
+  bind the port therefore sets `tls.enable_h3: false`.
 
 ## What the operator has to do
 

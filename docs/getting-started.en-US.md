@@ -298,7 +298,14 @@ the rest is yours, item by item — each with its reason:
   HTTP/3 handshake fail, and the client falls back to HTTP/2 and
   HTTP/1.1 (everything works, without h3). If you would rather not
   have UDP on the public edge, set `[tls] enable_h3` to `false` in the
-  configuration.
+  configuration — **and do set it**: a generation that cannot bind the
+  UDP port refuses to take over, because coming up without the
+  endpoint would push every h3 client onto TCP for good.
+- [ ] **Fill in `[tls] alt_svc_port` to let the browsers find HTTP/3.**
+  The endpoint is on by default, but the gateway cannot know which
+  port the client sees (a front load balancer may have rewritten
+  it), so it advertises **no** `Alt-Svc` header by default. With the
+  key set, the responses carry `Alt-Svc: h3=":443"; ma=300`.
 - [ ] **`tun.yml`'s `server`, `token` and `name` — change all three.** They
   live in the entry of the `gateways` list; the archive ships
   `127.0.0.1:9001`, `dev` and `local`. `server` must point at the gateway's

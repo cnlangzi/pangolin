@@ -73,6 +73,28 @@ pub(crate) mod session;
 #[cfg(test)]
 mod tests;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether the HTTP/3 endpoint is bound and serving.
+///
+/// The `Alt-Svc` header may only be advertised for an endpoint that
+/// **exists**: the operator's port and the configuration's switch
+/// say nothing about whether the socket could be bound. A gateway
+/// that advertises an endpoint it does not have sends every client
+/// to a dead UDP port before it falls back to TCP — for the whole
+/// `ma` window (issue #377, R6).
+static ENDPOINT_BOUND: AtomicBool = AtomicBool::new(false);
+
+/// Record whether the HTTP/3 endpoint is bound.
+pub(crate) fn set_endpoint_bound(bound: bool) {
+    ENDPOINT_BOUND.store(bound, Ordering::Release);
+}
+
+/// Whether the HTTP/3 endpoint is bound and serving.
+pub(crate) fn endpoint_bound() -> bool {
+    ENDPOINT_BOUND.load(Ordering::Acquire)
+}
+
 /// The UDP address the HTTP/3 endpoint binds.
 ///
 /// It mirrors the HTTPS listener's address: the same host, the same
@@ -86,9 +108,9 @@ pub(crate) fn h3_addr(https: &str) -> Option<std::net::SocketAddr> {
     use std::net::ToSocketAddrs;
 
     let https = https.trim();
-    if https.is_empty() || https == ":0" {
-        return None;
-    }
+    // An address without a port is refused by `rsplit_once`, and a
+    // port of zero means "the listener is off" — both mean the
+    // endpoint does not start.
     let (host, port) = https.rsplit_once(':')?;
     let port: u16 = port.parse().ok()?;
     if port == 0 {

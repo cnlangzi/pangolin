@@ -131,23 +131,11 @@ impl Service for H3Service {
     }
 
     async fn run(&self, ctx: ServiceContext) -> anyhow::Result<()> {
-        // The proxy is built on the pingora thread, which owns the
-        // `ServerConf`. The channel closes when that thread gives
-        // up — there is no proxy to hand the requests to, and the
-        // service cannot serve anything.
-        let receiver = self
-            .proxy
-            .lock()
-            .expect("the proxy slot")
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("h3: the HTTP/3 service cannot run twice"))?;
-        let proxy = match receiver.await {
-            Ok(proxy) => proxy,
-            Err(_) => {
-                anyhow::bail!("h3: the HTTP/3 service has no proxy to hand the requests to");
-            }
-        };
-
+        // The endpoint is bound **before** the proxy is awaited: the
+        // handover's readiness handshake must not report "ready"
+        // while the h3 endpoint is still missing. The proxy is only
+        // needed to hand the requests to, so the order of the two
+        // does not matter otherwise.
         let resolver = Arc::new(SniResolver::new(
             ctx.app.clone(),
             self.parsed_certs.clone(),
@@ -173,6 +161,26 @@ impl Service for H3Service {
             }
         };
         info!("h3: HTTP/3 listener on udp {}", self.addr);
+        // The endpoint is up: the `Alt-Svc` header may be advertised
+        // (issue #377, R6).
+        crate::http3::set_endpoint_bound(true);
+
+        // The proxy is built on the pingora thread, which owns the
+        // `ServerConf`. The channel closes when that thread gives
+        // up — there is no proxy to hand the requests to, and the
+        // service cannot serve anything.
+        let receiver = self
+            .proxy
+            .lock()
+            .expect("the proxy slot")
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("h3: the HTTP/3 service cannot run twice"))?;
+        let proxy = match receiver.await {
+            Ok(proxy) => proxy,
+            Err(_) => {
+                anyhow::bail!("h3: the HTTP/3 service has no proxy to hand the requests to");
+            }
+        };
 
         // The shutdown watch pingora's executor consults. It is
         // flipped when the generation starts to drain.
@@ -226,16 +234,27 @@ impl Service for H3Service {
             }
         }
 
-        // The accept loop has stopped; the requests that are still
-        // running get to finish. The drain's own deadline bounds the
-        // wait: a service that does not come back in time is
-        // abandoned, and the runtime goes with it.
+        // The accept loop has stopped, but the socket is still in the
+        // `SO_REUSEPORT` group: the kernel keeps hashing new
+        // connections to it. quinn would answer their handshakes and
+        // queue them for an accept that never comes, and the client
+        // would hang until its own timeout. Dropping the server
+        // configuration makes quinn answer with a stateless reset
+        // instead — the client fails at once and retries against the
+        // incoming generation.
+        endpoint.set_server_config(None);
+
+        // The requests that are still running get to finish. The
+        // drain's own deadline bounds the wait: a service that does
+        // not come back in time is abandoned, and the runtime goes
+        // with it.
         while connections.join_next().await.is_some() {}
 
         // The endpoint is closed **explicitly**: the UDP socket
         // leaves the `SO_REUSEPORT` group, so no QUIC handshake is
         // left pointing at a socket nobody answers (issue #377, R2).
         endpoint.close(0u32.into(), b"the gateway is handing over");
+        crate::http3::set_endpoint_bound(false);
         Ok(())
     }
 }
@@ -244,7 +263,7 @@ impl Service for H3Service {
 /// goes away.
 async fn serve_connection(
     proxy: Arc<HttpProxy<AppProxy, ()>>,
-    shutdown: ShutdownWatch,
+    mut shutdown: ShutdownWatch,
     connection: quinn::Connection,
     server: Option<SocketAddr>,
 ) -> anyhow::Result<()> {
@@ -261,24 +280,47 @@ async fn serve_connection(
     let mut requests: JoinSet<()> = JoinSet::new();
 
     loop {
-        match h3_conn.accept().await {
-            Ok(Some(resolver)) => {
-                let proxy = proxy.clone();
-                let shutdown = shutdown.clone();
-                requests.spawn(async move {
-                    if let Err(e) = serve_request(proxy, shutdown, resolver, client, server).await {
-                        debug!("h3: the request failed: {e}");
-                    }
-                });
-            }
-            Ok(None) => break,
-            Err(e) => {
-                debug!("h3: the connection ended: {e}");
+        tokio::select! {
+            biased;
+            // The generation is draining: no new request on this
+            // connection. Without this the connection would live as
+            // long as the client keeps it open — and the transport's
+            // keep-alive keeps it open for ever, so the drain would
+            // burn its whole budget on an idle browser tab.
+            _ = shutdown.changed() => {
+                debug!("h3: the generation is draining, the connection stops accepting requests");
                 break;
+            }
+            // Reap the finished requests: a browser keeps one
+            // connection for a whole session, and the set would
+            // otherwise grow with every request it served.
+            Some(result) = requests.join_next(), if !requests.is_empty() => {
+                if let Err(e) = result {
+                    debug!("h3: a request task failed: {e}");
+                }
+            }
+            resolver = h3_conn.accept() => {
+                match resolver {
+                    Ok(Some(resolver)) => {
+                        let proxy = proxy.clone();
+                        let shutdown = shutdown.clone();
+                        requests.spawn(async move {
+                            if let Err(e) = serve_request(proxy, shutdown, resolver, client, server).await {
+                                debug!("h3: the request failed: {e}");
+                            }
+                        });
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        debug!("h3: the connection ended: {e}");
+                        break;
+                    }
+                }
             }
         }
     }
 
+    // The requests that are still running get to finish.
     while requests.join_next().await.is_some() {}
     Ok(())
 }
@@ -321,16 +363,30 @@ async fn serve_request(
 
 /// Does the request ask for a WebSocket upgrade?
 ///
-/// RFC 9114 §4.1 forbids the `Upgrade` header on an HTTP/3 request,
-/// so a client that sends one is either confused or speaking a
-/// protocol the gateway does not implement. Either way the answer is
-/// the same: a `400` that says why.
+/// Two spellings reach the gateway:
+///
+/// * the HTTP/1.1-style `Upgrade: websocket` header — which RFC 9114
+///   §4.1 forbids on an HTTP/3 request, so a client that sends one
+///   is either confused or speaking a protocol the gateway does not
+///   implement;
+/// * RFC 9220's **extended CONNECT**: a `CONNECT` request whose
+///   `:protocol` pseudo-header says `websocket`. The `h3` crate
+///   hands that pseudo-header over in the request's extensions.
+///
+/// Either way the answer is the same: a `400` that says why.
 fn is_websocket_upgrade(request: &http::Request<()>) -> bool {
-    request
+    if request
         .headers()
         .get(http::header::UPGRADE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+    {
+        return true;
+    }
+    request
+        .extensions()
+        .get::<h3::ext::Protocol>()
+        .is_some_and(|protocol| *protocol == h3::ext::Protocol::WEBSOCKET)
 }
 
 /// The answer to a WebSocket upgrade on HTTP/3.

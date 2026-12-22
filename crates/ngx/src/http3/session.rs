@@ -50,6 +50,15 @@ pub type H3Stream = RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 /// `ProxyHttp::error_while_proxy`).
 const RETRY_BUFFER_LIMIT: usize = 64 * 1024;
 
+/// How long the gateway waits for the rest of a request body.
+///
+/// The same default pingora's own HTTP/1.1 session carries (60 s):
+/// a client that sends the request header and then stalls must not
+/// pin a request task — and with it a connection and a worker —
+/// for ever. The h3 endpoint is a public listener, so an unbounded
+/// read is a public liability.
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The downstream session of one HTTP/3 request.
 ///
 /// It owns the h3 stream: the request body is read from it, the
@@ -117,7 +126,10 @@ impl H3Session {
             retry_buffer: BytesMut::new(),
             retry_truncated: false,
             finished: false,
-            read_timeout: None,
+            // The same default pingora's own HTTP/1.1 session
+            // carries: a client that sends the request header and
+            // then stalls must not pin a request task for ever.
+            read_timeout: Some(DEFAULT_READ_TIMEOUT),
             write_timeout: None,
             total_drain_timeout: None,
         }
@@ -132,6 +144,68 @@ impl H3Session {
         self.stream.finish().await.map_err(|e| {
             Error::explain(ErrorType::WriteError, format!("finish the h3 stream: {e}"))
         })
+    }
+
+    /// Read the next chunk of the request body, under the read
+    /// timeout.
+    ///
+    /// The timeout is not optional: the h3 endpoint is a public
+    /// listener, and a client that opens a stream and then stalls
+    /// would otherwise pin a request task, its connection and a
+    /// worker for ever — the transport's keep-alive keeps the
+    /// connection open, so the QUIC idle timeout never fires.
+    async fn recv_body_chunk(&mut self) -> Result<Option<Bytes>> {
+        let timeout = self.read_timeout;
+        let read = self.stream.recv_data();
+        let result = match timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, read).await {
+                Ok(result) => result,
+                Err(_) => {
+                    return Err(Error::explain(
+                        ErrorType::ReadError,
+                        "the h3 request body read timed out",
+                    ));
+                }
+            },
+            None => read.await,
+        };
+        match result {
+            Ok(Some(mut data)) => {
+                let len = data.remaining();
+                Ok(Some(data.copy_to_bytes(len)))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(Error::explain(
+                ErrorType::ReadError,
+                format!("read the h3 request body: {e}"),
+            )),
+        }
+    }
+
+    /// Write a chunk of the response body, under the write timeout.
+    async fn send_body_chunk(&mut self, data: Bytes) -> Result<()> {
+        let timeout = self.write_timeout;
+        let send = self.stream.send_data(data);
+        match timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, send).await {
+                Ok(result) => result.map_err(|e| {
+                    Error::explain(
+                        ErrorType::WriteError,
+                        format!("write the h3 response body: {e}"),
+                    )
+                }),
+                Err(_) => Err(Error::explain(
+                    ErrorType::WriteError,
+                    "the h3 response write timed out",
+                )),
+            },
+            None => send.await.map_err(|e| {
+                Error::explain(
+                    ErrorType::WriteError,
+                    format!("write the h3 response body: {e}"),
+                )
+            }),
+        }
     }
 }
 
@@ -196,16 +270,46 @@ pub fn request_header(request: &http::Request<()>) -> Result<RequestHeader> {
 
 /// Does the request carry a body?
 ///
-/// An HTTP/3 request has no `Transfer-Encoding`: the body is framed
-/// by the DATA frames, and a request without a `Content-Length` has
-/// no body at all (RFC 9114 §4.1). The answer is taken from the
-/// header map, so it costs no I/O.
+/// RFC 9114 §4.1 makes the `Content-Length` header **optional**: a
+/// request whose body is streamed (a file upload, a JSON patch) sends
+/// no length, and the body is delimited by the DATA frames and ends
+/// with the stream's FIN. So "no `Content-Length`" does not mean "no
+/// body" — it means "the length is not declared".
+///
+/// The rule is therefore:
+///
+/// * a `Content-Length` decides it — a length of zero is no body,
+///   a length above zero is a body;
+/// * without a `Content-Length`, the **method** decides it. The
+///   methods that carry a payload may have one; the ones RFC 9110
+///   §9.3 gives no body semantics to certainly have not.
+///
+/// The methods that may have a body are the ones a body is actually
+/// sent with. A `GET` without a `Content-Length` has no body — the
+/// same answer the HTTP/1.1 path gives it, so the upstream request
+/// is framed the same way on both paths.
 fn request_has_body(req: &RequestHeader) -> bool {
-    req.headers
+    if let Some(len) = req
+        .headers
         .get(http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|len| len > 0)
+    {
+        return len > 0;
+    }
+    method_may_carry_a_body(&req.method)
+}
+
+/// The methods whose requests may carry a body.
+///
+/// RFC 9110 §9.3 gives `GET`, `HEAD`, `OPTIONS`, `TRACE` and
+/// `CONNECT` no body semantics; `POST`, `PUT` and `PATCH` carry a
+/// payload, and `DELETE` may carry one too.
+fn method_may_carry_a_body(method: &http::Method) -> bool {
+    matches!(
+        method,
+        &http::Method::POST | &http::Method::PUT | &http::Method::PATCH | &http::Method::DELETE
+    )
 }
 
 #[async_trait]
@@ -222,21 +326,9 @@ impl CustomSession for H3Session {
         if self.body_done {
             return Ok(None);
         }
-        let chunk = match self.stream.recv_data().await {
-            Ok(Some(mut data)) => {
-                let len = data.remaining();
-                data.copy_to_bytes(len)
-            }
-            Ok(None) => {
-                self.body_done = true;
-                return Ok(None);
-            }
-            Err(e) => {
-                return Err(Error::explain(
-                    ErrorType::ReadError,
-                    format!("read the h3 request body: {e}"),
-                ));
-            }
+        let Some(chunk) = self.recv_body_chunk().await? else {
+            self.body_done = true;
+            return Ok(None);
         };
         self.body_read += chunk.len();
         if self.retry_buffering {
@@ -304,13 +396,9 @@ impl CustomSession for H3Session {
 
     async fn write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
         if !data.is_empty() {
-            self.stream.send_data(data.clone()).await.map_err(|e| {
-                Error::explain(
-                    ErrorType::WriteError,
-                    format!("write the h3 response body: {e}"),
-                )
-            })?;
-            self.body_sent += data.len();
+            let len = data.len();
+            self.send_body_chunk(data).await?;
+            self.body_sent += len;
         }
         if end {
             self.finish_stream().await?;

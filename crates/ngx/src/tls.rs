@@ -160,8 +160,15 @@ impl SniCertCallback {
             }
         };
 
-        let cert = match parse_blob(&blob, blob_path.clone(), stamp) {
-            Ok(c) => Arc::new(c),
+        let cert = match parse_and_publish(
+            &self.parsed_certs,
+            &cert_domain,
+            epoch,
+            &blob,
+            blob_path.clone(),
+            stamp,
+        ) {
+            Ok(c) => c,
             Err(e) => {
                 log::error!(
                     "TLS: failed to parse cert blob {}: {}",
@@ -171,16 +178,6 @@ impl SniCertCallback {
                 return None;
             }
         };
-
-        // Publish under the epoch guard. A refused publish only costs
-        // one extra parse later; publishing a stale parse would serve
-        // the old certificate until the next fallback round.
-        if !self.parsed_certs.publish(&cert_domain, epoch, cert.clone()) {
-            log::debug!(
-                "TLS: cert for '{}' was not cached — it was invalidated while it was parsed",
-                cert_domain
-            );
-        }
 
         Some(cert)
     }
@@ -335,6 +332,35 @@ pub(crate) fn split_blob(blob: &str) -> anyhow::Result<(String, Vec<String>)> {
     }
 
     Ok((key_part, certs))
+}
+
+/// Parse the blob of `cert_domain` and publish it in the cache.
+///
+/// The caller has already read the blob — the TCP path awaits
+/// `tokio::fs`, the QUIC path reads it synchronously because rustls'
+/// resolver cannot await — and has taken the epoch **before** the
+/// read. This does the rest, so the two paths cannot drift apart: the
+/// epoch ordering and the publish semantics are one piece of code,
+/// not two that have to be kept in step by hand.
+pub(crate) fn parse_and_publish(
+    parsed_certs: &ParsedCertCache,
+    cert_domain: &str,
+    epoch: u64,
+    blob: &str,
+    source: PathBuf,
+    stamp: FileStamp,
+) -> anyhow::Result<Arc<ParsedCert>> {
+    let cert = Arc::new(parse_blob(blob, source, stamp)?);
+    // A refused publish only costs one extra parse later; publishing
+    // a stale parse would serve the old certificate until the next
+    // fallback round.
+    if !parsed_certs.publish(cert_domain, epoch, cert.clone()) {
+        log::debug!(
+            "the cert for '{}' was not cached — it was invalidated while it was parsed",
+            cert_domain
+        );
+    }
+    Ok(cert)
 }
 
 /// Parse a combined key+cert PEM blob into a [`ParsedCert`].

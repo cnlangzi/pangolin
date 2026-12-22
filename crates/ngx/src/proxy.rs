@@ -1445,8 +1445,11 @@ impl ProxyHttp for AppProxy {
         //
         // The header is written when HTTP/3 is actually on: an
         // `Alt-Svc` for a protocol the gateway does not serve is a
-        // lie the client pays for on every connection.
-        if self.app.config.tls.enable_h3
+        // lie the client pays for on every connection. The endpoint
+        // being **bound** is the test — the operator's port and the
+        // configuration's switch say nothing about whether the
+        // socket could be taken (issue #377, R6).
+        if crate::http3::endpoint_bound()
             && let Some(port) = self.app.config.tls.alt_svc_port
             && ctx.site.is_some()
             && ctx.provider == pangolin_core::provider::ProviderKey::Direct

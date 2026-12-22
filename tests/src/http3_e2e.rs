@@ -618,3 +618,199 @@ async fn real_e2e_http3_is_off_when_the_operator_turns_it_off() {
         "no QUIC handshake may succeed when HTTP/3 is off"
     );
 }
+
+/// One HTTP/3 request that carries a body **without** a
+/// `Content-Length`.
+///
+/// RFC 9114 §4.1 makes the header optional: the body is delimited
+/// by the DATA frames. A client that streams an upload does exactly
+/// that — and the gateway must forward the bytes, not drop them
+/// (issue #377).
+async fn h3_post_streamed(
+    addr: SocketAddr,
+    host: &str,
+    path: &str,
+    body: &'static [u8],
+    cert: CertificateDer<'static>,
+) -> Result<H3Response, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(cert)
+        .map_err(|e| format!("trust the gateway's certificate: {e}"))?;
+    let mut config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_config = quinn::crypto::rustls::QuicClientConfig::try_from(config)
+        .map_err(|e| format!("the quic client configuration: {e}"))?;
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().expect("the client address"))
+        .map_err(|e| format!("the client endpoint: {e}"))?;
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_config)));
+
+    let connecting = endpoint
+        .connect(addr, host)
+        .map_err(|e| format!("connect to the gateway: {e}"))?;
+    let connection = connecting
+        .await
+        .map_err(|e| format!("the quic handshake failed: {e}"))?;
+    let (_conn, mut sender) = h3::client::builder()
+        .build::<h3_quinn::Connection, h3_quinn::OpenStreams, bytes::Bytes>(
+            h3_quinn::Connection::new(connection),
+        )
+        .await
+        .map_err(|e| format!("the h3 connection: {e}"))?;
+
+    // No `Content-Length`: the body is delimited by the DATA frames.
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(format!("https://{host}{path}"))
+        .body(())
+        .map_err(|e| format!("the request: {e}"))?;
+    let mut stream = sender
+        .send_request(request)
+        .await
+        .map_err(|e| format!("send the request: {e}"))?;
+    stream
+        .send_data(bytes::Bytes::from_static(body))
+        .await
+        .map_err(|e| format!("send the body: {e}"))?;
+    stream
+        .finish()
+        .await
+        .map_err(|e| format!("finish the request: {e}"))?;
+
+    let response = stream
+        .recv_response()
+        .await
+        .map_err(|e| format!("read the response: {e}"))?;
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let mut answer = Vec::new();
+    while let Some(mut chunk) = stream
+        .recv_data()
+        .await
+        .map_err(|e| format!("read the body: {e}"))?
+    {
+        answer.extend_from_slice(chunk.chunk());
+    }
+    Ok(H3Response {
+        status,
+        headers,
+        body: answer,
+    })
+}
+
+/// A backend that records the **raw** bytes that follow the request
+/// head.
+///
+/// It does not parse the body: the point of the test is that the
+/// bytes are there at all, not how they are framed.
+async fn start_raw_backend() -> (String, Arc<tokio::sync::Mutex<Vec<u8>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind backend");
+    let addr = listener.local_addr().expect("backend addr").to_string();
+    let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let seen_for_task = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let seen = seen_for_task.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                let head_end = loop {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                };
+                // Everything after the head is the body, however it is
+                // framed.
+                seen.lock().await.extend_from_slice(&buf[head_end + 4..]);
+                // Read whatever else arrives, so a body that comes
+                // in a second packet is caught too.  The reads are
+                // bounded: the gateway keeps the connection in its
+                // keepalive pool, so an unbounded read would wait for
+                // ever.
+                for _ in 0..8 {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        stream.read(&mut tmp),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => seen.lock().await.extend_from_slice(&tmp[..n]),
+                        Ok(Err(_)) => break,
+                        Err(_) => break,
+                    }
+                }
+                let body = b"ok";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// An HTTP/3 request whose body is streamed — no `Content-Length`.
+///
+/// The body must reach the backend: RFC 9114 §4.1 makes the length
+/// header optional, and a request that is treated as bodyless would
+/// drop the upload silently (issue #377).
+#[tokio::test]
+async fn real_e2e_http3_streams_a_request_body_without_a_content_length() {
+    let (backend_addr, seen) = start_raw_backend().await;
+
+    let ngx = NgxProcess::start(move |db_path| {
+        init_pangolin_db(db_path);
+        let conn = Connection::open(db_path).expect("open db");
+        seed_site(&conn, "direct-site", &format!("http://{backend_addr}"));
+        seed_domain(&conn, "direct.test", "direct-site");
+        seed_cert(&conn, "direct.test");
+    })
+    .await;
+
+    let der = write_self_signed(&ngx.cert_dir(), "direct.test");
+    let addr: SocketAddr = format!("127.0.0.1:{}", ngx.tls_port)
+        .parse()
+        .expect("the address");
+    wait_for_h3(addr, "direct.test", der.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}\ngateway log:\n{}", ngx.log_string()));
+    seen.lock().await.clear();
+
+    let response = h3_post_streamed(addr, "direct.test", "/upload", b"streamed-payload", der)
+        .await
+        .unwrap_or_else(|e| panic!("{e}\ngateway log:\n{}", ngx.log_string()));
+
+    assert_eq!(
+        response.status,
+        200,
+        "the request is forwarded (body={:?})",
+        String::from_utf8_lossy(&response.body)
+    );
+
+    let body = seen.lock().await.clone();
+    assert!(
+        body.windows(b"streamed-payload".len())
+            .any(|w| w == b"streamed-payload"),
+        "the streamed body must reach the backend, got {:?}",
+        String::from_utf8_lossy(&body)
+    );
+}

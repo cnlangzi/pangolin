@@ -71,14 +71,47 @@ fn the_request_headers_are_carried_over() {
     );
 }
 
-/// A request without a `Content-Length` has no body: an HTTP/3
-/// request has no `Transfer-Encoding`, and the body is framed by the
-/// DATA frames (RFC 9114 §4.1).
+/// A `GET` without a `Content-Length` has no body — the same answer
+/// the HTTP/1.1 path gives it, so the upstream request is framed the
+/// same way on both paths.
 #[test]
-fn a_request_without_a_content_length_has_no_body() {
+fn a_get_without_a_content_length_has_no_body() {
     let request = http::Request::builder()
         .method("GET")
         .uri("https://app.example.com/")
+        .body(())
+        .unwrap();
+    let header = request_header(&request).expect("the request converts");
+
+    assert!(!request_has_body(&header));
+}
+
+/// A `POST` without a `Content-Length` **may** carry a body.
+///
+/// RFC 9114 §4.1 makes the header optional: a streamed upload sends
+/// no length, and the body is delimited by the DATA frames. Treating
+/// such a request as bodyless would drop the upload silently
+/// (issue #377).
+#[test]
+fn a_post_without_a_content_length_may_carry_a_body() {
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("https://app.example.com/upload")
+        .body(())
+        .unwrap();
+    let header = request_header(&request).expect("the request converts");
+
+    assert!(request_has_body(&header));
+}
+
+/// A `Content-Length` of zero says the request has no body, whatever
+/// its method is.
+#[test]
+fn a_content_length_of_zero_means_no_body() {
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("https://app.example.com/upload")
+        .header("content-length", "0")
         .body(())
         .unwrap();
     let header = request_header(&request).expect("the request converts");
