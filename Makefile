@@ -9,10 +9,16 @@ APP_NAME := pangolin
 
 # ── .env auto-loading ────────────────────────────────────────────────────
 # `.env` is git-ignored; `.env.example` is the tracked template.
-# `.env` is **optional** — `make start-ngx` works on a fresh clone
-# without it: when the file is missing, `ENV_LOAD` is empty and the
-# binary boots with its compiled-in defaults. Copy `.env` only when
-# you actually want to override a value.
+# `.env` is **optional** — the targets that read it work without it:
+# when the file is missing, `ENV_LOAD` is empty and the binary boots
+# with its compiled-in defaults. Copy `.env` only when you actually
+# want to override a value.
+#
+# `make start-ngx` does **not** read `.env`: the development gateway
+# runs with the repository's own `ngx.yml` (ports 8000 / 8443, the dev
+# log level). A `.env` written for a deployment carries the production
+# values (`NGX_ADDR__HTTP=0.0.0.0:80`), and sourcing it made a
+# non-root development run fail to bind a privileged port.
 #
 # Two layers of integration:
 #
@@ -28,8 +34,11 @@ APP_NAME := pangolin
 #       existing `NGX_*` / `TUN_*` env-override layer (see the mapping
 #       table in `.env.example`).
 #
-# Already-exported shell vars win over `.env` (make's `include`
-# semantics: existing env-vars override vars set in the file).
+# At the *make* level an already-exported shell var wins over `.env`
+# (make's `include` semantics: existing env-vars override vars set in
+# the file) — `PLAY_TUN_CONFIG` relies on that, and the Makefile
+# restores it by hand after the include. In a recipe that sources
+# `.env`, the file's value is what the subprocess sees.
 ENV_FILE := .env
 ifeq ($(wildcard $(ENV_FILE)),)
 # No local `.env` — recipes prepend an empty `$(ENV_LOAD)` and the
@@ -630,7 +639,12 @@ play-tun: warn-env-fallback
 # stopped. It rewrites the last 7 UTC bot JSONL files so History and
 # Stats have pages, hosts, and a trend on a fresh start. A cargo
 # invocation here would race `build-ngx` if it were a prerequisite.
-start-ngx: build-css build-ngx warn-env-fallback
+# The development gateway runs with the repository's own `ngx.yml`, so
+# `warn-env-fallback` is not a prerequisite here: this target does not
+# read `.env` at all. A `.env` written for a deployment carries the
+# production ports, and sourcing it made a non-root development run
+# fail to bind a privileged port.
+start-ngx: build-css build-ngx
 	@$(MAKE) --no-print-directory init-data
 	@$(MAKE) --no-print-directory stop-local-ngx
 	./bin/pangolin-ngx

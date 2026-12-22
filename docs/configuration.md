@@ -964,7 +964,7 @@ acme:
   cert_dir: ./certs
 
 log:
-  level: debug
+  level: error
   file: ""
 ```
 
@@ -979,6 +979,15 @@ log:
   level: debug
   file: ""
 ```
+
+The shipped `ngx.yml` in the repository root uses `level: error` — the
+development gateway says nothing unless something fails. Raise it to
+`debug` while you chase a problem.
+
+`make start-ngx` runs with that file and **ignores `.env`**: a `.env`
+written for a deployment carries the production ports (`:80` / `:443`),
+and a non-root development run cannot bind a privileged port. `.env` is
+read by the deploy paths (`make play-*`) and by `make start-tun`.
 
 Run: `make start-ngx` in one terminal, `make start-tun` in another,
 then `curl -H 'Host: example.test' http://127.0.0.1:8000/`.
