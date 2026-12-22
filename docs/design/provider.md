@@ -1,6 +1,7 @@
 # Providers and the origin guard
 
-> Status: implemented (issue #122).
+> Status: implemented (issue #122); the registry was generalised to
+> thirteen providers in issue #378.
 > Code: `crates/pangolin-core/src/provider.rs` (the registry),
 > `crates/pangolin-core/src/cidr.rs` (the range set),
 > `crates/ngx/src/provider_ip.rs` (the background fetch),
@@ -38,10 +39,10 @@ knows about providers. For each one it holds:
 
 | Field        | What it is |
 | ------------ | ---------- |
-| `key`        | the registry key (`direct`, `cloudflare`, `custom_lb`) |
+| `key`        | the registry key (`direct`, `cloudflare`, `fastly`, …) |
 | `label`      | the display label shown in the admin UI |
 | `description`| the explanation shown under the label |
-| `headers`    | the first-level headers the provider sets (visitor IP, visitor IPv6, country, region) |
+| `headers`    | the first-level headers the provider sets (visitor IP, visitor IPv6, country, region) and the **shape** of the visitor-IP value |
 | `ranges`     | the source of the provider's published source-IP ranges (a list of URLs + a parser kind), or `None` |
 
 `spec(key) -> &'static ProviderSpec` is the only lookup. Nothing
@@ -54,17 +55,161 @@ can never disagree, and adding the next front CDN is one-place work
 rather than an edit spread over the header resolver, the settings
 page and a per-provider fetch loop.
 
-The three registry entries today:
+### The two capabilities a provider buys
 
-| Key         | Headers                                                        | Published ranges |
-| ----------- | -------------------------------------------------------------- | ---------------- |
-| `direct`    | none — the TCP peer is the visitor                               | none |
-| `cloudflare`| `CF-Connecting-IP`, `CF-Connecting-IPv6`, `CF-IPCountry`, `CF-Region-Code` (fallback `CF-Region`) | `https://www.cloudflare.com/ips-v4`, `…/ips-v6` |
-| `custom_lb` | none — the operator supplies the names                           | none |
+A registry entry gives an operator two **independent** capabilities:
+
+| Capability | What it needs | Which providers have it |
+| ---------- | ------------- | ----------------------- |
+| **the real visitor IP** | the header the CDN sets | **every** provider — this half is mandatory |
+| **the origin protection** | the CDN's published source-IP ranges | only the providers that publish a list |
+
+The halves are independent on purpose. A provider that publishes no
+range list still yields the real visitor IP — and that is what the
+access log, the `P-Client-Ip` header, the bot verification and the
+per-IP rate limits need. The origin protection is the half that
+needs a range list, and a provider without one is usable with
+**manual** ranges (`site_origin_allow`): the guard is then exactly as
+good as the list the operator pasted.
+
+### The registry entries
+
+| Key                | Visitor-IP header | Shape | Country | Region | Published ranges |
+| ------------------ | ----------------- | ----- | ------- | ------ | ---------------- |
+| `direct`           | — (the TCP peer **is** the visitor) | — | — | — | none |
+| `cloudflare`       | `CF-Connecting-IP` (+ `CF-Connecting-IPv6`) | Single + pseudo-IPv4 | `CF-IPCountry` | `CF-Region-Code` (fallback `CF-Region`) | `https://www.cloudflare.com/ips-v4`, `…/ips-v6` |
+| `fastly`           | `Fastly-Client-IP` | Single | `Fastly-Geo-Country` | `Fastly-Geo-Region` | `https://api.fastly.com/public-ip-list` |
+| `cloudfront`       | `X-Forwarded-For` | **ChainLast** | `CloudFront-Viewer-Country` | `CloudFront-Viewer-Country-Region` | `https://ip-ranges.amazonaws.com/ip-ranges.json` |
+| `bunny`            | `X-Real-IP` | Single | `CDN-RequestCountryCode` | `CDN-RequestStateCode` | `https://api.bunny.net/system/edgeserverlist/plain`, `…/ipv6/plain` |
+| `akamai`           | `True-Client-IP` | Single | — | — | `https://techdocs.akamai.com/property-manager/pdfs/akamai_ipv4_CIDRs.txt`, `…/akamai_ipv6_CIDRs.txt` |
+| `azure_front_door` | `X-Azure-SocketIP` | Single | — | — | `https://azservicetags.azurewebsites.net/api/servicetag/AzureFrontDoor.Backend?cloudId=Public`, `…?cloudId=China` |
+| `cdn77`            | `X-Real-IP` | Single | `X-Client-Geo-Country` | — | `https://prefixlists.tools.cdn77.com/public_lmax_prefixes.json` |
+| `aliyun`           | `Ali-Cdn-Real-Ip` | Single | — | — | none (manual) |
+| `aliyun_esa`       | `ali-real-client-ip` | Single | `ali-ip-country` | — | none (manual) |
+| `tencent_cdn`      | `X-Forwarded-For` | **ChainLast** | — | — | none (manual) |
+| `edgeone`          | `EO-Connecting-IP` | Single | — | — | none (manual) |
+| `custom_lb`        | operator-configured | Single | operator-configured | operator-configured | none (manual) |
+
+The wire values — the database, `/api/v1` and the i18n keys use the
+same spelling — are `direct`, `cloudflare`, `fastly`, `cloudfront`,
+`bunny`, `akamai`, `azure_front_door`, `cdn77`, `aliyun`,
+`aliyun_esa`, `tencent_cdn`, `edgeone` and `custom_lb`.
+
+Three of the entries need a **switch on the CDN's side** before the
+header exists, and the provider's description in the admin UI says
+which one:
+
+* **Fastly** — the geo headers come from the service's `geo_headers`
+  request setting, which injects `Fastly-Geo-Country`,
+  `Fastly-Geo-City` and `Fastly-Geo-Region`;
+* **CloudFront** — the geo headers come from an *AllViewer* origin
+  request policy;
+* **Akamai** — `True-Client-IP` needs "Send True Client IP Header"
+  in the Origin Server behavior. Without it the header does not
+  exist, the authoritative visitor IP is unknown and the access log
+  falls back to the TCP peer.
+
+Two entries carry a caveat the operator has to know:
+
+* **CDN77 anonymises the visitor IP.** The address CDN77 reports has
+  its last octet zeroed (`192.1.1.1` → `192.1.1.0`); it is not a
+  switch that can be turned off. It is the best value CDN77 gives,
+  but the per-IP rate limits and the bot verification degrade to a
+  /24 granularity.
+* **Akamai's range list has a scope.** The published list applies to
+  the Origin IP ACL feature and to the products that support it. On
+  a product outside that scope the operator has to confirm the list
+  or paste the ranges by hand.
+
+### The shape of the visitor-IP value
+
+`ProviderHeaders::client_ip_shape` says how the header's value is to
+be read:
+
+| Shape | Meaning |
+| ----- | ------- |
+| `Single` | the value **is** one address — the whole string has to parse as one |
+| `ChainLast` | the value is a comma-separated chain; the **rightmost** entry that parses as an address is the visitor's |
+
+`ChainLast` is the shape of a CDN that **appends** the address it
+saw on the connection to the chain the visitor sent. CloudFront puts
+the visitor's address at the end of `X-Forwarded-For` and does not
+add its own edge address, so the rightmost entry is the one the
+visitor cannot forge: a visitor who sends `X-Forwarded-For:
+198.51.100.1` is seen by CloudFront as `X-Forwarded-For:
+198.51.100.1, 203.0.113.7`, and the visitor's own entry is ignored.
+
+`Single` is the shape of a CDN that publishes one address in a
+header of its own. A `Single` provider whose value happens to be a
+chain parses **nothing**: the whole value has to be one address.
+
+### Cloudflare's Pseudo IPv4
 
 `cloudflare` keeps the Pseudo-IPv4 rule: when `CF-Connecting-IP`
 holds a synthetic address in `240.0.0.0/4` and `CF-Connecting-IPv6`
 carries a parseable IPv6, the IPv6 wins.
+
+The rule is a **registry field** (`ProviderHeaders::pseudo_ipv4`),
+not a Cloudflare branch inside the resolver: the next provider that
+needs it declares it, and the resolver stays generic.
+
+### The shape of a published range list
+
+A provider's range list is fetched by the gateway and parsed by
+`pangolin-core` — the crate that parses has no HTTP client, so the
+fetching stays in `ngx`.
+
+Two encodings are supported:
+
+| Parser | Shape |
+| ------ | ----- |
+| `TextLines` | plain text, one address or CIDR per line |
+| `Json` | a JSON document; a **path table** says where the prefixes are |
+
+The JSON shapes differ only in three questions — *where is the
+array*, *where in an element is the prefix* and *which elements
+count* — so one declarative path table covers all of them:
+
+| Field | Meaning |
+| ----- | ------- |
+| `array` | the name of the field that holds the elements; the empty string means "the document itself is the array" |
+| `value_path` | the dot-separated path from an element to the prefix; the empty string means "the element is the prefix" |
+| `filter_field` | a sibling field of the element that decides whether the element counts; the empty string means "every element counts" |
+| `filter_value` | the value the `filter_field` has to have |
+
+The path's end is either one string or an array of strings; both are
+accepted.
+
+| Provider | The paths |
+| -------- | --------- |
+| `fastly` | `addresses` and `ipv6_addresses` — the elements are the prefixes |
+| `cloudfront` | `prefixes[].ip_prefix` and `ipv6_prefixes[].ipv6_prefix`, filtered on `service = CLOUDFRONT_ORIGIN_FACING` |
+| `azure_front_door` | the document's own array, `serviceTag.properties.addressPrefixes` |
+| `cdn77` | `prefixes[].prefix` |
+
+Azure Front Door lists two endpoints — the public cloud and the
+China cloud — and the guard needs the **union** of the two: a
+21Vianet customer is behind the China ranges only.
+
+### The default route is never a range
+
+`0.0.0.0/0` and `::/0` are **default routes**: they match every
+address. A range list that holds one is not a range list, it is
+"allow everything".
+
+That is not hypothetical: a provider's range endpoint that goes
+offline answers with a notice and the two default routes. The parser
+therefore **rejects** them, and the rejection fails the **whole**
+parse — the stored ranges stay in force and the fetch is recorded as
+an error. The same rule applies to the manual ranges an operator
+pastes into the site form: the admin refuses them with a message
+that names the value.
+
+The check lives on the **origin-guard** path only. The rate
+limiter's own IP rules are a different thing: a `0.0.0.0/0`
+blacklist entry there means "block everything", and it stays legal.
+`CidrSet` itself is therefore unchanged — the predicate is a
+separate function next to it.
 
 ## Inheritance
 
@@ -236,6 +381,11 @@ The loop:
     becomes `error` and the error text is recorded.
   * a malformed line fails the **whole** fetch: a truncated or
     substituted body must not silently shrink the allowlist.
+  * a body that holds a **default route** (`0.0.0.0/0`, `::/0`) fails
+    the whole fetch for the same reason: the endpoint is offline and
+    answers with a placeholder, and the placeholder would turn the
+    guard into "allow the whole internet". See [The default route is
+    never a range](#the-default-route-is-never-a-range).
 * **backoff**: 60 s → 1800 s, doubled per consecutive failure, reset
   after a success. The first failure is logged at `error`, the
   following ones at `warn`.
@@ -342,9 +492,19 @@ scanner.
   header or a secret path.** The IP allowlist cannot stop a
   *different* Cloudflare tenant from pointing their zone at the
   origin; those mechanisms are the real fix.
-* **Providers other than the three that exist today.** The registry
-  shape makes them trivial to add, but no Fastly / CloudFront /
-  Akamai spec, parser or fetch rule ships here.
+* **Range sources that need credentials.** The Aliyun and Tencent
+  range lists live behind signed APIs (`DescribeL2VipsByDomain`,
+  `GetOriginProtection`, `GetCdnMiddleSourceList`), and a signed API
+  needs a credential store. Those providers ship with manual ranges
+  only.
+* **A provider whose range endpoint the operator supplies.** It would
+  need a new configuration field and a per-site fetch schedule.
+* **Secret-header checks** (`X-Azure-FDID`, a Fastly VCL snippet, the
+  Akamai "Allow Clients To Set True Client IP Header" switch). They
+  are a different origin-protection mechanism.
+* **Gcore.** Its range list is public, but its documentation names no
+  *default* origin request header, so the visitor-IP header cannot be
+  confirmed and the provider is not registered.
 * **Per-domain granularity** — one provider and one guard per site,
   covering all of the site's domains.
 * **Changing the semantics of `X-Forwarded-For` or of the four `P-*`

@@ -109,6 +109,61 @@ fn cloudflare_mode_ignores_the_configured_keys() {
     assert_eq!(h.country_value(), "");
 }
 
+/// A provider whose geo headers the registry names reads them — the
+/// resolver has no per-provider branch.
+#[test]
+fn fastly_mode_reads_its_geo_headers() {
+    let h = resolve_headers(
+        &cfg(ProviderKey::Fastly),
+        peer(1, 2, 3, 4),
+        headers(vec![
+            ("Fastly-Client-IP", "203.0.113.7"),
+            ("Fastly-Geo-Country", "DE"),
+            ("Fastly-Geo-Region", "BE"),
+        ]),
+        None,
+        None,
+    );
+    assert_eq!(h.client_ip_value(), "203.0.113.7");
+    assert_eq!(h.country_value(), "DE");
+    assert_eq!(h.region_value(), "BE");
+}
+
+/// The CloudFront geo headers come from the AllViewer policy; when
+/// the policy is off they are simply absent.
+#[test]
+fn cloudfront_mode_reads_its_geo_headers() {
+    let h = resolve_headers(
+        &cfg(ProviderKey::CloudFront),
+        peer(1, 2, 3, 4),
+        headers(vec![
+            ("X-Forwarded-For", "198.51.100.1, 203.0.113.7"),
+            ("CloudFront-Viewer-Country", "DE"),
+            ("CloudFront-Viewer-Country-Region", "BE"),
+        ]),
+        None,
+        None,
+    );
+    assert_eq!(h.client_ip_value(), "203.0.113.7");
+    assert_eq!(h.country_value(), "DE");
+    assert_eq!(h.region_value(), "BE");
+}
+
+/// A provider that publishes no geo header leaves both values empty.
+#[test]
+fn akamai_mode_leaves_the_geo_values_empty() {
+    let h = resolve_headers(
+        &cfg(ProviderKey::Akamai),
+        peer(1, 2, 3, 4),
+        headers(vec![("True-Client-IP", "203.0.113.7")]),
+        None,
+        None,
+    );
+    assert_eq!(h.client_ip_value(), "203.0.113.7");
+    assert_eq!(h.country_value(), "");
+    assert_eq!(h.region_value(), "");
+}
+
 #[test]
 fn custom_lb_keys_are_independent() {
     let mut c = cfg(ProviderKey::CustomLb);

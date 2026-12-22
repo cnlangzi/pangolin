@@ -682,7 +682,9 @@ global default".
 }
 ```
 
-`provider` is one of `direct`, `cloudflare`, `custom_lb`.
+`provider` is one of `direct`, `cloudflare`, `fastly`, `cloudfront`,
+`bunny`, `akamai`, `azure_front_door`, `cdn77`, `aliyun`,
+`aliyun_esa`, `tencent_cdn`, `edgeone`, `custom_lb`.
 `origin_guard` is `inherit`, `off` or `on`. `origin_allow` is the
 list of manual source ranges.
 

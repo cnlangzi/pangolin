@@ -53,7 +53,7 @@ pub async fn handle_reload(app: &Arc<App>) -> http::Result<Response<Full<Bytes>>
 /// Response body (JSON):
 /// ```json
 /// {
-///   "provider": "direct|cloudflare|custom_lb",
+///   "provider": "direct|cloudflare|fastly|cloudfront|bunny|akamai|azure_front_door|cdn77|aliyun|aliyun_esa|tencent_cdn|edgeone|custom_lb",
 ///   "pgl_headers_enabled": true,
 ///   "client_ip_header": null,
 ///   "client_country_header": null,
@@ -83,7 +83,9 @@ pub async fn handle_get_system_config(app: &Arc<App>) -> http::Result<Response<F
 ///
 /// Form body:
 /// * `provider` — one of the registry's provider keys (`direct`,
-///   `cloudflare`, `custom_lb`) (required).
+///   `cloudflare`, `fastly`, `cloudfront`, `bunny`, `akamai`,
+///   `azure_front_door`, `cdn77`, `aliyun`, `aliyun_esa`,
+///   `tencent_cdn`, `edgeone`, `custom_lb`) (required).
 /// * `pgl_headers_enabled` — `true` / `false`; master switch for
 ///   the four `P-*` gateway headers. Absent means the default
 ///   (`true`).

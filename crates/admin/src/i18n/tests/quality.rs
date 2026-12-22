@@ -60,6 +60,18 @@ use crate::i18n::tests::{crate_root, files_with_extension};
 const IDENTICAL_OK: &[(&str, &str)] = &[
     // The product name of the DNS provider.
     ("common.provider.cloudflare.label", "the product's own name"),
+    // The product names of the CDN providers — the operator looks the
+    // very same name up in the CDN's own console.
+    ("common.provider.akamai.label", "the product's own name"),
+    (
+        "common.provider.azure_front_door.label",
+        "the product's own name",
+    ),
+    ("common.provider.bunny.label", "the product's own name"),
+    ("common.provider.cdn77.label", "the product's own name"),
+    ("common.provider.cloudfront.label", "the product's own name"),
+    ("common.provider.edgeone.label", "the product's own name"),
+    ("common.provider.fastly.label", "the product's own name"),
     // The name of the HTTP request header.
     ("common.user_agent", "the name of the HTTP header"),
     // The cloud vendor's own console field names: the operator has to

@@ -44,13 +44,17 @@
 //! ([`crate::provider::SiteProviderConfig`]):
 //!
 //! * `Direct` — the TCP peer (normalized). No header is consulted.
-//! * `Cloudflare` — the Cloudflare-derived address: the value of
-//!   `CF-Connecting-IP`, unless it is a Cloudflare *Pseudo IPv4*
-//!   address and `CF-Connecting-IPv6` carries a parseable IPv6, in
-//!   which case the IPv6 wins (see [`resolve_authoritative`]).
 //! * `CustomLb` — the value of the configured `client_ip_header`,
 //!   normalized. An unset key, an absent header and an unparseable
 //!   value all mean "no authoritative client IP".
+//! * **every other provider** — the address the registry declares:
+//!   the header it names, read with the shape it declares. A
+//!   `Single` header's whole value is one address; a `ChainLast`
+//!   header's value is a comma-separated chain whose **rightmost**
+//!   parseable entry is the visitor's. Cloudflare's *Pseudo IPv4*
+//!   rule is a registry field, not a branch: a synthetic address in
+//!   `240.0.0.0/4` loses against a parseable IPv6 header (see
+//!   [`resolve_authoritative`]).
 //!
 //! Every value is normalized ([`normalize_ip`]): an IPv4-mapped IPv6
 //! address is unwrapped to its IPv4 form and a port is stripped, so
@@ -59,7 +63,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use crate::provider::{ProviderKey, SiteProviderConfig, spec};
+use crate::provider::{ClientIpShape, ProviderHeaders, ProviderKey, SiteProviderConfig, spec};
 
 /// Final-fallback value when neither a configured header nor a
 /// peer address is available. Matches the pre-fix behaviour in
@@ -126,14 +130,17 @@ where
     match provider_cfg.provider {
         // The TCP peer *is* the visitor in direct mode.
         ProviderKey::Direct => peer.map(|a| normalize_addr(a.ip())),
-        ProviderKey::Cloudflare => {
-            let headers = spec(ProviderKey::Cloudflare).headers;
-            cloudflare_client_ip(&get_header, headers.client_ip, headers.client_ipv6)
-        }
         ProviderKey::CustomLb => match provider_cfg.client_ip_header.as_deref() {
             Some(name) => get_header(name).and_then(normalize_ip),
             None => None,
         },
+        // Every other provider names its header and the shape of its
+        // value in the registry — the resolver has no per-provider
+        // branch.
+        provider => {
+            let headers = spec(provider).headers;
+            provider_client_ip(&get_header, headers)
+        }
     }
 }
 
@@ -204,48 +211,60 @@ fn peer_ip_string(peer: Option<SocketAddr>) -> String {
         .unwrap_or_else(|| UNKNOWN.to_string())
 }
 
-/// The Cloudflare-derived client address.
+/// The client address a provider publishes.
 ///
-/// 1. `CF-Connecting-IP` and `CF-Connecting-IPv6` are read and
-///    normalized independently.
-/// 2. If `CF-Connecting-IP` is an IPv4 address in `240.0.0.0/4`
-///    (Cloudflare's Pseudo IPv4) **and** a parseable
-///    `CF-Connecting-IPv6` exists, the IPv6 wins — the IPv4 is
-///    synthetic.
-/// 3. Otherwise `CF-Connecting-IP` wins; if it is absent,
-///    `CF-Connecting-IPv6` is used.
+/// The registry says which header carries it and what shape the
+/// value has (see [`crate::provider::ClientIpShape`]):
+///
+/// * `Single` — the whole value is one address;
+/// * `ChainLast` — the value is a comma-separated chain and the
+///   **rightmost** entry that parses is the visitor's. A CDN that
+///   appends the address it saw to the chain puts the visitor's
+///   address at the end, so the visitor cannot forge it.
 ///
 /// The two header names come from the registry (see
 /// [`crate::provider::spec`]) — they are not hard-coded here.
-fn cloudflare_client_ip<'a, F>(
-    get_header: &F,
-    v4_name: Option<&'static str>,
-    v6_name: Option<&'static str>,
-) -> Option<IpAddr>
+fn provider_client_ip<'a, F>(get_header: &F, headers: ProviderHeaders) -> Option<IpAddr>
 where
     F: Fn(&str) -> Option<&'a str>,
 {
     // The header lookup is written out rather than chained through
     // `and_then`: the closure is generic over the header name's
     // lifetime, so it cannot be passed as a function pointer.
-    let v4 = match v4_name {
+    let primary = match headers.client_ip {
         Some(name) => get_header(name),
         None => None,
-    }
-    .and_then(normalize_ip);
-    let v6 = match v6_name {
+    };
+    let ip = match headers.client_ip_shape {
+        ClientIpShape::Single => primary.and_then(normalize_ip),
+        ClientIpShape::ChainLast => primary.and_then(chain_last_ip),
+    };
+    let v6 = match headers.client_ipv6 {
         Some(name) => get_header(name),
         None => None,
     }
     .and_then(normalize_ip);
 
-    if let Some(IpAddr::V4(v4_addr)) = v4 {
-        if is_pseudo_ipv4(v4_addr) && v6.is_some() {
+    if let Some(IpAddr::V4(v4_addr)) = ip {
+        // Cloudflare's Pseudo IPv4: the primary header may hold a
+        // synthetic address in `240.0.0.0/4`, and the IPv6 header
+        // carries the real one.
+        if headers.pseudo_ipv4 && is_pseudo_ipv4(v4_addr) && v6.is_some() {
             return v6;
         }
         return Some(IpAddr::V4(v4_addr));
     }
-    v6.or(v4)
+    v6.or(ip)
+}
+
+/// The **rightmost** address of a comma-separated chain.
+///
+/// The chain is walked from the right, and the first entry that
+/// parses as an address wins. A value that holds no address at all
+/// yields `None` — the visitor's address is then unknown, which is
+/// not the same as "the peer".
+fn chain_last_ip(raw: &str) -> Option<IpAddr> {
+    raw.split(',').rev().find_map(normalize_ip)
 }
 
 /// True for Cloudflare's Pseudo IPv4 range (`240.0.0.0/4`, the

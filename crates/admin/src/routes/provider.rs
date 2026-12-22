@@ -253,6 +253,18 @@ pub fn parse_site_provider(params: &HashMap<String, String>, lang: Lang) -> Pars
             if line.is_empty() {
                 continue;
             }
+            // A default route matches every address: it is not a
+            // range, it is "allow the whole internet". The guard's
+            // allowlist is the one place where that must be refused.
+            if pangolin_core::cidr::is_default_route(line) {
+                if error.is_none() {
+                    error = Some(lang.tf(
+                        "sites.error.default_route_range",
+                        [("value", line.to_string())],
+                    ));
+                }
+                continue;
+            }
             match pangolin_core::cidr::normalize_cidr(line) {
                 Ok(normalized) => manual_ranges.push(normalized),
                 Err(e) => {
@@ -372,6 +384,18 @@ pub fn provider_label(lang: Lang, key: ProviderKey) -> String {
     match key {
         ProviderKey::Direct => lang.t("common.provider.direct.label").into_owned(),
         ProviderKey::Cloudflare => lang.t("common.provider.cloudflare.label").into_owned(),
+        ProviderKey::Fastly => lang.t("common.provider.fastly.label").into_owned(),
+        ProviderKey::CloudFront => lang.t("common.provider.cloudfront.label").into_owned(),
+        ProviderKey::Bunny => lang.t("common.provider.bunny.label").into_owned(),
+        ProviderKey::Akamai => lang.t("common.provider.akamai.label").into_owned(),
+        ProviderKey::AzureFrontDoor => lang
+            .t("common.provider.azure_front_door.label")
+            .into_owned(),
+        ProviderKey::Cdn77 => lang.t("common.provider.cdn77.label").into_owned(),
+        ProviderKey::Aliyun => lang.t("common.provider.aliyun.label").into_owned(),
+        ProviderKey::AliyunEsa => lang.t("common.provider.aliyun_esa.label").into_owned(),
+        ProviderKey::TencentCdn => lang.t("common.provider.tencent_cdn.label").into_owned(),
+        ProviderKey::EdgeOne => lang.t("common.provider.edgeone.label").into_owned(),
         ProviderKey::CustomLb => lang.t("common.provider.custom_lb.label").into_owned(),
     }
 }
@@ -381,12 +405,34 @@ pub fn provider_label(lang: Lang, key: ProviderKey) -> String {
 /// The wording is the admin UI's own, so it comes from the catalog
 /// rather than from the provider registry — the registry speaks for
 /// the gateway, the catalog for the operator.
+///
+/// The match is exhaustive over [`ProviderKey`], for the same reason
+/// as [`provider_label`]: a provider without a description would show
+/// an empty box in the dropdown.
 pub fn provider_description(lang: Lang, key: ProviderKey) -> String {
     match key {
         ProviderKey::Direct => lang.t("common.provider.direct.description").into_owned(),
         ProviderKey::Cloudflare => lang
             .t("common.provider.cloudflare.description")
             .into_owned(),
+        ProviderKey::Fastly => lang.t("common.provider.fastly.description").into_owned(),
+        ProviderKey::CloudFront => lang
+            .t("common.provider.cloudfront.description")
+            .into_owned(),
+        ProviderKey::Bunny => lang.t("common.provider.bunny.description").into_owned(),
+        ProviderKey::Akamai => lang.t("common.provider.akamai.description").into_owned(),
+        ProviderKey::AzureFrontDoor => lang
+            .t("common.provider.azure_front_door.description")
+            .into_owned(),
+        ProviderKey::Cdn77 => lang.t("common.provider.cdn77.description").into_owned(),
+        ProviderKey::Aliyun => lang.t("common.provider.aliyun.description").into_owned(),
+        ProviderKey::AliyunEsa => lang
+            .t("common.provider.aliyun_esa.description")
+            .into_owned(),
+        ProviderKey::TencentCdn => lang
+            .t("common.provider.tencent_cdn.description")
+            .into_owned(),
+        ProviderKey::EdgeOne => lang.t("common.provider.edgeone.description").into_owned(),
         ProviderKey::CustomLb => lang.t("common.provider.custom_lb.description").into_owned(),
     }
 }
