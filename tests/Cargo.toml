@@ -36,6 +36,9 @@ tokio = { version = "1", features = ["full"] }
 hyper = { version = "1.10", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body = "1"
+# The `http` crate's own types: the h3 e2e suite builds its request
+# and reads its response with them (issue #377).
+http = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "json", "cookies"] }
 tempfile = "3"
 # The mock dashboard decodes the challenge token of the pull (issue #371).
@@ -54,6 +57,11 @@ scraper = "0.29"
 # dependency edge and not a second copy of the crate: the workspace
 # already builds quinn for `ngx`, with the same features.
 quinn.workspace = true
+# The HTTP/3 client of the h3 e2e suite (issue #377): `curl --http3`
+# is not available everywhere, and the test has to assert on the
+# negotiated protocol and on the exact bytes.
+h3.workspace = true
+h3-quinn.workspace = true
 
 # Async / ws
 futures-util = "0.3"
