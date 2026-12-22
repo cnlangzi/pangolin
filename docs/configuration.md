@@ -468,13 +468,14 @@ gateway itself keeps running.
 
 ### `[tls]` — TLS listener tuning
 
-Tuning knobs for the TLS listener (HTTPS port). Currently a single
-field; the section is reserved for future TLS settings so new
-knobs land in one place.
+Tuning knobs for the TLS listener (HTTPS port) and for the HTTP/3
+endpoint that mirrors it.
 
-| Field        | Type   | Default | Required | Notes |
-| ------------ | ------ | ------- | -------- | ----- |
-| `enable_h2`  | `bool` | `true`  | no       | Advertise HTTP/2 via ALPN for **direct sites** and for **tunnel sites whose tun is on the QUIC transport**. The per-SNI dynamic ALPN policy in `crates/ngx/src/tls.rs` decides by transport: a QUIC tunnel carries one bidirectional stream per request and no multiplexer, so h2 is safe there; a tunnel on the **WebSocket/TCP fallback** (`site.backend = "<tun>:<url>"`) negotiates h1 only, because the fallback layers `tokio-yamux` over the WebSocket and the `tokio-yamux` stream-state race breaks the h2 + tunnel path (issue #66 / commit `0c35ede`). A tunnel that is offline negotiates h1 as well. Modern browsers fall back to h1 automatically when h2 is not advertised; the per-SNI override is transparent to clients — no 4xx, no 421, no manual retry. The decision is taken **at handshake time**, so it binds newly established connections only: a connection that was established while the site was still direct keeps the protocol it negotiated, even after the site is re-pointed at a tunnel. See [design/tunnel.md → Known limitations](design/tunnel.md#known-limitations). |
+| Field           | Type   | Default | Required | Notes |
+| --------------- | ------ | ------- | -------- | ----- |
+| `enable_h2`     | `bool` | `true`  | no       | Advertise HTTP/2 via ALPN for **direct sites** and for **tunnel sites whose tun is on the QUIC transport**. The per-SNI dynamic ALPN policy in `crates/ngx/src/tls.rs` decides by transport: a QUIC tunnel carries one bidirectional stream per request and no multiplexer, so h2 is safe there; a tunnel on the **WebSocket/TCP fallback** (`site.backend = "<tun>:<url>"`) negotiates h1 only, because the fallback layers `tokio-yamux` over the WebSocket and the `tokio-yamux` stream-state race breaks the h2 + tunnel path (issue #66 / commit `0c35ede`). A tunnel that is offline negotiates h1 as well. Modern browsers fall back to h1 automatically when h2 is not advertised; the per-SNI override is transparent to clients — no 4xx, no 421, no manual retry. The decision is taken **at handshake time**, so it binds newly established connections only: a connection that was established while the site was still direct keeps the protocol it negotiated, even after the site is re-pointed at a tunnel. See [design/tunnel.md → Known limitations](design/tunnel.md#known-limitations). |
+| `enable_h3`     | `bool` | `true`  | no       | Bind the **HTTP/3** (QUIC) endpoint and serve HTTP/3 on it. The endpoint binds the **same port number** as `addr.https`, over UDP — a separate port space, so the two coexist and no new port key is needed. Set it to `false` to keep UDP off the public edge. When `addr.https` is `":0"` or empty there is no port to mirror and the endpoint does not start, whatever this says. HTTP/3 is served **only** for a site whose effective provider is `direct`: a site behind a front CDN or load balancer never sees it, because the front end terminates the client's connection itself. See [design/http3.md](design/http3.md). |
+| `alt_svc_port` | `u16`  | unset  | no       | The UDP port the **client** reaches, advertised in the `Alt-Svc` response header: `Alt-Svc: h3=":<port>"; ma=300`. Unset by default, and an unset value means the gateway advertises **no** `Alt-Svc` header at all — the gateway cannot know which port the client sees (a front load balancer may have rewritten it), and a wrong port would make every client try a dead endpoint before it falls back to TCP. The header is written only for a site the client talks to directly. See [design/http3.md](design/http3.md). |
 
 ### `[provider]` — front-CDN range refresh
 

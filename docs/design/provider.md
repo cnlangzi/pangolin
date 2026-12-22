@@ -211,6 +211,26 @@ Two consequences of step 3 moving earlier, both benign:
 * the tunnel HTTP path keeps its visitor IP, because it now runs
   after the visitor IP has been resolved.
 
+## The provider and HTTP/3
+
+The gateway's HTTP/3 endpoint serves **only** the sites whose
+effective provider is `direct` (issue #377).
+
+A site behind a front CDN or a load balancer never sees HTTP/3: the
+front end terminates the client's connection itself and talks h1/h2
+to the origin. Offering h3 to such a site would be a **false offer**
+— the client would try, fail and fall back, on every connection.
+
+So the QUIC handshake resolves the SNI to the site's effective
+provider — the same inheritance chain as everywhere else, read with
+`App::provider_for_host` — and refuses the handshake unless the
+provider is `direct`. The refusal names the provider in the log, so
+an operator can see why a client cannot use h3.
+
+The same rule governs the `Alt-Svc` header: it is advertised only for
+a site the client talks to directly. See
+[http3.md](http3.md).
+
 ## The background fetch
 
 `crates/ngx/src/provider_ip.rs` implements `ngx::runtime::Service`

@@ -292,6 +292,13 @@ the rest is yours, item by item — each with its reason:
   number** — one over UDP, one over TCP. A firewall rule that opens only TCP
   makes the QUIC handshake fail, and the tunnel falls back to the unencrypted
   path.
+- [ ] **Make UDP 443 reachable.** The gateway's HTTP/3 endpoint
+  **shares the port number of the HTTPS listener** — one over UDP
+  (QUIC), one over TCP. A firewall rule that opens only TCP makes the
+  HTTP/3 handshake fail, and the client falls back to HTTP/2 and
+  HTTP/1.1 (everything works, without h3). If you would rather not
+  have UDP on the public edge, set `[tls] enable_h3` to `false` in the
+  configuration.
 - [ ] **`tun.yml`'s `server`, `token` and `name` — change all three.** They
   live in the entry of the `gateways` list; the archive ships
   `127.0.0.1:9001`, `dev` and `local`. `server` must point at the gateway's

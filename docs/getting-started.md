@@ -220,6 +220,7 @@ cd /usr/local/pangolin
 - [ ] **`acme.email` 填真的邮箱。** 脚本写的是 `pangolin@<主机名>.local` —— 这只是个占位，不是能收信的地址。
 - [ ] **`acme.cert_dir`、`log.file`、`log.bot.dir`、`log.referer.dir` 全部改成绝对路径。** 归档里是相对路径（`./certs`、`./logs/bots`、`./logs/referers`），跟着**工作目录**走。systemd unit 的工作目录是 `/usr/local/pangolin`，日志会散落在你没想到的地方。`log.file` 默认是空字符串（只写 stderr，不落盘），要留文件的话给一个绝对路径，例如 `/var/log/pangolin/pangolin.log`。
 - [ ] **`tunnel.addr` 改成对外地址，并且 UDP 9001 必须可达。** QUIC 和 WebSocket/TCP 回退**共用同一个端口号** —— 一个走 UDP、一个走 TCP。只放行 TCP 的防火墙规则会让 QUIC 握手失败，隧道被迫退回到未加密的回退路径上。
+- [ ] **UDP 443 必须可达。** 网关的 HTTP/3 端点**和 HTTPS 监听器共用同一个端口号** —— 一个走 UDP（QUIC）、一个走 TCP。只放行 TCP 的防火墙规则会让 HTTP/3 握手失败，客户端回落到 HTTP/2 和 HTTP/1.1（功能正常，只是少了 h3）。不想在公网上开 UDP 的话，把配置里的 `[tls] enable_h3` 设成 `false`。
 - [ ] **`tun.yml` 的 `gateways` 列表里的 `server`、`token`、`name` 全部换掉。** 归档里分别是 `127.0.0.1:9001`、`dev`、`local`。`server` 要指向网关的 `tunnel.addr`；`token` 必须是一个真 token；`name` 是这个隧道节点的名字。要连多个网关就往列表里再加一项 —— 每个网关一条独立会话。
 - [ ] **在管理界面里创建对应的 `(name, token)` 行。** 网关**不会**自动注册隧道节点 —— 握手时拿不到匹配的行就直接拒绝。这一行必须在 tun 连上来之前就建好。建好之后 `systemctl enable --now pangolin-tun` 才起得来。
 
