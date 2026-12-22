@@ -271,6 +271,12 @@ mod real_e2e;
 #[cfg(feature = "integration")]
 mod tls_cert_cache;
 
+// HTTP/3 on the public edge (issue #377): the gateway terminates
+// HTTP/3 itself, and the requests have to come out of the same
+// forwarding path as the h1 ones.
+#[cfg(feature = "integration")]
+mod http3_e2e;
+
 #[cfg(feature = "integration")]
 mod sse_e2e;
 

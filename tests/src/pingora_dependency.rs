@@ -339,3 +339,102 @@ fn version_at_least(version: &str, floor: &str) -> bool {
     };
     parse(version) >= parse(floor)
 }
+
+/// The hidden seam the HTTP/3 path hangs on must still be there.
+///
+/// `ServerSession::new_custom`, the `custom::server::Session` trait
+/// and `HttpServerApp::process_new_http` are the public API the
+/// gateway terminates HTTP/3 with (issue #377).  The trait is marked
+/// `#[doc(hidden)]`, so an upgrade that dropped it would break the
+/// build — this test says so in words and names the three items, so
+/// the failure is not a mystery.
+///
+/// The check reads the **locked** pingora-core out of the cargo
+/// registry cache.  When the cache does not hold it (a machine that
+/// never built this tree), the source-level half is skipped and the
+/// compile-time pin — the gateway's own use of the seam — is what
+/// remains.
+#[test]
+fn the_custom_session_seam_the_http3_path_uses_is_still_there() {
+    // The compile-time half: the gateway's own source names the
+    // seam.  It cannot be dropped without breaking the build, and
+    // this assertion says which items the h3 path depends on.
+    let session = crate::common::read_repo_file("crates/ngx/src/http3/session.rs");
+    assert!(
+        session.contains("custom::server::Session"),
+        "the h3 session must implement pingora's custom downstream session trait"
+    );
+    let accept = crate::common::read_repo_file("crates/ngx/src/http3/accept.rs");
+    assert!(
+        accept.contains("ServerSession::new_custom"),
+        "the h3 accept loop must build the session through pingora's custom-session seam"
+    );
+    assert!(
+        accept.contains("process_new_http"),
+        "the h3 accept loop must hand the request to pingora's executor"
+    );
+
+    // The source-level half: the locked pingora-core still carries
+    // the three items.
+    let packages = lock_packages();
+    let version = packages
+        .iter()
+        .find(|p| p.get("name").and_then(|n| n.as_str()) == Some("pingora-core"))
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_str())
+        .expect("the lockfile must carry pingora-core");
+    let Some(source) = pingora_core_source(version) else {
+        // The registry cache does not hold the crate: nothing to
+        // read, and the compile-time pin above still holds.
+        return;
+    };
+
+    let server = std::fs::read_to_string(source.join("src/protocols/http/server.rs"))
+        .expect("read pingora-core's server session");
+    assert!(
+        server.contains("pub fn new_custom("),
+        "pingora-core {version} has no `ServerSession::new_custom` — the HTTP/3 path \
+         (issue #377) cannot be built on it"
+    );
+    let custom = std::fs::read_to_string(source.join("src/protocols/http/custom/server.rs"))
+        .expect("read pingora-core's custom session");
+    assert!(
+        custom.contains("pub trait Session:"),
+        "pingora-core {version} has no `custom::server::Session` trait — the HTTP/3 path \
+         (issue #377) cannot be built on it"
+    );
+    let apps =
+        std::fs::read_to_string(source.join("src/apps/mod.rs")).expect("read pingora-core's apps");
+    assert!(
+        apps.contains("async fn process_new_http("),
+        "pingora-core {version} has no `HttpServerApp::process_new_http` — the HTTP/3 path \
+         (issue #377) cannot be built on it"
+    );
+}
+
+/// The source of the locked pingora-core, if the cargo registry cache
+/// holds it.
+///
+/// The registry lives under a per-source directory (`registry/src/<mirror>`),
+/// so the cache is searched for the crate's directory rather than
+/// assumed to sit at a fixed path.
+fn pingora_core_source(version: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var("CARGO_HOME").ok().or_else(|| {
+        std::env::var("HOME")
+            .ok()
+            .map(|home| format!("{home}/.cargo"))
+            .filter(|home| !home.is_empty())
+    })?;
+    let root = std::path::PathBuf::from(home).join("registry/src");
+    let wanted = format!("pingora-core-{version}");
+    let mut found: Option<std::path::PathBuf> = None;
+    for mirror in std::fs::read_dir(&root).ok()? {
+        let Ok(mirror) = mirror else { continue };
+        let candidate = mirror.path().join(&wanted);
+        if candidate.is_dir() {
+            found = Some(candidate);
+            break;
+        }
+    }
+    found
+}
