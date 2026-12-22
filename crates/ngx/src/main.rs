@@ -45,6 +45,7 @@ mod check;
 mod dashboard_cert;
 mod dashboard_client;
 mod dns;
+mod http3;
 mod http_client;
 mod provider_ip;
 mod proxy;
@@ -77,7 +78,6 @@ use std::time::Duration;
 use clap::Parser;
 use mimalloc::MiMalloc;
 use pingora::listeners::TcpSocketOptions;
-use pingora::proxy::http_proxy_service;
 use pingora::server::{RunArgs, Server};
 
 use pangolin_core::config::Config;
@@ -297,6 +297,14 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
     let parsed_certs = Arc::new(crate::cert_cache::ParsedCertCache::new());
     let acme_state = Arc::new(crate::acme::AcmeState::empty(parsed_certs.clone()));
 
+    // The proxy the TCP path and the HTTP/3 path share (issue #377,
+    // R8): one `AppProxy`, one upstream client, one keepalive pool.
+    //
+    // It is built on the pingora thread, which owns the `ServerConf`
+    // it needs; the channel hands it over to the HTTP/3 service.
+    let (proxy_tx, proxy_rx) =
+        tokio::sync::oneshot::channel::<Arc<pingora::proxy::HttpProxy<AppProxy, ()>>>();
+
     // The ports the handover has to see bound before it may replace
     // the running generation (issue #234).
     let listener_ports = crate::reload::listener_ports(&config);
@@ -340,7 +348,7 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
         let parsed_certs = parsed_certs.clone();
         std::thread::Builder::new()
             .name("pangolin-pingora".to_string())
-            .spawn(move || run_pingora(app, config, shutdown, quick, parsed_certs))?
+            .spawn(move || run_pingora(app, config, shutdown, quick, parsed_certs, proxy_tx))?
     };
 
     // ---- Host runtime: signals + non-pingora services -------------------
@@ -489,11 +497,64 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
         // host runtime's: the drain awaits them across the runtime
         // boundary, and the order it relies on — the accept loops
         // stop before the sessions are closed — still holds.
-        let tunnel_services: Vec<Box<dyn runtime::Service>> = vec![
+        let mut tunnel_services: Vec<Box<dyn runtime::Service>> = vec![
             Box::new(tunnel::TunnelService::new(tunnel_addr)),
             // The QUIC tunnel endpoint — the primary transport.
             quic_service,
         ];
+
+        // The HTTP/3 endpoint (issue #377). It binds the **same port
+        // number** as `addr.https`, over UDP — a separate port
+        // space, so the two coexist and no new configuration key is
+        // needed.
+        //
+        // Three ways it stays off:
+        //
+        // - `tls.enable_h3` is false — the operator does not want UDP
+        //   on the public edge.
+        // - `addr.https` is `:0` or empty — there is no port to
+        //   mirror.
+        // - `addr.https` names no port — the same.
+        let h3_service: Option<Box<dyn runtime::Service>> = if !config.tls.enable_h3 {
+            log::info!("h3: HTTP/3 is off (tls.enable_h3 is false)");
+            None
+        } else {
+            match crate::http3::h3_addr(&config.addr.https) {
+                Some(addr) => {
+                    let cert_dir = std::path::PathBuf::from(&app.config.acme.cert_dir);
+                    let service = if is_handover {
+                        // A generation that has to report itself as
+                        // ready may not come up without its HTTP/3
+                        // endpoint: a silent downgrade would push
+                        // every h3 client onto TCP for good.
+                        crate::http3::accept::H3Service::new_strict(
+                            addr,
+                            cert_dir,
+                            parsed_certs.clone(),
+                            proxy_rx,
+                        )
+                    } else {
+                        crate::http3::accept::H3Service::new(
+                            addr,
+                            cert_dir,
+                            parsed_certs.clone(),
+                            proxy_rx,
+                        )
+                    };
+                    Some(Box::new(service))
+                }
+                None => {
+                    log::info!(
+                        "h3: HTTP/3 is off — addr.https '{}' carries no port to mirror",
+                        config.addr.https
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(service) = h3_service {
+            tunnel_services.push(service);
+        }
 
         // `ServiceContext` takes ownership of the `App`; keep a
         // clone so we can still drive the bot-log writer's graceful
@@ -672,8 +733,16 @@ fn run_pingora(
     shutdown: CancellationToken,
     quick_shutdown: Arc<AtomicBool>,
     parsed_certs: Arc<crate::cert_cache::ParsedCertCache>,
+    proxy_tx: tokio::sync::oneshot::Sender<Arc<pingora::proxy::HttpProxy<AppProxy, ()>>>,
 ) -> anyhow::Result<()> {
-    let outcome = start_pingora(app, config, shutdown.clone(), quick_shutdown, parsed_certs);
+    let outcome = start_pingora(
+        app,
+        config,
+        shutdown.clone(),
+        quick_shutdown,
+        parsed_certs,
+        proxy_tx,
+    );
     if outcome.is_err() {
         shutdown.cancel();
     }
@@ -688,6 +757,7 @@ fn start_pingora(
     shutdown: CancellationToken,
     quick_shutdown: Arc<AtomicBool>,
     parsed_certs: Arc<crate::cert_cache::ParsedCertCache>,
+    proxy_tx: tokio::sync::oneshot::Sender<Arc<pingora::proxy::HttpProxy<AppProxy, ()>>>,
 ) -> anyhow::Result<()> {
     // The pingora configuration: the worker threads, the accept tasks
     // and the upstream keepalive pool (issue #325). The plan travels
@@ -769,8 +839,23 @@ fn start_pingora(
     let mut sock_opt = TcpSocketOptions::default();
     sock_opt.so_reuseport = Some(true);
 
+    // The proxy itself. pingora's `http_proxy_service` builds one and
+    // takes it **by value**; the HTTP/3 endpoint needs the very same
+    // instance, so the gateway builds it here and shares it through an
+    // `Arc` (issue #377, R8): one `AppProxy`, one upstream client and
+    // one keepalive pool for the whole process.
+    let mut proxy = pingora::proxy::HttpProxy::new(app_proxy, conf.clone());
+    proxy.handle_init_modules();
+    let proxy = Arc::new(proxy);
+    // Hand the proxy to the HTTP/3 service. A closed channel means
+    // the service is not running (HTTP/3 is off) — not an error.
+    let _ = proxy_tx.send(proxy.clone());
+
     // HTTP proxy service (domain-routed).
-    let mut proxy_service = http_proxy_service(&conf, app_proxy);
+    let mut proxy_service = pingora_core::services::listening::Service::new(
+        "Pangolin HTTP Proxy Service".to_string(),
+        crate::proxy::SharedProxy::new(proxy),
+    );
     proxy_service.add_tcp_with_settings(&config.addr.http, sock_opt.clone());
     if config.addr.https != ":0" && !config.addr.https.is_empty() {
         // v2: SNI callback that loads per-host cert blobs on demand from
