@@ -43,6 +43,7 @@ use dashmap::DashMap;
 use openssl::pkey::{PKey, Private};
 use openssl::x509::X509;
 use parking_lot::Mutex;
+use rustls::sign::CertifiedKey;
 
 use crate::runtime::{Service, ServiceContext};
 
@@ -100,6 +101,14 @@ impl FileStamp {
 /// handshakes. `SSL_use_certificate`, `SSL_use_PrivateKey` and
 /// `SSL_add1_chain_cert` each take their own reference, so the
 /// shared entry outlives every handshake that installs it.
+///
+/// The entry also carries the **rustls** representation of the very
+/// same blob: the QUIC endpoint presents the certificate through
+/// rustls, not through OpenSSL, and a second parse would be a second
+/// truth about the same key material (issue #377, R10). It is
+/// `Option` because a key rustls cannot use must not cost the
+/// OpenSSL path its certificate — the TCP handshake still works, and
+/// only the QUIC handshake is refused.
 pub struct ParsedCert {
     /// The leaf certificate — the one the handshake presents.
     pub leaf: X509,
@@ -108,6 +117,12 @@ pub struct ParsedCert {
     pub chain: Vec<X509>,
     /// The private key that belongs to the leaf.
     pub key: PKey<Private>,
+    /// The rustls view of the same certificate: the chain in DER and
+    /// the signing key.
+    ///
+    /// `None` when the key is not one rustls' provider supports. The
+    /// parse logs the reason; the TCP path is unaffected.
+    pub rustls: Option<Arc<CertifiedKey>>,
     /// The blob file this was parsed from.
     pub source: PathBuf,
     /// That file's fingerprint at parse time.
