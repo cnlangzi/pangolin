@@ -33,6 +33,22 @@ addr:
   http: 0.0.0.0:80
   https: 0.0.0.0:443
 
+tls:
+  # HTTP/2 is advertised over ALPN.
+  enable_h2: true
+  # HTTP/3 (QUIC) is served on the **same port number** as
+  # `addr.https`, over UDP — make sure UDP 443 is reachable, or the
+  # gateway stays on HTTP/1.1 and HTTP/2.  Only the sites whose
+  # provider is `direct` are served; a site behind a front CDN or load
+  # balancer never sees the client.
+  enable_h3: true
+  # The UDP port the **client** reaches, advertised in the `Alt-Svc`
+  # response header.  Unset by default: the gateway cannot know which
+  # port the client sees (a front load balancer may have rewritten
+  # it), and a wrong port would make every client try a dead endpoint
+  # before it falls back to TCP.
+  # alt_svc_port: 443
+
 admin:
   addr: 0.0.0.0:9081
   username: admin
