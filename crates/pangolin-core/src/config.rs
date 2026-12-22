@@ -573,6 +573,28 @@ impl Default for ReloadConfig {
 ///
 /// `enable_h2` therefore controls the **default** — the direct sites
 /// and the QUIC-tunneled ones.
+///
+/// ## HTTP/3
+///
+/// The gateway terminates HTTP/3 itself: pingora 0.9.1 has no HTTP/3
+/// and the tree does not fork it (AGENTS.md rule 7), so the gateway
+/// runs its own QUIC endpoint and hands the requests back to pingora
+/// through the public custom-session seam. See
+/// `docs/design/http3.md`.
+///
+/// `enable_h3` switches that endpoint on. It is **on** by default:
+/// the endpoint binds the same port number as `addr.https` over UDP,
+/// which is a separate port space, and a site behind a front CDN
+/// never sees it (the provider gate refuses the handshake). An
+/// operator who does not want UDP on the public edge sets this to
+/// `false`.
+///
+/// `alt_svc_port` is the UDP port the **client** reaches. It is unset
+/// by default, and an unset value means the gateway advertises no
+/// `Alt-Svc` header at all: the gateway cannot know which port the
+/// client sees (a front load balancer may have rewritten it), and
+/// advertising a wrong port would make every client try a dead
+/// endpoint before it falls back to TCP.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TlsConfig {
     /// Advertise HTTP/2 via ALPN for **direct sites and QUIC-tunneled
@@ -581,6 +603,21 @@ pub struct TlsConfig {
     /// doc).
     #[serde(default)]
     pub enable_h2: bool,
+    /// Bind the HTTP/3 (QUIC) endpoint and serve HTTP/3 on it.
+    ///
+    /// Default `true`. The endpoint binds the same port number as
+    /// `addr.https`, over UDP — a separate port space, so the two
+    /// coexist. When `addr.https` is empty or `:0` there is no port
+    /// to mirror and the endpoint does not start, whatever this says.
+    #[serde(default = "default_enable_h3")]
+    pub enable_h3: bool,
+    /// The UDP port the client reaches on, advertised in the
+    /// `Alt-Svc` response header.
+    ///
+    /// `None` (the default) means the gateway advertises no
+    /// `Alt-Svc` header at all.
+    #[serde(default)]
+    pub alt_svc_port: Option<u16>,
 }
 
 impl Default for TlsConfig {
@@ -590,8 +627,20 @@ impl Default for TlsConfig {
         // function because a single bool literal is shorter than
         // the helper, and the literal must stay in lock-step with
         // the docs.
-        Self { enable_h2: true }
+        Self {
+            enable_h2: true,
+            enable_h3: default_enable_h3(),
+            alt_svc_port: None,
+        }
     }
+}
+
+/// The default of [`TlsConfig::enable_h3`].
+///
+/// A function rather than a literal because `#[serde(default)]` on a
+/// `bool` means `false` — the opposite of what this field wants.
+fn default_enable_h3() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

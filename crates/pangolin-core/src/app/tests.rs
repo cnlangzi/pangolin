@@ -1962,3 +1962,103 @@ fn app_new_survives_a_malformed_bot_override() {
     assert_eq!(errors.len(), 1, "errors: {errors:?}");
     assert_eq!(errors[0].path, broken.display().to_string());
 }
+
+/// The HTTP/3 endpoint reads the site's **effective** provider
+/// during the QUIC handshake, and refuses the handshake for a site
+/// behind a front CDN or load balancer (issue #377, R3).
+///
+/// The lookup has to resolve the wildcard domain the same way the
+/// routing table does — a handshake carries an SNI, and an SNI is
+/// often a subdomain of a wildcard site.
+#[test]
+fn provider_for_host_resolves_the_effective_provider_of_the_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pangolin.db");
+    let app = App::new(&db_path, Config::default(), CertManager::default()).unwrap();
+
+    let now = Utc::now();
+    let site = |name: &str| Site {
+        name: name.into(),
+        backend: "http://127.0.0.1:8080".into(),
+        enabled: true,
+        created_at: now,
+        updated_at: now,
+        host_mode: HostMode::Passthrough,
+        host_custom: None,
+        domain_count: 0,
+    };
+    let domain = |domain: &str, site: &str| Domain {
+        domain: domain.into(),
+        site_name: site.into(),
+        enabled: true,
+        auto_issue: false,
+        dns_provider: None,
+        challenge_kind: None,
+        created_at: now,
+    };
+
+    // The global default is `cloudflare`; the `direct` site overrides
+    // it, the `lb` site does not.
+    let global = crate::provider::GlobalProviderConfig {
+        provider: ProviderKey::Cloudflare,
+        ..Default::default()
+    };
+    let mut overrides: HashMap<String, crate::provider::SiteProviderOverride> = HashMap::new();
+    overrides.insert(
+        "direct".to_string(),
+        crate::provider::SiteProviderOverride {
+            provider: Some(ProviderKey::Direct),
+            ..Default::default()
+        },
+    );
+    overrides.insert(
+        "lb".to_string(),
+        crate::provider::SiteProviderOverride {
+            provider: Some(ProviderKey::CustomLb),
+            ..Default::default()
+        },
+    );
+
+    let idx = Indexes::build_with_providers(
+        vec![site("direct"), site("lb"), site("cdn")],
+        vec![
+            domain("direct.example.com", "direct"),
+            domain("lb.example.com", "lb"),
+            domain("cdn.example.com", "cdn"),
+            domain("*.wild.example.com", "direct"),
+        ],
+        &HashMap::new(),
+        &[],
+        &HashMap::new(),
+        &overrides,
+        &HashMap::new(),
+        &global,
+    );
+    app.indexes.store(Arc::new(idx));
+
+    assert_eq!(
+        app.provider_for_host("direct.example.com"),
+        Some(ProviderKey::Direct),
+        "a site's own override wins over the global default"
+    );
+    assert_eq!(
+        app.provider_for_host("lb.example.com"),
+        Some(ProviderKey::CustomLb),
+        "a custom load balancer is a front terminator too"
+    );
+    assert_eq!(
+        app.provider_for_host("cdn.example.com"),
+        Some(ProviderKey::Cloudflare),
+        "a site without an override inherits the global default"
+    );
+    assert_eq!(
+        app.provider_for_host("sub.wild.example.com"),
+        Some(ProviderKey::Direct),
+        "the wildcard domain resolves to its site"
+    );
+    assert_eq!(
+        app.provider_for_host("unknown.example.com"),
+        None,
+        "a host no site owns has no provider"
+    );
+}
