@@ -78,7 +78,7 @@ Examples:
 | `file:///var/www/static` | Direct, serving a static directory |
 | `office:file:///home/user/docs` | **Not supported**: the tunnel is a byte splice and only dials `host:port`; the gateway returns `501` |
 
-The gateway's SQLite database holds thirteen tables. The field-by-field
+The gateway's SQLite database holds fourteen tables. The field-by-field
 description is in [the schema](./schema.md).
 
 ## What it does that a plain reverse proxy does not
