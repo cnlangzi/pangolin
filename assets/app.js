@@ -444,14 +444,16 @@
 
     list.addEventListener('click', function (e) {
       var target = e.target;
-      if (!target || !target.getAttribute) return;
-      if (target.getAttribute('data-bot-select') !== null) {
+      if (!target || !target.closest) return;
+      // The button may grow an icon inside it, so the click lands on
+      // the icon, not on the button.
+      var btn = target.closest('[data-bot-select], [data-bot-clear]');
+      if (!btn) return;
+      if (btn.getAttribute('data-bot-select') !== null) {
         setVisible(true);
         return;
       }
-      if (target.getAttribute('data-bot-clear') !== null) {
-        setVisible(false);
-      }
+      setVisible(false);
     });
 
     // The counter starts at the value the server rendered — the

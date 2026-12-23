@@ -93,6 +93,15 @@ function makeEl({
     matches(selector) {
       return matchesSelector(this, selector);
     },
+    closest(selector) {
+      const names = selector.split(',').map((s) => s.trim());
+      let node = this;
+      while (node) {
+        if (names.some((n) => matchesSelector(node, n))) return node;
+        node = node.parent;
+      }
+      return null;
+    },
     querySelectorAll(selector) {
       const out = [];
       const walk = (node) => {
@@ -229,6 +238,16 @@ function type(app, term) {
 /// Click the select button.
 function selectMatching(app) {
   const evt = { target: app.select };
+  for (const h of app.list.handlers.click || []) h(evt);
+}
+
+/// Click something **inside** the select button — an icon the template
+/// may grow one day.
+function selectMatchingByItsIcon(app) {
+  const icon = makeEl({ tag: 'svg' });
+  icon.parent = app.select;
+  app.select.children.push(icon);
+  const evt = { target: icon };
   for (const h of app.list.handlers.click || []) h(evt);
 }
 
@@ -370,6 +389,15 @@ test('the counter follows the bulk buttons', () => {
 
   clearMatching(app);
   assert.equal(app.counter.textContent, '0 of 3 selected');
+});
+
+test('a click on an icon inside the button still reaches the button', () => {
+  // The click lands on the innermost element — an icon the template
+  // may grow inside the button — not on the button itself.
+  const app = loadApp(BOTS);
+  type(app, 'google');
+  selectMatchingByItsIcon(app);
+  assert.equal(app.rows[0].children[0].checked, true, 'the visible row is ticked');
 });
 
 test('a page without the list breaks nothing', () => {

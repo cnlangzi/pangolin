@@ -5,25 +5,10 @@
 {#   providers, lang. #}
 {# The `action` field discriminates: "create" for new, "update" for edit. #}
 
-{# The grid lives here and not in the two page templates: the fragment is
-   shared by both, so a layout written in the pages would have to be
-   copied into each of them.
-
-   The left column spans four rows (`lg:row-span-4`) so that its sticky
-   reach covers the whole first section: a grid item's `position: sticky`
-   only reaches inside the area it occupies, and a left column that
-   stopped at the first row would take the buttons out of the viewport
-   as soon as the operator scrolled down. The three rows below the right
-   column are empty, so the grid carries no row gap of its own
-   (`gap-y-0`) — the gap would be dead space.
-
-   The wide sections (the bot table and the two custom pages) live in a
-   grid of their own, below. A sticky grid item is constrained by its
-   grid **container**, so a full-width section inside the same grid
-   would slide *under* the sticky column — covering the bot table's
-   first rows and swallowing their clicks. Two grids keep the sticky
-   column inside its own section. #}
-<div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-0 items-start">
+{# The layout of the form — the wide page, the two columns and the
+   second grid of the wide sections. See "Wide form pages" in
+   docs/admin/template-guide.md for the rules and the reasons. #}
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-6 lg:gap-y-0 items-start">
 
   {# ── The left column: the site's identity and the buttons ────────── #}
   <div class="lg:col-span-5 lg:row-span-4 lg:sticky lg:top-20 space-y-5">
@@ -219,7 +204,7 @@
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.assembled_as") }} <code class="font-mono" id="backend-preview">{{ self.initial_tun_name() }}:{{ self.initial_scheme() }}://{{ self.initial_host_port() }}</code></p>
             {% endif %}
           {% else %}
-          <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.assembled_as") }} <code class="font-mono" id="backend-preview">{{ self.initial_tun_name() }}:{{ self.initial_scheme() }}//{{ self.initial_host_port() }}</code></p>
+          <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.assembled_as") }} <code class="font-mono" id="backend-preview">{{ self.initial_tun_name() }}:{{ self.initial_scheme() }}://{{ self.initial_host_port() }}</code></p>
           {% endif %}
         </div>
       </div>
@@ -418,6 +403,9 @@
   {# ── The wide sections: their own grid, below the two columns ──── #}
 </div>
 
+{# A sticky grid item is bounded by its grid **container**, so a
+   full-width section inside the first grid would slide under the
+   sticky column and swallow the bot table's clicks. #}
 <div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-6 mt-6">
   {# ── The bot-limited list (issue #131, reworked by issue #383) ────── #}
   <div class="lg:col-span-12">
@@ -445,6 +433,7 @@
            copy of the wording. #}
         <span data-bot-counter
           data-count-format="{{ lang.t("sites.form.rate_limit_bots_count") }}"
+          aria-live="polite"
           class="text-xs text-slate-500 dark:text-slate-400 tabular-nums">{{ lang.tf("sites.form.rate_limit_bots_count", [("n", self.checked_bot_count()), ("total", known_bots.len())]) }}</span>
         <button type="button" data-bot-select
           class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors">{{ lang.t("sites.form.rate_limit_bots_select") }}</button>

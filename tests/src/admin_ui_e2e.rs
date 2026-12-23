@@ -4352,6 +4352,57 @@ async fn sites_edit_sticky_column_does_not_share_a_grid_with_the_bot_table() {
     );
 }
 
+/// The server-rendered backend preview spells the URL separator.
+///
+/// The preview is what the operator reads before the script runs — and
+/// with JavaScript off, it is the only one they read. Its format has
+/// to be the one the client-side assembler builds (`<scheme>://<host>`),
+/// or the first paint shows a malformed URL.
+#[tokio::test]
+async fn sites_edit_backend_preview_keeps_the_url_separator() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let page = client
+        .get("/sites/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    client
+        .post_form(
+            "/sites/new",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("name", "preview-site"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let body = client
+        .get("/sites/edit?name=preview-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    let preview = doc
+        .select(&Selector::parse("#backend-preview").unwrap())
+        .next()
+        .expect("the form must render the backend preview");
+    let text: String = preview.text().collect();
+    assert!(
+        text.contains("://"),
+        "the preview must spell the scheme separator: {text}"
+    );
+}
+
 /// The bot checkboxes still save the site's list.
 ///
 /// The table is a **display** change: the fields the form posts are
