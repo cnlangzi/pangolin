@@ -527,28 +527,28 @@ fn a_malformed_line_fails_the_whole_parse() {
     assert!(err.contains("line 2"), "{err}");
 }
 
-/// The Akamai list ends every line with two spaces — the parser has
-/// to trim them.
+/// The Akamai list ends every IPv4 line with two spaces — the parser
+/// has to trim them.
 #[test]
 fn a_text_list_with_trailing_spaces_is_parsed() {
-    // The real shape of the Akamai list: six IPv4 lines and three
-    // IPv6 lines, each with two trailing spaces.
+    // The real content of Akamai's two lists: six IPv4 lines, each
+    // with two trailing spaces, and three IPv6 lines.
     let body = [
-        "23.32.0.0/11  ",
-        "23.64.0.0/13  ",
+        "2.16.0.0/13  ",
+        "23.0.0.0/12  ",
         "23.192.0.0/11  ",
-        "63.245.0.0/16  ",
-        "13.52.0.0/16  ",
-        "13.112.0.0/16  ",
-        "2a04:4e40::/32  ",
-        "2a04:4e42::/32  ",
-        "2600:f900::/32  ",
+        "23.32.0.0/11  ",
+        "95.100.0.0/15  ",
+        "184.24.0.0/13  ",
+        "2a02:26f0::/32",
+        "2600:1400::/24",
+        "2405:9600::/32",
     ]
     .join("\n");
     let set = parse_ranges(RangeParser::TextLines, &body).expect("parse");
     assert_eq!(set.len(), 9);
-    assert!(set.contains("23.32.0.1".parse().unwrap()));
-    assert!(set.contains("2600:f900::1".parse().unwrap()));
+    assert!(set.contains("2.16.0.1".parse().unwrap()));
+    assert!(set.contains("2405:9600::1".parse().unwrap()));
 }
 
 // ── The JSON range lists ───────────────────────────────────────

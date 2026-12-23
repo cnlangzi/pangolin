@@ -274,28 +274,35 @@ fn the_migration_extends_the_provider_values_to_the_whole_registry() {
 fn the_migration_keeps_the_values_of_the_rows_it_carries_over() {
     // V22: the rebuild copies the rows as they are — the upgrade
     // changes no node's behaviour.
-    let (_dir, conn) = temp_conn();
+    //
+    // The rows are written **before** the migration, so this pins the
+    // copy and not an ordinary round-trip: the database is built at
+    // V21, the rows are inserted, and V22 is applied on top.
+    let mut conn = Connection::open_in_memory().unwrap();
+    pangolin_core::embedded_migrations::run_migrations_up_to(&mut conn, 21).unwrap();
     conn.execute(
         "UPDATE system_config SET provider = 'cloudflare' WHERE id = 1",
         [],
     )
     .unwrap();
-    db::upsert_site_provider(
-        &conn,
-        "site-a",
-        &SiteProviderOverride {
-            provider: Some(ProviderKey::Cloudflare),
-            client_ip_header: Some("X-Site-IP".into()),
-            ..Default::default()
-        },
+    conn.execute(
+        "INSERT INTO site_providers (site_name, provider, client_ip_header, country_header,
+                                     region_header, origin_guard_enabled, updated_at)
+         VALUES ('site-a', 'cloudflare', 'X-Site-IP', NULL, NULL, 1, '2026-01-01T00:00:00Z')",
+        [],
     )
     .unwrap();
 
+    pangolin_core::embedded_migrations::run_migrations_up_to(&mut conn, 22).unwrap();
+
     let cfg = db::get_system_config(&conn).unwrap();
     assert_eq!(cfg.provider, ProviderKey::Cloudflare);
-    let over = db::get_site_provider(&conn, "site-a").unwrap().unwrap();
+    let over = db::get_site_provider(&conn, "site-a")
+        .unwrap()
+        .expect("the site_providers row survived the rebuild");
     assert_eq!(over.provider, Some(ProviderKey::Cloudflare));
     assert_eq!(over.client_ip_header.as_deref(), Some("X-Site-IP"));
+    assert_eq!(over.origin_guard_enabled, Some(true));
 }
 
 #[test]
