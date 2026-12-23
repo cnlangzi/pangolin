@@ -375,8 +375,12 @@ fi
 # is instead of being swallowed by the Jekyll build.
 : > "$site/.nojekyll"
 
-if [ ! -f "$site/index.html" ]; then
-    cat > "$site/index.html" <<'HTML'
+# The page is written every time, not only when it is missing: it
+# names the source address the operator has to add, and a page left
+# over from an earlier publish would keep naming the old one.  Every
+# other artefact of the site tree is written unconditionally, and this
+# one is listed among the script's outputs for the same reason.
+cat > "$site/index.html" <<'HTML'
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -390,25 +394,24 @@ This is a package repository, not a website.  Add it to your package
 manager:
 </p>
 <pre><code># Debian / Ubuntu
-deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://cnlangzi.github.io/pangolin stable main
+deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://kynocdn.github.io/pangolin stable main
 </code></pre>
 <pre><code># RHEL / Rocky / Alma
 [pangolin]
 name=Pangolin
-baseurl=https://cnlangzi.github.io/pangolin/rpm/
+baseurl=https://kynocdn.github.io/pangolin/rpm/
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
-gpgkey=https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.asc
+gpgkey=https://kynocdn.github.io/pangolin/pangolin-archive-keyring.asc
 </code></pre>
 <p>
 The documentation is at
-<a href="https://github.com/cnlangzi/pangolin/blob/main/docs/packaging.md">docs/packaging.md</a>.
+<a href="https://github.com/kynocdn/pangolin/blob/main/docs/packaging.md">docs/packaging.md</a>.
 </p>
 </body>
 </html>
 HTML
-fi
 
 echo "published $site"
 find "$site" -type f | LC_ALL=C sort | sed -e "s|^$site/||"

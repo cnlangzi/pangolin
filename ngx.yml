@@ -41,7 +41,7 @@
 # Dev ports are non-privileged (8000/8443) so `make start-ngx` works
 # without sudo. Production defaults are 0.0.0.0:80 / 0.0.0.0:443
 # (privileged) — see
-# https://github.com/cnlangzi/pangolin/blob/main/docs/configuration.md
+# https://github.com/kynocdn/pangolin/blob/main/docs/configuration.md
 # for the per-field documentation.
 #
 # ── TLS setup for local dev ──────────────────────────────────────────────
@@ -263,7 +263,7 @@ provider:
 # history. It is on by default — a throttled client whose address the
 # reputation library convicts, or whose user agent declares itself a
 # bot, is answered 403 instead of 429. See
-# https://github.com/cnlangzi/pangolin/blob/main/docs/configuration.md
+# https://github.com/kynocdn/pangolin/blob/main/docs/configuration.md
 
 tls:
   enable_h2: true       # advertise HTTP/2 via ALPN for direct sites and for

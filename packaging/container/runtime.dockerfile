@@ -57,7 +57,7 @@ FROM base AS ngx
 ARG IMAGE_VERSION=dev
 ARG IMAGE_REVISION=unknown
 
-LABEL org.opencontainers.image.source="https://github.com/cnlangzi/pangolin" \
+LABEL org.opencontainers.image.source="https://github.com/kynocdn/pangolin" \
       org.opencontainers.image.version="${IMAGE_VERSION}" \
       org.opencontainers.image.revision="${IMAGE_REVISION}"
 
@@ -114,7 +114,7 @@ FROM base AS tun
 ARG IMAGE_VERSION=dev
 ARG IMAGE_REVISION=unknown
 
-LABEL org.opencontainers.image.source="https://github.com/cnlangzi/pangolin" \
+LABEL org.opencontainers.image.source="https://github.com/kynocdn/pangolin" \
       org.opencontainers.image.version="${IMAGE_VERSION}" \
       org.opencontainers.image.revision="${IMAGE_REVISION}"
 

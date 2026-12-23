@@ -18,7 +18,7 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
-repository = "https://github.com/cnlangzi/pangolin"
+repository = "https://github.com/kynocdn/pangolin"
 
 [workspace.dependencies]
 # Web framework / proxy
