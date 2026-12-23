@@ -133,10 +133,10 @@ Each run installs exactly one component: `ngx` is the gateway and `tun` is the t
 
 ```bash
 # on the gateway server
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
 
 # on the tunnel-node server
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
+curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
 The installer detects the platform and the component, downloads the archive, verifies it against `SHA256SUMS.txt`, creates the `pangolin` system user and installs the selected component. For `ngx` it also rewrites `addr.http` / `addr.https` to `0.0.0.0:80` / `0.0.0.0:443`, writes the published default admin password `pangolin`, the ACME contact e-mail and the log level, and starts the systemd service `pangolin-ngx`; for `tun` it leaves the service stopped until you finish `tun.yml`. **A failed checksum writes nothing**, so you can safely retry the command.
@@ -153,11 +153,11 @@ The project hosts and signs its own repository, so future upgrades follow `dnf u
 sudo tee /etc/yum.repos.d/pangolin.repo > /dev/null <<'EOF'
 [pangolin]
 name=Pangolin
-baseurl=https://cnlangzi.github.io/pangolin/rpm/
+baseurl=https://kynocdn.github.io/pangolin/rpm/
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
-gpgkey=https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.asc
+gpgkey=https://kynocdn.github.io/pangolin/pangolin-archive-keyring.asc
 EOF
 ```
 
@@ -177,9 +177,9 @@ sudo dnf install pangolin-tun
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.gpg \
+curl -fsSL https://kynocdn.github.io/pangolin/pangolin-archive-keyring.gpg \
   | sudo tee /etc/apt/keyrings/pangolin-archive-keyring.gpg > /dev/null
-echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://cnlangzi.github.io/pangolin stable main" \
+echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://kynocdn.github.io/pangolin stable main" \
   | sudo tee /etc/apt/sources.list.d/pangolin.list
 sudo apt update
 sudo apt install pangolin-ngx
@@ -202,10 +202,10 @@ For when you would rather not install packages on the host. The images support m
 
 ```bash
 # gateway
-docker pull ghcr.io/cnlangzi/pangolin-ngx:latest
+docker pull ghcr.io/kynocdn/pangolin-ngx:latest
 
 # tunnel node
-docker pull ghcr.io/cnlangzi/pangolin-tun:latest
+docker pull ghcr.io/kynocdn/pangolin-tun:latest
 ```
 
 To pin a version, replace `latest` with the matching release tag (for example `v0.4.0`). The volumes, the port mappings and the `tun.yml` setup are documented in [getting started](./docs/getting-started.en-US.md).
@@ -216,8 +216,8 @@ For pinned versions, offline hosts or Windows `.zip`. The example below uses `v0
 
 ```bash
 VERSION=v0.4.0
-curl -fsSLO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
-curl -fsSLO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
+curl -fsSLO "https://github.com/kynocdn/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
+curl -fsSLO "https://github.com/kynocdn/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
 sha256sum --ignore-missing -c SHA256SUMS.txt
 sudo mkdir -p /usr/local/pangolin && sudo tar -xzf "pangolin_${VERSION}_linux_amd64.tar.gz" -C /usr/local/pangolin
 ```

@@ -72,6 +72,13 @@ mod pangolin_tun_dependency;
 #[cfg(test)]
 mod pingora_dependency;
 
+// The repository's owner (the repository moved from `cnlangzi` to
+// `kynocdn`, issue #394).  Like the dependency tests above, these need
+// neither the `integration` feature nor a real binary: they read the
+// manifests, the workflows and the scripts out of the repository root.
+#[cfg(test)]
+mod repo_owner;
+
 // The gateway's global allocator (issue #341).  Like the dependency
 // tests above, these need neither the `integration` feature nor a
 // real binary: they parse the manifests and the lockfile, and read

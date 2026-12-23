@@ -97,8 +97,8 @@ is the one-liner every operator starts with, and takes the component
 (`ngx` or `tun`) as its first argument:
 
 ```bash
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
+curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
 `pangolin-ngx.service` and `pangolin-tun.service` are copies of
@@ -476,8 +476,8 @@ container images on GitHub Container Registry:
 
 | Image | What it runs |
 | --- | --- |
-| `ghcr.io/cnlangzi/pangolin-ngx` | the gateway |
-| `ghcr.io/cnlangzi/pangolin-tun` | the tunnel node |
+| `ghcr.io/kynocdn/pangolin-ngx` | the gateway |
+| `ghcr.io/kynocdn/pangolin-tun` | the tunnel node |
 
 Each of them is a multi-architecture manifest list — `linux/amd64` and
 `linux/arm64` — under two tags: the release tag, verbatim
@@ -487,7 +487,7 @@ whose images were pushed successfully; a failed push leaves it where
 it was.
 
 ```bash
-docker pull ghcr.io/cnlangzi/pangolin-ngx:v0.3.0
+docker pull ghcr.io/kynocdn/pangolin-ngx:v0.3.0
 ```
 
 The operator-facing instructions are in
@@ -595,8 +595,8 @@ The first release therefore usually needs one manual step: open the
 package's settings on GitHub and flip **Visibility** to **Public**,
 once per package:
 
-- <https://github.com/orgs/cnlangzi/packages/container/package/pangolin-ngx/settings>
-- <https://github.com/orgs/cnlangzi/packages/container/package/pangolin-tun/settings>
+- <https://github.com/orgs/kynocdn/packages/container/package/pangolin-ngx/settings>
+- <https://github.com/orgs/kynocdn/packages/container/package/pangolin-tun/settings>
 
 The workflow's attempt is a convenience, not a guarantee: the token
 the workflow holds is a `GITHUB_TOKEN`, and it may not be allowed to

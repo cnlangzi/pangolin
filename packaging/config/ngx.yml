@@ -27,7 +27,7 @@
 #     not (QUIC and the TCP fallback share the port number).
 #
 # The full field reference is
-# https://github.com/cnlangzi/pangolin/blob/main/docs/configuration.md
+# https://github.com/kynocdn/pangolin/blob/main/docs/configuration.md
 
 addr:
   http: 0.0.0.0:80
