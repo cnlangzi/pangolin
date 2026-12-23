@@ -57,9 +57,8 @@ pub use dns::{
     DnsProvidersNewTemplate,
 };
 pub use domains::{
-    DomainsCertFieldsView, DomainsEditTemplate, DomainsFieldsView, DomainsFormFieldsView,
-    DomainsFormNarrowView, DomainsListTemplate, DomainsNewTemplate, DomainsTableView,
-    SiteDomainsTableView, SiteDomainsTemplate,
+    DomainsEditTemplate, DomainsFormFieldsView, DomainsFormNarrowView, DomainsListTemplate,
+    DomainsNewTemplate, DomainsTableView, SiteDomainsTableView, SiteDomainsTemplate,
 };
 pub use logs::{
     BotHistoryFilter, BotHistorySummary, BotLogsHistoryTemplate, BotLogsStatsTemplate,

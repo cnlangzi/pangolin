@@ -218,16 +218,6 @@ domain_form_template!(
     "views/domains/_form_fields_narrow.html"
 );
 
-// ─── The two field fragments ──────────────────────────────────────────────────
-//
-// The shells include them, so askama resolves their `self.*` against the
-// shell's struct; the structs below register the two fragments with
-// askama, the way every other form fragment of the tree is registered.
-
-domain_form_template!(DomainsFieldsView, "views/domains/_fields.html");
-
-domain_form_template!(DomainsCertFieldsView, "views/domains/_cert_fields.html");
-
 // ─── Site-specific domains page (GET /site/{name}/domains) ────────────────────
 
 #[derive(Template)]
