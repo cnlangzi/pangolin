@@ -71,7 +71,7 @@ of domains.
 | `updated_at` | TEXT NOT NULL | RFC-3339 UTC timestamp of the last write. |
 
 The `backend` field format and the `tun_name` rules are documented in the
-[README](../README.md#backend-字段格式).
+[features](../docs/features.md#backend-字段格式).
 
 ## `domains`
 

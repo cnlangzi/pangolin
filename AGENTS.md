@@ -164,6 +164,8 @@ breaks a contract an operator already depends on.
 4. **The operator-facing documents have `.en-US.md` twins** —
    `docs/getting-started.md`, `docs/packaging.md`, `docs/features.md` and
    `docs/comparison.md` — and changing the Chinese original changes the twin.
+   The root `README.md` is the exception: it is **English by default**, its
+   Chinese twin is `README.zh-CN.md`, and changing one changes the other.
 
 5. **Documentation is reviewed, not tested.** No test asserts a document
    contains a particular string. Tests cover code and the contract artefacts:

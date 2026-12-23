@@ -6,7 +6,7 @@
 can evaluate unaided. So every row of the table below links to the
 competitor's own documentation and carries the date on which the claim was
 last checked. The date marker is written `截至 2026-11` in both this file and
-the Chinese README, so the two stay comparable.
+the Chinese edition of this document, so the two stay comparable.
 
 ## The capability matrix
 

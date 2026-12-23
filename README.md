@@ -1,6 +1,6 @@
 # 🦔 Pangolin — an SEO-oriented, self-hosted reverse-proxy gateway
 
-[中文](./README.md)
+[中文](./README.zh-CN.md)
 
 Pangolin is an SEO-oriented, self-hosted reverse-proxy gateway: a reverse proxy that runs on your own machine, terminates HTTP/HTTPS and distributes the requests by hostname to your sites. Over TCP it speaks HTTP/1.1 and HTTP/2, and the public edge also serves HTTP/3 — over UDP, on the same port number as the HTTPS listener; browsers only discover that endpoint when `tls.alt_svc_port` is set, because the gateway advertises no `Alt-Svc` by default; a site behind a CDN has its HTTP/3 terminated by the CDN, and the gateway itself sees TCP only. The sites do not have to live on the same machine as the gateway — a backend can be reached through a tunnel node on another network. It can also stand in front of a CDN all by itself and act as one more layer of CDN.
 
