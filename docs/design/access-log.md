@@ -247,6 +247,13 @@ writer is dead": the ring buffer, the SSE tail and the counters all
 keep working when the writer task is dead, and the JSONL file simply
 stops growing.
 
+The card reports the writer **task**, not the disk — the same
+contract the bot and referer panels have. A writer whose `open` or
+`write_all` keeps failing is "Running" on the card, and the failure
+is in the gateway's log (`access_log: ensure_open failed`, …). A
+counter for the rows lost that way would be a panel change, not a
+writer change, and it belongs with the history reader.
+
 ## Auth
 
 The page and the SSE endpoint are both gated by the same admin-session
