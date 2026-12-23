@@ -67,7 +67,7 @@
 | `file:///var/www/static` | 直连 + 静态文件目录 |
 | `office:file:///home/user/docs` | **不支持**：隧道是字节拼接，只按 `host:port` 拨号；网关返回 `501` |
 
-网关的 SQLite 里有十三张表，逐字段的说明在 [数据模型](./schema.md)。
+网关的 SQLite 里有十四张表，逐字段的说明在 [数据模型](./schema.md)。
 
 ## 差异化能力
 

@@ -375,6 +375,6 @@ statistics live in memory only and are **never written to disk**.
 The database is SQLite, in a file fixed at **`pangolin.db` in the current
 working directory** — that path has **no configuration key and no
 command-line flag**, so use a different working directory to use a different
-one. The field-by-field description of the thirteen tables is in
+one. The field-by-field description of the fourteen tables is in
 [the schema](./schema.md); the migration mechanism, the version history and
 the database location are in [database migrations](./migrations.md).

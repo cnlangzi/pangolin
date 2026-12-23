@@ -1,59 +1,131 @@
-# 🦔 Pangolin — an SEO-oriented, self-hosted CDN software
+# 🦔 Pangolin — an SEO-oriented, self-hosted reverse-proxy gateway
 
 [中文](./README.md)
 
-A self-hosted multi-site gateway for site operators and SEO people — a reverse proxy gateway that runs on your own machine, whose classic use is sitting behind a CDN such as Cloudflare and spreading the traffic across the several sites you host on that machine.
+Pangolin is an SEO-oriented, self-hosted reverse-proxy gateway: a reverse proxy that runs on your own machine, terminates HTTP/HTTPS and distributes the requests by hostname to your sites. Over TCP it speaks HTTP/1.1 and HTTP/2, and the public edge also serves HTTP/3 — over UDP, on the same port number as the HTTPS listener; a site behind a CDN has its HTTP/3 terminated by the CDN, and the gateway itself sees TCP only. The sites do not have to live on the same machine as the gateway — a backend can be reached through a tunnel node on another network. It can also stand in front of a CDN all by itself and act as one more layer of CDN.
 
-Pangolin terminates HTTP/HTTPS traffic and then distributes it by hostname across the sites on that machine; it can also stand on its own at the front, with no CDN in front of it at all. Before it forwards anything, it answers the three questions only an operator really has: whether this visitor is a genuine search-engine crawler, whether this source IP has already saturated the site, and which external site this visit came from. Every decision, every limit and every record stays on that machine — nothing leaves your infrastructure.
+Both placements work: with no CDN in front, the gateway stands at the front on its own as a **first-level gateway**; behind Cloudflare or another CDN it is a **second-level gateway** — the CDN absorbs the DDoS, Pangolin stops the CC. Before it forwards anything, the gateway answers the three questions only an operator really has: is this visitor a genuine search-engine crawler, has this source IP already saturated the site, and which external site did this visit come from? With the default configuration every decision, every limit and every record happens on that machine — **your data never leaves your infrastructure**. The one exception is the optional central dashboard: once you connect it, the configuration and the certificate state are synchronised to the dashboard, and the node still dials out — it opens no management port.
 
 ## Are you running into these too?
 
 - **"Did Googlebot or Baiduspider crawl the site last night, and which pages did they get?"** Google Search Console and Baidu's Search Resource Platform each lag by a day or two, and each only sees its own engine; Cloudflare gives you no per-request crawler log. The only way to get today's crawler log is to grep your own access.log by hand, or to pay for a tool that parses nginx logs after the fact.
-- **"I want rate limiting against CC attacks — how do I do that without blocking Googlebot and losing my rankings?"** A WAF or a JS challenge that stops Baiduspider and costs you indexed pages is a well-known accident in the SEO world: the harder the defence, the faster the rankings fall.
+- **"I want rate limiting against CC attacks — how do I do that without blocking Googlebot and losing my rankings?"** A WAF or a JS challenge that stops Baiduspider and costs you indexed pages is a well-known accident in the SEO world: the harder the defence, the faster the rankings fall. Behind a CDN it is worse — every request comes from a CDN node, so a limit on the peer address amounts to blocking Cloudflare itself.
 - **"I run multiple sites on one server, but the CDN can only point every domain at one IP — how do I do multi-site?"** The internal routing and the certificates are yours to maintain, in a pile of hand-written nginx server blocks.
 - **"Once the origin IP leaks, anybody can bypass the CDN and hit my origin directly."** Machine rooms and scanners collect origin addresses all day; once one leaks, the CDN layer in front of you is worth nothing.
 
 ## What this is
 
-Pangolin is a reverse proxy gateway: it terminates HTTP/HTTPS and distributes the requests across the sites on that machine by hostname. The classic deployment is a **second-level gateway** — the visitor hits Cloudflare or another CDN first, then the gateway, then the individual sites; with no CDN in front, it simply stands at the front on its own.
+Pangolin is a reverse-proxy gateway: it terminates HTTP/HTTPS and distributes the requests by hostname to your sites. Both placements share the same crawler identification, the same rate limiting and the same records.
 
 ```
-Visitor → Cloudflare / any CDN → Pangolin → site A / site B / site C
+First-level gateway:  visitor → Pangolin (stops CC) → site A / site B / site C
+Second-level gateway: visitor → Cloudflare / any CDN (absorbs DDoS) → Pangolin (stops CC) → site A / site B / site C
 ```
 
-It is not another proxy that only forwards requests: before forwarding, it recognises the crawler, does the rate-limit arithmetic and notes where the referral came from. Of the three record channels, the crawler log and the referral log rotate daily at UTC into JSONL files that sit on your own disk.
+It is not another proxy that only forwards requests: before forwarding, it recognises the crawler, does the rate-limit arithmetic and notes where the referral came from. It has four record channels, each answering a different question, so each is stored and read on its own:
 
-## The four capabilities
+| Channel | What it answers | Where it lands | Admin UI |
+| --- | --- | --- | --- |
+| Access log | What is hitting the gateway right now | In-memory ring buffer, lost on restart | `/logs` |
+| Crawler log | Which crawlers fetched what, and with which User-Agent | `bot-YYYY-MM-DD.jsonl`, rotated per UTC day | `/logs/bots` |
+| Referral log | Which external sites sent the traffic, and how much | `referer-YYYY-MM-DD.jsonl`, rotated per UTC day | `/logs/referers` |
+| Tunnel log | What happened on the tunnel side: what was relayed, and where it failed | In-memory ring buffer, lost on restart | `/logs/tun` |
 
-### Crawler log: who came, and which page they read
+## What the gateway does for you
 
-**The pain:** Google Search Console and Baidu's Search Resource Platform each lag by a day or two, and each only sees its own engine; Cloudflare gives no per-request crawler log.
+Below are ten things a plain reverse proxy does not do and an operator actually needs. Each one states **what it does**, **where you see it in the admin UI** and **which design document carries the detail**.
 
-**The answer:** the gateway does its own **log file analysis** — every line lands in a `bot-YYYY-MM-DD.jsonl` file, the `/logs/bots` page of the admin UI pushes it in **real-time**, and each row carries the host, the path, the status code, the User-Agent and the name of the crawler that matched. Only crawlers that pass the identity check reach that log.
+### Knowing who is coming
+
+#### 1. Crawler double verification and per-site exemption
+
+The crawler marker in the User-Agent has to match byte for byte (case-sensitive, on word boundaries) **and** the client IP has to belong to that crawler's address space — the vendor's published ranges, or a reverse-DNS name that matches the crawler's domain list; only when both hold is the crawler verified. A request that satisfies the User-Agent alone is forged and is treated as an ordinary visitor — it still counts against the rate limit and still lands in the access log. Verified crawlers are exempt from a site's rate limit by default, and the "crawlers to count against the limit" list on the site edit page can name a registry id to put one back under the limit.
+
+- Admin UI: the crawler list on the site edit page; the verification panel on `/logs/bots`
+- Design document: [docs/design/knownbots.md](./docs/design/knownbots.md)
+
+#### 2. The crawler log
+
+Only verified crawlers are logged — the gateway does its own **crawler log analysis**. Every line lands in a `bot-YYYY-MM-DD.jsonl` file under `log.bot.dir`, rotated per UTC day, and carries `timestamp` / `host` / `method` / `path` / `status` / `duration_ms` / `backend` / `client_ip` / `bot_name` / `bot_vendor` / `bot_category` / `ua`; a request that carried a `Referer` header adds a `referer` field.
+
+- Admin UI: `/logs/bots` (live SSE push + summary + crawler ranking + verification panel), `/logs/bots/history`, `/logs/bots/stats`
+- Design document: [docs/design/bot-log.md](./docs/design/bot-log.md)
 
 ![The admin UI's /logs/bots page: hits, URLs and the last status code per crawler](./docs/images/bots-log-admin.png)
 
-### Protection can be brutal, but it never misfires on a verified bot
+#### 3. The gateway headers
 
-**The pain:** you want a rate limit against CC attacks, but you are afraid of blocking the real spiders and losing your rankings.
+The gateway adds four headers of its own to the backend request: `P-Known-Bot` (the registry id of the verified crawler, an empty string when the visitor is not a crawler), `P-Client-Ip`, `P-Client-Country` and `P-Client-Region`. The values are always there (possibly empty), a client-supplied header of the same name is stripped unconditionally, so the backend always sees the value the gateway wrote. Turn the master switch off on `/settings` and the four headers are no longer sent — their names are still stripped.
 
-**The answer:** a crawler has to pass a double check — the marker in the User-Agent matches a known crawler byte for byte **and** the client IP sits inside the address range the vendor publishes; both have to hold. A forged User-Agent alone is treated as an ordinary visitor and still counts against the limit. A **verified bot** does not count against the site's **rate limit** by default, and you can name a specific crawler to put it back under the limit without letting forged traffic through.
+- Admin UI: the master switch on `/settings`
+- Design document: [docs/design/gateway-headers.md](./docs/design/gateway-headers.md)
 
-### Referral attribution: the traffic your external links bring, held by you
+### Keeping the floods out
 
-**The pain:** you want to know which external links send you traffic, but the backend only ever sees the `Referer` header — and crawlers and plain API clients never execute JavaScript.
+#### 4. Per-site rate limiting
 
-**The answer:** the gateway collects **referral** attribution server-side, so crawlers and API clients count too, with no JS beacon involved; the result is grouped per site and written as `referer-YYYY-MM-DD.jsonl`, a file you own — `jq` and DuckDB read it directly.
+Two dimensions that are independent of each other: the number of requests per window (`req_limit` / `req_window_secs`) and the number of distinct pages per window (`page_limit` / `page_window_secs`, where a "page" is the path plus the query string) — exceeding either one is over the limit. Counting is by client IP, and static assets count in neither dimension. The IP allow and block rules match a single address or a CIDR, can be global or scoped to one site, longest prefix first, and on equal length an allow rule beats a block rule. Over the limit is `429` with a `Retry-After`; a blacklist hit is `403`; each site can carry its own HTML body; and the IP reputation judgement can escalate a `429` into a `403` — verified crawlers are never escalated.
 
-### Several sites on one machine, certificates issued for you
+**Whether the limit counts the real visitor or the peer is a matter of the provider.** Set the site's provider (or the global default) to one of the front CDNs / load balancers in the registry (`cloudflare`, `custom_lb` and the rest — the values are in [docs/design/provider.md](./docs/design/provider.md)) and the gateway reads the **real visitor IP** that CDN sends, so the CDN nodes never enter the rate-limit list. The default, `direct`, counts the TCP peer address instead — sit behind a CDN without changing the provider and you are rate-limiting the CDN's nodes.
 
-**The pain:** one server runs several sites, the CDN can only point at one IP, and a leaked origin IP lets anybody bypass the CDN and hit the origin.
+- Admin UI: `/ratelimit` (the table of the most-rejected clients: country, region, status, count and first rejection time; the live list of banned clients)
+- Design document: [docs/design/rate-limit.md](./docs/design/rate-limit.md)
 
-**The answer:** the traffic is distributed to the sites on that machine by hostname, and the **certificate** for each domain is issued and renewed by the gateway (one switch per domain); the **origin guard** keeps a per-site allowlist (the ranges you entered by hand, unioned with the ranges the site's front CDN publishes) and answers `403` to any request whose TCP peer address is not on it.
+#### 5. The origin guard
+
+Every site has an allowlist: the ranges you entered by hand, unioned with the ranges the site's front CDN publishes. The check runs against the **TCP peer** address, never against the visitor IP — that one comes from a header a client can forge, the peer address cannot. An empty allowlist lets everything through (fail-open) and logs a warning; a request that is not on the list gets a `403`, never reaches the backend and never enters the access log.
+
+- Admin UI: `/settings` (the master switch and the running count of rejections), the tri-state selector on the site edit page (inherit / off / on) and the field for the manual ranges
+- Design document: [docs/design/provider.md](./docs/design/provider.md)
+
+### Seeing who hit what, and where it came from
+
+#### 6. The live access log, the traffic panel and the tunnel log
+
+`/logs` is an in-memory ring buffer pushed over SSE; `/traffic` gives the RPS, the request count since startup, the outbound and inbound bytes, the error rate, the p50 / p95 / p99 latency and the number of requests in flight, the request and byte counts of the direct, tunnel and static-file paths, the TLS / streaming / WebSocket / unknown-host counters, the 2xx–5xx spread, and the tables by Host and by Path; `/logs/tun` records what the tunnels relayed and at which step they failed. All three live in memory only and are lost on restart.
+
+- Admin UI: `/logs`, `/traffic`, `/logs/tun`
+- Design document: [docs/design/access-log.md](./docs/design/access-log.md), [docs/design/traffic.md](./docs/design/traffic.md), [docs/design/tun-log.md](./docs/design/tun-log.md)
+
+#### 7. Referral attribution
+
+Only top-level document navigations are counted: the request has to carry `Sec-Fetch-Dest: document`, and without that header the gateway looks at whether `Accept` contains `text/html`. A navigation inside the same site is internal traffic and is not recorded. The log lands under `log.referer.dir` in files named `referer-YYYY-MM-DD.jsonl`, rotated per UTC day, and each line records the source URL with the query string, the fragment and the userinfo stripped. Crawlers and plain API clients count too — no JS beacon involved.
+
+- Admin UI: `/logs/referers` (live + summary + top 10 sources), `/logs/referers/history`, `/logs/referers/stats`
+- Design document: [docs/design/referer-log.md](./docs/design/referer-log.md)
+
+### Getting it delivered
+
+#### 8. Automatic certificate issuance
+
+Every domain has its own `auto_issue` switch, and every domain picks its own challenge method: automatic (`dns-01` when a DNS provider is configured, `http-01` otherwise), `http-01`, `dns-01` or `dns-persist-01`; a wildcard domain cannot use `http-01`. The certificate files land under `acme.cert_dir` — the ECDSA one is named `{domain}`, the RSA one `{domain}+rsa`, both mode 0600 — and issuance happens on the gateway only.
+
+- Admin UI: `/certs` (the state and the failure reason, manual upload, retry)
+- Design document: [docs/design/cert-link.md](./docs/design/cert-link.md)
+
+#### 9. The self-hosted tunnel
+
+Bytes are spliced: the gateway writes `CONNECT <host>:<port>`, the tun answers `OK` or `ERR <reason>`, and from then on the bytes go through unchanged. Two transports: QUIC is the primary one, WebSocket / TCP is the fallback. With `transport: auto` the tun tries QUIC first, falls back to WebSocket / TCP when the handshake times out after 5 seconds, and does not probe QUIC again for 10 minutes. QUIC uses the gateway's self-signed certificate and a trust-on-first-use handshake, and the fingerprint is kept in a pin file on the tun side, named after the gateway — one file per gateway. Authentication is `(name, token)`: the handshake compares a SHA-256 digest of the token, a row that does not match gets `401` and a disabled one gets `403`. One tun process can hold several gateways at once (the `gateways` list in `tun.yml`), and a node's identity is the pair `(server, name)`.
+
+- Admin UI: `/tun` (the tunnel nodes and their `(name, token)` rows)
+- Design document: [docs/design/tunnel.md](./docs/design/tunnel.md)
+
+#### 10. The edge cache
+
+On by default: a 64 MB memory tier in front of a 1 GB disk tier; only static-asset extensions are stored; the hotness threshold is the second request, so that is when an object is stored (`min_uses` = 2, with a hotness half-life of one hour); the default TTL is one hour; the limit per object is 10 MB, and the memory tier accepts at most 1 MB per object.
+
+- Admin UI: the cache card on the home page + `/cache/clear` to empty it (POST)
+- Design document: [docs/design/cache.md](./docs/design/cache.md)
+
+## Connecting to the dashboard (optional)
+
+The dashboard is the central product that manages a fleet of gateways, and it is **optional**. The node dials out and subscribes to it (the Dashboard card on `/settings` takes the dashboard address and the node key) — **it opens no management port**; in cluster mode the dashboard decides the certificate issuance for the fleet and shares the certificates between the nodes. Once a dashboard is connected, the configuration and the certificate state are synchronised to it — the one exception to "your data never leaves your infrastructure".
+
+- Design document: [docs/design/dashboard-channel.md](./docs/design/dashboard-channel.md), [docs/design/cert-central.md](./docs/design/cert-central.md)
 
 ## Running in 30 seconds
 
-**Preferred: the one-line installer**
+### The one-line installer
 
 Each run installs exactly one component: `ngx` is the gateway and `tun` is the tunnel node. They normally run on separate servers.
 
@@ -65,19 +137,13 @@ curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install
 curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
-Installing `ngx` gives you:
+The installer detects the platform and the component, downloads the archive, verifies it against `SHA256SUMS.txt`, creates the `pangolin` system user and installs the selected component. For `ngx` it also rewrites `addr.http` / `addr.https` to `0.0.0.0:80` / `0.0.0.0:443`, changes the admin password, the ACME address and the log level, and starts the systemd service `pangolin-ngx`; for `tun` it leaves the service stopped until you finish `tun.yml`. **A failed checksum writes nothing**, so you can safely retry the command.
 
-- binaries and configuration in `/usr/local/pangolin` (`ngx.yml` is mode `0600`);
-- on Linux, `pangolin-ngx` is registered and started as a systemd service on ports `80` / `443`;
-- the admin UI at `http://<host>:9081/`, with the default user `admin` and the default password `pangolin`.
+After installing `ngx`: the program lives in `/usr/local/pangolin`, `ngx.yml` is mode `0600`, and the admin UI is at `http://<host>:9081/` with the default user `admin` and the default password `pangolin`. After installing `tun`: the install directory holds `pangolin-tun` and `tun.yml` and nothing else — create the `(name, token)` row on the gateway's Tunnels page, replace the `token` of that entry in the `gateways` list in `tun.yml` with a real one, then run `sudo systemctl enable --now pangolin-tun`.
 
-Installing `tun` only creates `pangolin-tun` and `tun.yml`, and does not start the service. Create a `(name, token)` row on the gateway's Tunnels page, edit `tun.yml`, then run `sudo systemctl enable --now pangolin-tun`.
+**Change these after installing the gateway:** the default password `pangolin` is public, and the admin UI listens on `0.0.0.0:9081`, reachable from every interface. See the full checklist in [getting started](./docs/getting-started.en-US.md).
 
-The installer detects the platform and component, downloads the matching archive, verifies it against `SHA256SUMS.txt`, creates the `pangolin` system user and installs the selected component. For `ngx` it also rewrites the production settings (ports, admin password, ACME address and log level) and starts the service; for `tun` it leaves the service stopped until you finish configuring it. **A failed checksum writes nothing**, so you can safely retry the command.
-
-**Change these after installing the gateway:** the default password `pangolin` is public, and the admin UI listens on `0.0.0.0:9081` (reachable from any interface). See the full checklist in [getting started](./docs/getting-started.en-US.md).
-
-**Next: RPM repository install (RHEL / Rocky / Alma)**
+### The RPM repository (RHEL / Rocky / Alma)
 
 The project hosts and signs its own repository, so future upgrades follow `dnf upgrade`. Add the repository first:
 
@@ -118,17 +184,19 @@ sudo apt install pangolin-ngx
 sudo apt install pangolin-tun
 ```
 
-`pangolin-tun` is likewise neither enabled nor started automatically. Create the `(name, token)` row on the gateway's Tunnels page, then edit `/etc/pangolin/tun.yml`: point `server` at the gateway's `tunnel.addr` (port `9001` by default) and use the same `token` and node `name`. Then run:
+The tunnel-node package is likewise neither enabled nor started automatically. Create the `(name, token)` row on the gateway's Tunnels page, then edit the `gateways` list in `/etc/pangolin/tun.yml` (one entry per gateway): point `server` at the gateway's `tunnel.addr` (port `9001` by default), and put the same `token` and the node `name` in. Then run:
 
 ```bash
 sudo systemctl enable --now pangolin-tun
 ```
 
-Also open both TCP (WebSocket fallback) and UDP (QUIC) on that port at the gateway. See the full procedure in [installing with the package manager](./docs/packaging.en-US.md).
+Also open both TCP (the WebSocket fallback) and UDP (QUIC) on that port at the gateway's firewall.
 
-**Then: Docker images** (when you would rather not install packages on the host)
+**The packaged admin UI's default user and password are both `admin`, and it listens on `0.0.0.0:9081`** — change both before you go live. See the full procedure in [installing with the package manager](./docs/packaging.en-US.md).
 
-The images support multiple architectures (`linux/amd64` / `linux/arm64`) and contain the same binaries and configuration as the deb package:
+### The container images
+
+For when you would rather not install packages on the host. The images support multiple architectures (`linux/amd64` / `linux/arm64`) and contain the same binaries and configuration as the deb package:
 
 ```bash
 # gateway
@@ -138,14 +206,14 @@ docker pull ghcr.io/cnlangzi/pangolin-ngx:latest
 docker pull ghcr.io/cnlangzi/pangolin-tun:latest
 ```
 
-To pin a version, replace `latest` with the matching release tag (for example `v0.0.4`). The volumes, port mappings and `tun.yml` setup are documented in [getting started](./docs/getting-started.en-US.md).
+To pin a version, replace `latest` with the matching release tag (for example `v0.4.0`). The volumes, the port mappings and the `tun.yml` setup are documented in [getting started](./docs/getting-started.en-US.md).
 
-**Fallback: manual archive install** (for pinned versions, offline hosts or Windows `.zip`)
+### The manual archive
 
-The example below uses `v0.0.4`; substitute the version you want:
+For pinned versions, offline hosts or Windows `.zip`. The example below uses `v0.4.0`; substitute the version you want:
 
 ```bash
-VERSION=v0.0.4
+VERSION=v0.4.0
 curl -fsSLO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
 curl -fsSLO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
 sha256sum --ignore-missing -c SHA256SUMS.txt
@@ -158,31 +226,24 @@ To start the gateway:
 cd /usr/local/pangolin && ./pangolin-ngx
 ```
 
-The admin UI is at `http://127.0.0.1:9081/` (the default user and password are both `admin`). The archive also contains `pangolin-tun` and `tun.yml`; after creating the `(name, token)` row and editing the configuration, start the tunnel node with `./pangolin-tun --config ./tun.yml`.
+The admin UI is at `http://<host>:9081/` (the default user and password are both `admin`). The archive also contains `pangolin-tun` and `tun.yml`; after creating the `(name, token)` row and editing the configuration, start the tunnel node with `./pangolin-tun --config ./tun.yml`.
 
-The `ngx.yml` in the archive holds **development defaults**, so the ports, admin password and paths must be changed before production; replace the token in `tun.yml` with a real one as well. See [getting started](./docs/getting-started.en-US.md) for the full procedure and go-live checklist.
+The `ngx.yml` in the archive holds **development defaults**, so the ports, the admin password and the paths must be changed before production; replace the token in `tun.yml` with a real one as well. See [getting started](./docs/getting-started.en-US.md) for the full procedure and the go-live checklist.
 
 ## How it differs from nginx and Cloudflare
 
 | Capability | nginx | Cloudflare | Pangolin |
 | --- | --- | --- | --- |
 | **Crawler log detail** | None (you parse the logs yourself) | The free tier only gives you aggregates | Written per request, visible in the admin UI in real-time |
-| **Rate limiting that never misfires on a verified bot** | No crawler identification | "Verified Bot" is only a rule field; WAFs blocking crawlers is a common accident | User-Agent plus the vendor's published ranges; a crawler that passes does not count against the limit |
+| **Rate limiting that never misfires on a verified bot** | No crawler identification | "Verified Bot" is only a rule field; WAFs blocking crawlers is a common accident | With the provider set to a front CDN (`cloudflare`, `custom_lb` and the rest) it counts by the real visitor IP (the default `direct` counts the TCP peer), so the CDN nodes never take the blame; User-Agent plus the vendor's published ranges, and a crawler that passes does not count against the limit |
 | **Server-side referral attribution** | None (the `Referer` header is only passed through) | It has one (the `Referer` dimension of Web Analytics), but it rides on a JS beacon | Collected at the gateway — crawlers and API clients count the same |
+| **Self-hosted tunnel** | No built-in tunnel (ngx stream and third-party modules aside) | There is one, and it is free — Cloudflare Tunnel has been free for everyone since 2021 | Ships its own tunnel: QUIC as the primary channel with a WebSocket / TCP fallback, a byte splice, and QUIC pinned by a trust-on-first-use fingerprint |
 
 The full citation matrix (every row points at the competitor's own documentation and carries the date it was last checked) is in [comparison.en-US.md](./docs/comparison.en-US.md).
 
-## Current limitations
-
-- The `cache` configuration section is parsed, but the gateway implements no response cache at all — do not expect anything from it.
-- There is no Prometheus endpoint; the metrics are only visible in the admin UI.
-- The SQLite database path is fixed to `pangolin.db` in the working directory and cannot be configured.
-- The release pipeline builds `linux/amd64` only; the other architectures have to be compiled from source.
-- The intranet tunnel (`pangolin-tun`) is a development aid, not the headline feature — its WebSocket/TCP fallback is unencrypted (the bearer token crosses the network in the clear), and a `file://` backend cannot be reached through it (`501`).
-
 ## Documentation
 
-Every document is listed in [`docs/README.md`](./docs/README.md). The thirteen tables of the database are described field by field in [the schema](./docs/schema.md), and the migration mechanism and version history are in [database migrations](./docs/migrations.md).
+Every document is listed in [`docs/README.md`](./docs/README.md). The fourteen tables of the database are described field by field in [the schema](./docs/schema.md), and the migration mechanism and version history are in [database migrations](./docs/migrations.md).
 
 ## Development
 
