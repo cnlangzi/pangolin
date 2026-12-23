@@ -26,7 +26,7 @@ It is not another proxy that only forwards requests: before forwarding, it recog
 
 | Channel | What it answers | Where it lands | Admin UI |
 | --- | --- | --- | --- |
-| Access log | What is hitting the gateway right now | In-memory ring buffer, lost on restart | `/logs` |
+| Access log | What is hitting the gateway right now; who was hitting it yesterday | `access-YYYY-MM-DD.jsonl`, rotated per UTC day | `/logs` |
 | Crawler log | Which crawlers fetched what, and with which User-Agent | `bot-YYYY-MM-DD.jsonl`, rotated per UTC day | `/logs/bots` |
 | Referral log | Which external sites sent the traffic, and how much | `referer-YYYY-MM-DD.jsonl`, rotated per UTC day | `/logs/referers` |
 | Tunnel log | What happened on the tunnel side: what was relayed, and where it failed | In-memory ring buffer, lost on restart | `/logs/tun` |
@@ -84,7 +84,7 @@ Every site has an allowlist: the ranges you entered by hand, unioned with the ra
 
 #### 6. The live access log, the traffic panel and the tunnel log
 
-`/logs` is an in-memory ring buffer pushed over SSE; `/traffic` gives the RPS, the request count since startup, the outbound and inbound bytes, the error rate, the p50 / p95 / p99 latency and the number of requests in flight, the request and byte counts of the direct, tunnel and static-file paths, the TLS / streaming / WebSocket / unknown-host counters, the 2xx–5xx spread, and the tables by Host and by Path; `/logs/tun` records what the tunnels relayed and at which step they failed. All three live in memory only and are lost on restart.
+`/logs` is an in-memory ring buffer pushed over SSE, and every proxied request also leaves one JSONL line in `access-YYYY-MM-DD.jsonl`; `/traffic` gives the RPS, the request count since startup, the outbound and inbound bytes, the error rate, the p50 / p95 / p99 latency and the number of requests in flight, the request and byte counts of the direct, tunnel and static-file paths, the TLS / streaming / WebSocket / unknown-host counters, the 2xx–5xx spread, and the tables by Host and by Path; `/logs/tun` records what the tunnels relayed and at which step they failed. The traffic panel and the tunnel log live in memory only and are lost on restart; the access log also survives it on disk.
 
 - Admin UI: `/logs`, `/traffic`, `/logs/tun`
 - Design document: [docs/design/access-log.md](./docs/design/access-log.md), [docs/design/traffic.md](./docs/design/traffic.md), [docs/design/tun-log.md](./docs/design/tun-log.md)

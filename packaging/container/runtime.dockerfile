@@ -81,6 +81,7 @@ RUN chmod 0755 /usr/bin/pangolin-ngx \
  && mkdir -p /var/lib/pangolin \
               /var/log/pangolin/bots \
               /var/log/pangolin/referers \
+              /var/log/pangolin/access \
               /var/cache/pangolin/bots \
               /var/cache/pangolin/cache
 

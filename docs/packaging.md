@@ -132,6 +132,7 @@ uid                      Pangolin Archive Key <noreply@github.com>
 | `/var/lib/pangolin/` | 0750 pangolin:pangolin | `pangolin.db`（SQLite）、`certs/`（ACME 证书） |
 | `/var/log/pangolin/bots/` | 0750 pangolin:pangolin | 爬虫日志 JSONL |
 | `/var/log/pangolin/referers/` | 0750 pangolin:pangolin | 引荐日志 JSONL |
+| `/var/log/pangolin/access/` | 0750 pangolin:pangolin | 访问日志 JSONL |
 | `/var/cache/pangolin/bots/` | 0750 pangolin:pangolin | knownbots 的地址列表缓存 |
 | `/var/cache/pangolin/cache/` | 0750 pangolin:pangolin | 边缘缓存的磁盘层（静态资源缓存，见 [design/cache.md](design/cache.md)） |
 | `/etc/tmpfiles.d/pangolin.conf` | 0644 root:root | 30 天保留期，清理旧 JSONL |

@@ -475,6 +475,45 @@ fn log_access_log_keys_parse_and_default() {
 }
 
 #[test]
+fn log_access_log_dir_parses_and_defaults() {
+    // The access log's JSONL directory (issue #385). The default is
+    // a relative path, like the bot log's and the referer log's.
+    figment::Jail::expect_with(|jail| {
+        jail.clear_env();
+        let c = Config::from_str("").unwrap();
+        assert_eq!(c.log.access_log_dir, PathBuf::from("./logs/access"));
+        Ok(())
+    });
+
+    figment::Jail::expect_with(|jail| {
+        jail.clear_env();
+        let s = r#"
+                log:
+                  access_log_dir: /var/log/pangolin/access
+            "#;
+        let c = Config::from_str(s).unwrap();
+        assert_eq!(
+            c.log.access_log_dir,
+            PathBuf::from("/var/log/pangolin/access")
+        );
+        Ok(())
+    });
+}
+
+#[test]
+fn log_access_log_dir_can_be_overridden_by_env() {
+    // `NGX_LOG__ACCESS_LOG_DIR` follows the `NGX_<SECTION>__<KEY>`
+    // convention the other log keys use.
+    figment::Jail::expect_with(|jail| {
+        jail.clear_env();
+        jail.set_env("NGX_LOG__ACCESS_LOG_DIR", "/srv/access");
+        let c = Config::from_str("").unwrap();
+        assert_eq!(c.log.access_log_dir, PathBuf::from("/srv/access"));
+        Ok(())
+    });
+}
+
+#[test]
 fn parse_addr_overrides() {
     // Operators can override just one of the two addresses.
     // Wrap in `figment::Jail` so that an ambient `NGX_*` from the

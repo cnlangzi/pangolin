@@ -26,7 +26,7 @@ Pangolin 是一个反向代理网关：终结 HTTP/HTTPS，按域名把请求分
 
 | 通道 | 回答什么问题 | 落在哪里 | 管理界面 |
 | --- | --- | --- | --- |
-| 访问日志 | 现在有什么正在打网关 | 内存环形缓冲，重启即失 | `/logs` |
+| 访问日志 | 现在有什么正在打网关；昨天谁在打 | `access-YYYY-MM-DD.jsonl`，按 UTC 日轮转 | `/logs` |
 | 爬虫日志 | 哪些爬虫抓了什么、用的什么 User-Agent | `bot-YYYY-MM-DD.jsonl`，按 UTC 日轮转 | `/logs/bots` |
 | 引荐日志 | 哪些外部站点引来了流量、带来多少 | `referer-YYYY-MM-DD.jsonl`，按 UTC 日轮转 | `/logs/referers` |
 | 隧道日志 | 隧道这一侧发生了什么：转发了什么、在哪一步失败 | 内存环形缓冲，重启即失 | `/logs/tun` |
@@ -84,7 +84,7 @@ User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配
 
 #### 6. 实时访问日志、流量面板与隧道日志
 
-`/logs` 是内存环形缓冲 + SSE 实时推送；`/traffic` 给出 RPS、启动以来请求数、出站 / 入站字节数、错误率、p50 / p95 / p99 延迟、在途请求数，直连 / 隧道 / 静态文件各自的请求数与字节数，TLS / 流式 / WebSocket / 未知 Host 计数，2xx–5xx 分布，以及按 Host 和按 Path 的表；`/logs/tun` 记录隧道转发了什么、在哪一步失败。三者都只在内存里，重启即失。
+`/logs` 是内存环形缓冲 + SSE 实时推送，每个被代理的请求另外会在 `access-YYYY-MM-DD.jsonl` 里留一行；`/traffic` 给出 RPS、启动以来请求数、出站 / 入站字节数、错误率、p50 / p95 / p99 延迟、在途请求数，直连 / 隧道 / 静态文件各自的请求数与字节数，TLS / 流式 / WebSocket / 未知 Host 计数，2xx–5xx 分布，以及按 Host 和按 Path 的表；`/logs/tun` 记录隧道转发了什么、在哪一步失败。流量面板和隧道日志只在内存里，重启即失；访问日志另外还落盘，重启后仍在。
 
 - 管理界面：`/logs`、`/traffic`、`/logs/tun`
 - 设计文档：[docs/design/access-log.md](./docs/design/access-log.md)、[docs/design/traffic.md](./docs/design/traffic.md)、[docs/design/tun-log.md](./docs/design/tun-log.md)

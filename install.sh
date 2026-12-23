@@ -594,10 +594,10 @@ if [ "$want_ngx" -eq 1 ]; then
     fi
     install_config "$stage_dir/ngx.yml" "$install_dir/ngx.yml"
     # The relative paths in the shipped configuration (./certs,
-    # ./logs/bots, ./logs/referers) resolve against the unit's working
-    # directory, so the directories have to exist before the gateway
-    # starts.
-    mkdir -p "$install_dir/certs" "$install_dir/logs/bots" "$install_dir/logs/referers"
+    # ./logs/bots, ./logs/referers, ./logs/access) resolve against the
+    # unit's working directory, so the directories have to exist before
+    # the gateway starts.
+    mkdir -p "$install_dir/certs" "$install_dir/logs/bots" "$install_dir/logs/referers" "$install_dir/logs/access"
 else
     install_config "$stage_dir/tun.yml" "$install_dir/tun.yml"
 fi

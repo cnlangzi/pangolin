@@ -74,22 +74,22 @@ const BOT_TOP_N: usize = 10;
 
 /// Build the `/logs` HTML page.
 ///
-/// The page has no server-side state — the live entries are
-/// streamed in by the browser over `/api/logs/stream` once the
-/// page loads — so the template only needs the standard
-/// `csrf_token` + `active_nav` slots.
+/// The live entries are streamed in by the browser over
+/// `/api/logs/stream` once the page loads — the page itself carries
+/// no log rows. It does carry the JSONL writer's health (issue
+/// #385): the panel is the only place that can tell "no traffic
+/// today" apart from "the writer is dead".
 pub async fn render(app: &Arc<App>, csrf: &str, lang: Lang) -> http::Result<Response<Full<Bytes>>> {
-    // `app` is currently unused on the page itself; it is still
-    // threaded through for symmetry with the other page handlers
-    // and so a future iteration can pre-populate recent entries
-    // server-side as a fallback (e.g. for clients that block
-    // EventSource).
-    let _ = app;
+    // The writer's health is read from the supervisor's state — the
+    // panel has to be able to say "the JSONL writer is dead", which
+    // nothing else on the page can (issue #385).
+    let writer = app.access_writer_health();
 
     let tmpl = LogsTemplate {
         csrf_token: csrf.to_string(),
         active_nav: "logs",
         lang,
+        writer,
     };
     let html = match tmpl.render() {
         Ok(s) => s,

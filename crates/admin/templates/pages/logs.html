@@ -28,6 +28,11 @@
     </div>
   </div>
 
+  {# ── JSONL writer status (server-rendered) ────────────────────────── #}
+  {# The shared panel: every log page shows the writer's state the   #}
+  {# same way, from the same catalog keys.                           #}
+  {% include "components/_writer_status.html" %}
+
   {# Live access log table — populated client-side by the #}
   {# EventSource consumer below. Server-rendered empty so a #}
   {# browser without JS still gets a sane skeleton.          #}

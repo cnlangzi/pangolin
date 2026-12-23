@@ -13,6 +13,7 @@ use rusqlite::Connection;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 
+use crate::access_log::AccessLogWriter;
 use crate::bot::{BotIdentity, verify_bot};
 use crate::bot_log::{BotLogBuffer, BotLogEntry, BotLogWriter};
 use crate::bot_stats::BotStats;
@@ -482,6 +483,34 @@ pub struct App {
     /// broadcasts. Sized by `config.log.access_log_recent`
     /// (default 100).
     pub access_log_recent: Arc<AccessLogBuffer>,
+    /// Background JSONL writer for the access log (issue #385).
+    ///
+    /// The access log is **always on** — every proxied request leaves
+    /// one line in `access-YYYY-MM-DD.jsonl` under
+    /// `config.log.access_log_dir`, and the file is rotated at UTC
+    /// midnight.
+    ///
+    /// The writer *exists* in this struct from `App::new` time, but
+    /// the task that drains its queue is **not** spawned by `App::new`
+    /// itself — `App::new` is called from synchronous `main()` before
+    /// any tokio runtime exists, so `Handle::try_current()` would
+    /// always fail there. Callers must invoke
+    /// [`App::start_access_writer`] exactly once after entering a tokio
+    /// runtime (production: inside `block_on_host` in `main.rs`).
+    pub access_writer: Option<Arc<AccessLogWriter>>,
+    /// `JoinHandle` for the background access-writer task. Populated
+    /// by [`App::start_access_writer`], consumed by
+    /// [`App::shutdown_access_writer`].
+    ///
+    /// The handle is the **supervisor**'s, not the writer's: the
+    /// supervisor owns the writer task and restarts it when it
+    /// panics. See [`Self::access_writer_state`].
+    access_writer_task: parking_lot::Mutex<Option<JoinHandle<()>>>,
+    /// The supervisor state of the access-log writer.
+    ///
+    /// Always present, like the bot writer's: the access log is
+    /// always on, so there is always a writer to supervise.
+    access_writer_state: Arc<SupervisedTask>,
     /// Bot log side-channel (searchenginebots).
     ///
     /// [`App::push_access_log`] runs knownbots verification on the
@@ -836,6 +865,26 @@ impl App {
         let access_log_recent_capacity = config.log.access_log_recent;
         let access_log_tx = LogBroadcast::new(config.log.access_log_capacity);
 
+        // Access log JSONL writer (issue #385).
+        //
+        // The access log is **always on**: every proxied request
+        // leaves one line in `access-YYYY-MM-DD.jsonl`, so the
+        // operator can answer "who was hitting the gateway
+        // yesterday" after the fact.
+        //
+        // The writer *object* is built here, but the task that
+        // drains its queue is NOT spawned here — `App::new` runs
+        // from synchronous `main()` before any tokio runtime
+        // exists. Callers must invoke [`App::start_access_writer`]
+        // exactly once after entering a tokio runtime (production:
+        // inside `block_on_host` in `main.rs`).
+        let access_writer = Some(AccessLogWriter::new(config.log.access_log_dir.clone()));
+        // The supervisor state is built next to the writer it
+        // supervises: the writer task is spawned later, from inside
+        // a tokio runtime, but the state the admin panel reads is
+        // available from the start.
+        let access_writer_state = SupervisedTask::new();
+
         // Bot log side-channel (searchenginebots stage-1).
         //
         // The bot log and the knownbots verifier are **always on**
@@ -943,6 +992,9 @@ impl App {
             cache_admin: parking_lot::RwLock::new(None),
             access_log_tx,
             access_log_recent: Arc::new(AccessLogBuffer::new(access_log_recent_capacity)),
+            access_writer,
+            access_writer_task: parking_lot::Mutex::new(None),
+            access_writer_state,
             bot_log_tx,
             bot_log_recent,
             bot_stats,
@@ -1537,6 +1589,13 @@ impl App {
     /// `bot` is `None` when the request did not come from a verified
     /// crawler — the bot sinks stay untouched then, exactly as they
     /// did when the verification failed here.
+    ///
+    /// ## Three sinks, one entry
+    ///
+    /// The entry is fanned out to the ring buffer, the live channel
+    /// and the JSONL writer (issue #385) **before** the bot branch
+    /// runs: the bot branch returns early for every request that is
+    /// not a verified crawler, and most traffic is not a crawler.
     pub fn push_access_log_verified(&self, entry: Arc<AccessLogEntry>, bot: Option<BotIdentity>) {
         // 1) ring buffer (sync, fast path). Even if the broadcast
         //    later drops the entry, the ring buffer always keeps
@@ -1552,7 +1611,26 @@ impl App {
         //    without taking the channel's lock.
         let _ = self.access_log_tx.send(entry.clone());
 
-        // 3) Bot side-channel. The writer is always present (the bot
+        // 3) The JSONL writer (issue #385). Every entry that enters
+        //    the access log leaves one line in
+        //    `access-YYYY-MM-DD.jsonl`.
+        //
+        //    The enqueue has to happen **before** the bot branch
+        //    below: that branch returns early for every request
+        //    that is not a verified crawler, and the overwhelming
+        //    majority of the traffic is not a crawler. Placing the
+        //    enqueue after it would leave the file empty for
+        //    everything but the bots.
+        //
+        //    The call is synchronous and never awaits — a mutex push
+        //    and a `Notify` poke. The disk write happens in the
+        //    background writer task, so a slow disk costs the log a
+        //    few rows and never a request its latency.
+        if let Some(writer) = self.access_writer.as_ref() {
+            writer.enqueue(entry.clone());
+        }
+
+        // 4) Bot side-channel. The writer is always present (the bot
         //    log is always on — issue #117), but the `Option` stays
         //    so a caller that wants to run without the side-channel
         //    can build an `App` without one.
@@ -1617,7 +1695,7 @@ impl App {
     ///
     /// It is a **separate** method rather than a branch inside
     /// [`App::push_access_log`]: the bot branch of that method
-    /// returns early in five places, so a referer branch placed
+    /// returns early in three places, so a referer branch placed
     /// after it would never fire. It also keeps the *classification*
     /// out of [`AccessLogEntry`]: the entry carries the raw
     /// `Referer` header (issue #228), this method carries the parsed
@@ -1989,6 +2067,115 @@ impl App {
         let available = self.bot_writer.is_some();
         let dropped = self.bot_writer.as_ref().map_or(0, |w| w.dropped_total());
         Self::writer_health(available, dropped, &self.bot_writer_state)
+    }
+
+    /// Spawn the background access-log writer task. Must be called
+    /// **once**, from inside a tokio runtime context, after
+    /// [`App::new`].
+    ///
+    /// Returns `true` if the task was spawned, `false` if any of:
+    ///   - no tokio runtime is in scope (e.g. unit tests without
+    ///     `#[tokio::test]`)
+    ///   - `start_access_writer` was already called once (idempotent
+    ///     guard — second call is a no-op)
+    ///   - the `App` was built without an access writer
+    ///
+    /// Without the task the ring buffer and the SSE stream keep
+    /// working — only the JSONL file stops growing.
+    pub fn start_access_writer(&self) -> bool {
+        let Some(writer) = self.access_writer.as_ref() else {
+            return false;
+        };
+        let state = self.access_writer_state.clone();
+        let mut guard = self.access_writer_task.lock();
+        if guard.is_some() {
+            // Already started — second call is a silent no-op so a
+            // careless caller doesn't double-spawn and leak a task.
+            return false;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            log::warn!(
+                "access_log: writer task not spawned — no tokio runtime in scope. \
+                 JSONL disk writes are disabled. Call App::start_access_writer() \
+                 from inside a runtime context (main.rs does this automatically)."
+            );
+            return false;
+        };
+        let writer_for_task = writer.clone();
+        // The writer runs under a supervisor: a panic in the writer
+        // task would otherwise stop the JSONL file from growing for
+        // the rest of the process lifetime, with nothing on the
+        // panel to say so. See `supervisor::supervise`.
+        let join = handle.spawn(async move {
+            crate::supervisor::supervise(
+                state,
+                "access_log",
+                SupervisorConfig::default(),
+                move || writer_for_task.clone().run(),
+            )
+            .await
+        });
+        *guard = Some(join);
+        true
+    }
+
+    /// Trigger a graceful shutdown of the access-log writer task and
+    /// wait for it to exit, so the last rows are flushed before the
+    /// process exits.
+    ///
+    /// Called from `main` after pingora's drain, next to
+    /// [`App::shutdown_bot_writer`] and
+    /// [`App::shutdown_referer_writer`].
+    pub async fn shutdown_access_writer(&self) {
+        let Some(writer) = self.access_writer.as_ref() else {
+            return;
+        };
+        // The supervisor must stop restarting *before* the writer is
+        // told to stop: a panic that lands in between would otherwise
+        // resurrect the writer after the shutdown began.
+        self.access_writer_state.begin_shutdown();
+        let handle = self.access_writer_task.lock().take();
+        writer.shutdown();
+        let Some(handle) = handle else {
+            // Task was never spawned (`start_access_writer` returned
+            // false because there was no runtime). Nothing to wait
+            // for; silent return.
+            return;
+        };
+        match tokio::time::timeout(Self::writer_shutdown_timeout(), handle).await {
+            Ok(Ok(())) => {
+                // The supervisor saw the writer exit cleanly.
+            }
+            Ok(Err(join_err)) => {
+                // The *supervisor* task panicked. The writer's own
+                // panics are handled inside the supervisor and never
+                // reach this branch.
+                log::error!("access_log: supervisor task panicked: {join_err}");
+            }
+            Err(_elapsed) => {
+                // Wedged disk / stuck fsync. Log loudly but don't
+                // block process exit.
+                log::warn!(
+                    "access_log: writer shutdown deadline ({:?}) reached; \
+                     disk may be wedged.",
+                    Self::writer_shutdown_timeout()
+                );
+            }
+        }
+    }
+
+    /// The health of the access-log JSONL writer task.
+    ///
+    /// The panel uses it to tell "no traffic today" apart from "the
+    /// writer is dead" — the two look the same on every other view of
+    /// the side channel.
+    pub fn access_writer_health(&self) -> WriterHealth {
+        // The access log is always on, so the writer object always
+        // exists — the panel may still say "not running" when the
+        // task was never spawned (no runtime in scope).
+        let available = self.access_writer.is_some();
+        let dropped = self.access_writer.as_ref().map_or(0, |w| w.dropped_total());
+        Self::writer_health(available, dropped, &self.access_writer_state)
     }
 
     /// The health of the referer-log JSONL writer task.

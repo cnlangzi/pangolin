@@ -1,6 +1,7 @@
 use super::*;
 use crate::bot::{BotCategory, BotIdentity};
 use crate::events::AccessLogEntry;
+use std::sync::atomic::Ordering;
 
 fn bot() -> BotIdentity {
     BotIdentity {
@@ -259,7 +260,7 @@ async fn drain_and_write_appends_to_file() {
     writer.enqueue(bot_entry("Googlebot", "/a"));
     writer.enqueue(bot_entry("Googlebot", "/b"));
     writer.enqueue(bot_entry("Googlebot", "/c"));
-    writer.drain_and_write().await;
+    writer.inner.drain_and_write().await;
 
     let today = Utc::now().date_naive();
     let path = file_path_for(dir.path(), today);
@@ -285,23 +286,23 @@ async fn rotation_opens_new_file_on_date_change() {
 
     // Open for today.
     let today = Utc::now().date_naive();
-    writer.ensure_open(today).await.unwrap();
-    writer.drain_and_write().await; // empty queue, no-op
+    writer.inner.ensure_open(today).await.unwrap();
+    writer.inner.drain_and_write().await; // empty queue, no-op
 
     // Force-rotate to yesterday.
     let yesterday = today.pred_opt().unwrap();
-    *writer.current_date.lock() = Some(yesterday);
+    *writer.inner.current_date.lock() = Some(yesterday);
     // Close the file handle so ensure_open reopens.
-    *writer.file.lock().await = None;
+    *writer.inner.file.lock().await = None;
 
-    writer.ensure_open(today).await.unwrap();
+    writer.inner.ensure_open(today).await.unwrap();
     // current_date should be today again, file handle present.
-    assert_eq!(*writer.current_date.lock(), Some(today));
-    assert!(writer.file.lock().await.is_some());
+    assert_eq!(*writer.inner.current_date.lock(), Some(today));
+    assert!(writer.inner.file.lock().await.is_some());
 
     // Drop a batch and drain — must land in today's file.
     writer.enqueue(bot_entry("Googlebot", "/after-rotation"));
-    writer.drain_and_write().await;
+    writer.inner.drain_and_write().await;
 
     let path = file_path_for(dir.path(), today);
     let body = std::fs::read_to_string(&path).unwrap();
@@ -325,15 +326,15 @@ async fn jsonl_writer_flushes_on_shutdown_without_per_batch_fsync() {
     // batch is one drain, and a batch must not cost a disk barrier.
     for i in 0..5 {
         writer.enqueue(bot_entry("Googlebot", &format!("/p{i}")));
-        writer.drain_and_write().await;
+        writer.inner.drain_and_write().await;
     }
     assert_eq!(
-        writer.batches.load(Ordering::Relaxed),
+        writer.inner.batches.load(Ordering::Relaxed),
         5,
         "one batch per drain"
     );
     assert_eq!(
-        writer.fsync_count.load(Ordering::Relaxed),
+        writer.inner.fsync_count.load(Ordering::Relaxed),
         0,
         "a batch must not cost a disk barrier"
     );
@@ -352,7 +353,7 @@ async fn jsonl_writer_flushes_on_shutdown_without_per_batch_fsync() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
 
     assert_eq!(
-        writer.fsync_count.load(Ordering::Relaxed),
+        writer.inner.fsync_count.load(Ordering::Relaxed),
         1,
         "the shutdown fdatasyncs once — not once per batch"
     );
@@ -383,7 +384,7 @@ async fn jsonl_writer_coalesces_a_burst_into_one_batch() {
     tokio::task::yield_now().await;
     let today = Utc::now().date_naive();
     assert_eq!(
-        writer.batches.load(Ordering::Relaxed),
+        writer.inner.batches.load(Ordering::Relaxed),
         0,
         "the coalescing window has not elapsed yet"
     );
@@ -395,11 +396,12 @@ async fn jsonl_writer_coalesces_a_burst_into_one_batch() {
 
     // After the window the burst is one batch.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while writer.batches.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+    while writer.inner.batches.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline
+    {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(
-        writer.batches.load(Ordering::Relaxed),
+        writer.inner.batches.load(Ordering::Relaxed),
         1,
         "the burst is one batch, not one batch per entry"
     );

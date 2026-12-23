@@ -530,6 +530,10 @@ fn make_log_config(recent: usize, capacity: usize) -> Config {
             file: String::new(),
             access_log_recent: recent,
             access_log_capacity: capacity,
+            // The access log's JSONL file (issue #385). The default
+            // is a relative path — the tests that need the file set
+            // their own.
+            access_log_dir: crate::config::LogConfig::default().access_log_dir,
             // The bot log is always on (issue #117) — the
             // defaults are the operator-visible knobs.
             bot: crate::BotLogConfig::default(),
@@ -1724,6 +1728,101 @@ async fn bot_writer_keeps_writing_after_a_restart() {
         body.contains("/sitemap.xml"),
         "the restarted writer must keep writing the day's file: {body}"
     );
+}
+
+// ---- Access log side-channel tests (issue #385) ----
+
+/// Every request that enters the access log reaches the JSONL
+/// writer's queue — including a plain request that is **not** a
+/// crawler.
+///
+/// The bot branch of `push_access_log_verified` returns early for
+/// every request that is not a verified crawler, and most traffic is
+/// not a crawler: an enqueue placed after that branch would leave
+/// the file empty for everything but the bots.
+#[test]
+fn a_plain_request_reaches_the_access_writer_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pangolin.db");
+    let mut cfg = make_log_config(50, 16);
+    cfg.log.access_log_dir = dir.path().join("logs/access");
+    let app = App::new(&db_path, cfg, CertManager::default()).unwrap();
+    assert!(app.access_writer.is_some());
+
+    // A request without a User-Agent — it cannot be a crawler.
+    let entry = Arc::new(make_entry("GET", "/plain", 200));
+    app.push_access_log_verified(entry.clone(), None);
+
+    let writer = app
+        .access_writer
+        .as_ref()
+        .expect("the access writer is always on");
+    let queued = writer.queued();
+    assert_eq!(
+        queued.len(),
+        1,
+        "a plain request must reach the access writer's queue"
+    );
+    assert_eq!(queued[0].path, "/plain");
+    assert!(
+        Arc::ptr_eq(&entry, &queued[0]),
+        "the writer queue must carry the same entry, not a copy of it"
+    );
+}
+
+/// The request path never touches the disk.
+///
+/// The log directory is a **regular file** here, so the writer's
+/// `create_dir_all` would fail — but the fan-out must not notice:
+/// the enqueue is a mutex push, and the failure is the writer task's
+/// problem. A `push_access_log` that blocked or failed on a broken
+/// log directory would turn a side channel into an outage.
+#[test]
+fn push_access_log_does_not_touch_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pangolin.db");
+    // A regular file where the directory should be.
+    let broken = dir.path().join("not-a-directory");
+    fs::write(&broken, b"x").unwrap();
+
+    let mut cfg = make_log_config(50, 16);
+    cfg.log.access_log_dir = broken;
+    let app = App::new(&db_path, cfg, CertManager::default()).unwrap();
+
+    // The call returns and the entry is queued — the disk was not
+    // touched on the way.
+    app.push_access_log(make_entry("GET", "/no-disk", 200));
+    let writer = app
+        .access_writer
+        .as_ref()
+        .expect("the access writer is always on");
+    assert_eq!(writer.queued().len(), 1);
+}
+
+/// The access writer's health is reported like the other two
+/// side-channels (issue #385).
+///
+/// The `/logs` page has to tell "no traffic today" apart from "the
+/// writer is dead" — the two look the same on every other view of
+/// the side channel.
+#[test]
+fn the_access_writer_health_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pangolin.db");
+    let mut cfg = make_log_config(50, 16);
+    cfg.log.access_log_dir = dir.path().join("logs/access");
+    let app = App::new(&db_path, cfg, CertManager::default()).unwrap();
+
+    let health = app.access_writer_health();
+    assert!(health.available, "the access writer is always on");
+    assert!(
+        !health.alive,
+        "the writer task was never started in this test"
+    );
+    assert_eq!(health.restarts, 0);
+    assert_eq!(health.window_restarts, 0);
+    assert!(!health.failed);
+    assert_eq!(health.dropped, 0);
 }
 
 // ---- Referer log side-channel tests ----

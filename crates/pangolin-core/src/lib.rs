@@ -16,6 +16,7 @@
 //! See `docs/schema.md` for the tables these types map onto, and
 //! `docs/design/routing-and-index.md` for the routing design rationale.
 
+pub mod access_log;
 pub mod app;
 pub mod bot;
 pub mod bot_log;
@@ -33,6 +34,7 @@ pub mod embedded_migrations;
 pub mod error;
 pub mod events;
 pub mod index;
+pub mod jsonl;
 pub mod log_broadcast;
 pub mod node_id;
 pub mod normalize;
@@ -58,6 +60,7 @@ pub mod tunnel_session;
 pub mod types;
 pub mod warnings;
 
+pub use access_log::{AccessLogWriter, MAX_ACCESS_LOG_QUEUE};
 pub use app::{
     App, CertManager, CertRetrier, DnsIndex, IssuancePlan, TunnelMessage, plan_issuance,
 };
@@ -79,6 +82,7 @@ pub use events::{AccessLogBuffer, AccessLogEntry, Event, EventBuffer, EventType,
 pub use index::{
     Indexes, SiteBackend, TunnelClassification, host_matches_domains, lookup_site, site_of_host,
 };
+pub use jsonl::JsonlWriter;
 pub use log_broadcast::{LogBroadcast, LogSubscription};
 pub use node_id::node_id;
 pub use parse::{

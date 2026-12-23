@@ -10,7 +10,7 @@
 
 | 通道 | 回答什么问题 | 落在哪里 | 管理界面 |
 | --- | --- | --- | --- |
-| 访问日志 | 现在有什么正在打网关 | 内存环形缓冲，**重启即失** | `/logs` |
+| 访问日志 | 现在有什么正在打网关；昨天谁在打 | `access-YYYY-MM-DD.jsonl`，按 UTC 日轮转 | `/logs` |
 | 爬虫日志 | 哪些爬虫抓了什么、用的什么 User-Agent | `bot-YYYY-MM-DD.jsonl`，按 UTC 日轮转 | `/logs/bots` |
 | 引荐日志 | 哪些外部站点引来了流量、带来多少 | `referer-YYYY-MM-DD.jsonl`，按 UTC 日轮转 | `/logs/referers` |
 | 隧道日志 | 隧道这一侧发生了什么：转发了什么请求、在哪一步失败 | 内存环形缓冲，**重启即失** | `/logs/tun` |
@@ -147,7 +147,7 @@
 
 ### 实时流量与访问日志
 
-**访问日志**（`/logs`）是内存里的环形缓冲，通过 SSE 实时推给浏览器。它回答"现在有什么正在打网关"，**不落盘，重启即失**。
+**访问日志**（`/logs`）回答"现在有什么正在打网关"，也回答"昨天谁在打"。页面本身是内存里的环形缓冲，通过 SSE 实时推给浏览器；与此同时，每一个被代理的请求都会在 `log.access_log_dir` 下留下一行 JSONL（`access-YYYY-MM-DD.jsonl`，按 UTC 日轮转），落盘由后台任务完成，**不会拖慢转发**。
 
 **流量面板**（`/traffic`）是另一套内存统计，同样重启即失：
 
@@ -156,7 +156,7 @@
 - 状态码分布：2xx / 3xx / 4xx / 5xx / 其他；
 - 两张表：按 Host（请求数、出站、4xx、5xx、平均耗时）和按 Path（命中数）。
 
-> 代码：`crates/pangolin-core/src/events.rs`、`crates/pangolin-core/src/traffic.rs` · 设计：[access-log.md](./design/access-log.md)、[traffic.md](./design/traffic.md)
+> 代码：`crates/pangolin-core/src/events.rs`、`crates/pangolin-core/src/access_log.rs`、`crates/pangolin-core/src/jsonl.rs`、`crates/pangolin-core/src/traffic.rs` · 设计：[access-log.md](./design/access-log.md)、[traffic.md](./design/traffic.md)
 
 ### 网关请求头与源站守卫
 

@@ -389,6 +389,7 @@ gateway itself keeps running.
 | `file`                 | `string` | `""`    | no       | Log file path. Empty → stderr only. |
 | `access_log_recent`    | `usize`  | `100`   | no       | Capacity of the in-memory access-log ring buffer used to **replay** recent entries to a fresh SSE subscriber (`GET /api/logs/stream`). Each entry is ~150 B serialised, so the default costs ≈ 15 KB. Set to `0` to disable replay entirely (live SSE still works). Issue #73. |
 | `access_log_capacity`  | `usize`  | `1000`  | no       | Capacity of the `tokio::sync::broadcast` channel that fans live access-log entries out to every SSE subscriber. A subscriber that falls behind by more than this many entries sees a `: lagged N events` SSE comment and the stream keeps flowing — no crash. Default 1000 ≈ 150 KB. |
+| `access_log_dir`       | `path`   | `./logs/access` | no | Output directory for `access-YYYY-MM-DD.jsonl` — one line per proxied request (issue #385). Created lazily on first write. Rotation is **daily at UTC 00:00**; the gateway never deletes a file (the operator can `logrotate` / `find -mtime` for retention). The side-channel never blocks a request: a full queue drops the oldest row. |
 | `bot.enabled`          | —        | —       | no       | **Retired** (issue #117). The bot log side-channel and the knownbots verifier are always on — the rate limiter's known-bot exemption depends on them. A config that still carries the key parses fine and logs a warning. |
 | `bot.recent`           | `usize`  | `200`   | no       | Capacity of the in-memory ring buffer for `/logs/bots` late-join replay. Set to `0` to disable replay (the live SSE + JSONL still work). |
 | `bot.capacity`         | `usize`  | `1000`  | no       | Capacity of the dedicated `tokio::sync::broadcast` channel for bot entries. A lagged subscriber sees `: lagged N events` on `/api/logs/bots/stream`. |
@@ -403,13 +404,16 @@ gateway itself keeps running.
 | `tun.capacity`            | `usize`  | `1000`  | no       | Capacity of the dedicated `tokio::sync::broadcast` channel for tun rows. A lagged subscriber sees `: lagged N events` on `/api/logs/tun/stream`. Issue #293. |
 | `traffic.enabled`      | `bool`   | `true`  | no       | Master switch for the in-memory traffic side-channel. When `false` the aggregator thread is not spawned and the proxy hot path skips `try_send`. See [design/traffic.md](design/traffic.md). |
 
-> **In-memory access log + `/logs` admin page (issue #73).** Every
+> **Access log + `/logs` admin page (issue #73, #385).** Every
 > proxied request that lands on `ngx` is captured by
-> `response_filter` and pushed into both the ring buffer (above)
-> and a `broadcast` channel. The admin UI's `/logs` page opens an
-> `EventSource` against `/api/logs/stream`, which first replays
-> the ring buffer (oldest first) then tails the live channel. Zero
-> disk I/O; cleared on restart. See [design/access-log.md](design/access-log.md)
+> `response_filter` and pushed into the ring buffer (above),
+> a `broadcast` channel and the JSONL writer's queue. The admin UI's
+> `/logs` page opens an `EventSource` against `/api/logs/stream`,
+> which first replays the ring buffer (oldest first) then tails the
+> live channel. The in-memory views are cleared on restart; since
+> issue #385 every request also leaves one line in
+> `access-YYYY-MM-DD.jsonl` under `log.access_log_dir`. The writer
+> never blocks a request. See [design/access-log.md](design/access-log.md)
 > for the architecture, wire format, auth and failure modes.
 
 > **Bot log side-channel.** Each request's `User-Agent` + client IP

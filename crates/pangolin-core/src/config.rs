@@ -666,6 +666,17 @@ pub struct LogConfig {
     /// crate.
     #[serde(default = "default_access_log_capacity")]
     pub access_log_capacity: usize,
+    /// Output directory for the access log's per-day JSONL file
+    /// (issue #385). The file is named `access-YYYY-MM-DD.jsonl`
+    /// and rotated at UTC midnight. Created lazily on the first
+    /// write. Default `./logs/access`.
+    ///
+    /// The access log is **always on**: every proxied request leaves
+    /// one line, so the operator can answer "who was hitting the
+    /// gateway yesterday" after the fact. The side-channel never
+    /// blocks a request — a full queue drops the oldest row.
+    #[serde(default = "default_access_log_dir")]
+    pub access_log_dir: PathBuf,
     /// Bot log side-channel (searchenginebots). Writes
     /// `bot-YYYY-MM-DD.jsonl` per UTC day, with an in-memory ring
     /// buffer + a dedicated SSE stream for the admin UI's
@@ -866,6 +877,10 @@ fn default_access_log_capacity() -> usize {
     1000
 }
 
+fn default_access_log_dir() -> PathBuf {
+    PathBuf::from("./logs/access")
+}
+
 fn default_traffic_enabled() -> bool {
     true
 }
@@ -877,6 +892,7 @@ impl Default for LogConfig {
             file: String::new(),
             access_log_recent: default_access_log_recent(),
             access_log_capacity: default_access_log_capacity(),
+            access_log_dir: default_access_log_dir(),
             bot: BotLogConfig::default(),
             referer: RefererLogConfig::default(),
             tun: TunLogConfig::default(),

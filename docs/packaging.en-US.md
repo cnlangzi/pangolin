@@ -132,6 +132,7 @@ The gateway's runtime directories:
 | `/var/lib/pangolin/` | 0750 pangolin:pangolin | `pangolin.db` (SQLite), `certs/` (the ACME certificates) |
 | `/var/log/pangolin/bots/` | 0750 pangolin:pangolin | the crawler log JSONL |
 | `/var/log/pangolin/referers/` | 0750 pangolin:pangolin | the referral log JSONL |
+| `/var/log/pangolin/access/` | 0750 pangolin:pangolin | the access log JSONL |
 | `/var/cache/pangolin/bots/` | 0750 pangolin:pangolin | the knownbots address-list cache |
 | `/var/cache/pangolin/cache/` | 0750 pangolin:pangolin | the edge cache's disk tier (the static-asset cache — see [design/cache.md](design/cache.md)) |
 | `/etc/tmpfiles.d/pangolin.conf` | 0644 root:root | a 30-day retention window for the old JSONL |

@@ -165,7 +165,7 @@ The script works in this order:
 1. Detects the platform (`uname -s` / `uname -m`) and component (`ngx` / `tun`), and selects the matching release archive.
 2. Resolves the version: the **latest stable release** by default (following the `releases/latest` redirect), or a specific version pinned with `PANGOLIN_VERSION=v0.3.0`.
 3. Downloads the archive, `SHA256SUMS.txt` and the selected component's systemd unit, and verifies every SHA-256 digest.
-4. Writes files only after verification succeeds: unpacks into `/usr/local/pangolin` and installs only the selected component's binary (`0755`) and configuration (`0600`); the gateway install also creates `certs/`, `logs/bots/` and `logs/referers/`.
+4. Writes files only after verification succeeds: unpacks into `/usr/local/pangolin` and installs only the selected component's binary (`0755`) and configuration (`0600`); the gateway install also creates `certs/`, `logs/bots/`, `logs/referers/` and `logs/access/`.
 5. For the gateway, rewrites five production settings in `ngx.yml` (ports, admin password, ACME email and log level); `tun.yml` is left untouched.
 6. On Linux, creates the `pangolin` system user and installs the selected systemd unit: the gateway is enabled and started, while the tunnel node stays stopped until `(name, token)` and `tun.yml` are configured and you run `systemctl enable --now pangolin-tun`.
 
@@ -264,7 +264,7 @@ the rest is yours, item by item — each with its reason:
   can go down to `warn`.
 - [x] **Installed modes**: the binaries `0755`, `ngx.yml` / `tun.yml` `0600`
   (they carry the admin password and the bearer token).
-- [x] **Runtime directories**: `certs/`, `logs/bots/`, `logs/referers/`.
+- [x] **Runtime directories**: `certs/`, `logs/bots/`, `logs/referers/`, `logs/access/`.
 - [x] **The `pangolin` system user, the systemd units and a running gateway**
   (Linux; on macOS there is no systemd, so the script prints the start
   command instead).
@@ -280,9 +280,10 @@ the rest is yours, item by item — each with its reason:
   internal network.
 - [ ] **`acme.email` — fill in a real address.** The script writes
   `pangolin@<host>.local` — a placeholder, not an address that receives mail.
-- [ ] **`acme.cert_dir`, `log.file`, `log.bot.dir`, `log.referer.dir` — make
-  them absolute paths.** The archive ships relative paths (`./certs`,
-  `./logs/bots`, `./logs/referers`) that follow the **working directory**. The
+- [ ] **`acme.cert_dir`, `log.file`, `log.bot.dir`, `log.referer.dir`,
+  `log.access_log_dir` — make them absolute paths.** The archive ships relative
+  paths (`./certs`, `./logs/bots`, `./logs/referers`, `./logs/access`) that
+  follow the **working directory**. The
   systemd unit's working directory is `/usr/local/pangolin`, so your logs land
   somewhere you did not expect. `log.file` defaults to an empty string (stderr
   only, nothing on disk); give it an absolute path such as
@@ -368,9 +369,13 @@ placeholders. The complete field reference is in
 | `log.bot.dir` | `./logs/bots` | The crawler JSONL directory; files are named `bot-YYYY-MM-DD.jsonl`. |
 | `log.bot.cache_dir` | `./logs/bots/cache` | The root of the knownbots address-list cache. |
 | `log.referer.dir` | `./logs/referers` | The referral JSONL directory; files are named `referer-YYYY-MM-DD.jsonl`. |
+| `log.access_log_dir` | `./logs/access` | The access-log JSONL directory; files are named `access-YYYY-MM-DD.jsonl` and carry one line per proxied request. |
 
-Both JSONL streams rotate **daily at UTC**. The access log and the traffic
-statistics live in memory only and are **never written to disk**.
+All three JSONL streams rotate **daily at UTC**. The access log is written
+to disk too: every proxied request leaves one line under
+`log.access_log_dir`, written by a background task so that it **never slows
+the forwarding path down**. The traffic statistics still live in memory
+only.
 
 The database is SQLite, in a file fixed at **`pangolin.db` in the current
 working directory** — that path has **no configuration key and no
