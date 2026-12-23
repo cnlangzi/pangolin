@@ -2,7 +2,7 @@
 
 [English](./README.en-US.md)
 
-Pangolin 是一个面向 SEO 的自托管反向代理网关 —— 一个跑在你自己机器上的反向代理：终结 HTTP/HTTPS，按域名把请求分发到各个站点。在 TCP 上它跑 HTTP/1.1 与 HTTP/2，公网边缘还额外提供 HTTP/3（走 UDP，和 HTTPS 监听器共用同一个端口号；挂在 CDN 后面的站点由 CDN 终结 HTTP/3，网关这一侧只走 TCP）。站点不必和网关在同一台机器上：后端可以经隧道节点转发到别的网络。它也可以自己顶在 CDN 前面，当一层 CDN 用。
+Pangolin 是一个面向 SEO 的自托管反向代理网关 —— 一个跑在你自己机器上的反向代理：终结 HTTP/HTTPS，按域名把请求分发到各个站点。在 TCP 上它跑 HTTP/1.1 与 HTTP/2，公网边缘还额外提供 HTTP/3（走 UDP，和 HTTPS 监听器共用同一个端口号；浏览器要靠 `tls.alt_svc_port` 才会发现这个端点 —— 默认不填就不发 `Alt-Svc`；挂在 CDN 后面的站点由 CDN 终结 HTTP/3，网关这一侧只走 TCP）。站点不必和网关在同一台机器上：后端可以经隧道节点转发到别的网络。它也可以自己顶在 CDN 前面，当一层 CDN 用。
 
 两种摆法都支持：不挂 CDN 时，网关自己顶在最前面，做**一级网关**；挂在 Cloudflare 等 CDN 后面，做**二级网关** —— 分工明确，CDN 扛 DDoS，网关挡 CC。转发之前，网关先回答三个只有运营者才关心的问题：来访的是不是真正的搜索引擎爬虫？这个来源 IP 是不是已经把本站打满了？这次访问是从哪个外部网站过来的？默认配置下，所有判断、限速和记录都发生在这台机器上，**数据不出你的基础设施** —— 唯一的例外是可选的中央面板：接上它，配置与证书状态会同步到面板，节点依然是主动外连、不开管理端口。
 
@@ -68,7 +68,9 @@ User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配
 
 **按真实访客 IP 计还是按对端计，取决于 provider。** 站点（或全局默认）的 provider 设成注册表里的前置 CDN / 负载均衡器（`cloudflare`、`custom_lb` 等，取值见 [docs/design/provider.md](./docs/design/provider.md)）时，网关读的是该 CDN 送来的**真实访客 IP**，CDN 节点因此不进限速名单；默认的 `direct` 则按 TCP 对端地址计 —— 挂在 CDN 后面却没改 provider，就等于按 CDN 节点计限速。
 
-- 管理界面：`/ratelimit`（被拒最多的客户端表格：国家、地区、状态、次数、首次被拒时间；实时封禁客户端列表）
+前提是这个头本身可信：有的 provider 要在 CDN 侧打开对应开关（Fastly 的 geo header、CloudFront 的 AllViewer、Akamai 的 Send True Client IP Header、阿里云 ESA 的 Managed Transform），有的不覆盖客户端送来的头（Fastly），有的把访客地址降级到 /24 粒度（CDN77）—— 逐条的坑与对策见 [docs/design/provider.md](./docs/design/provider.md)。
+
+- 管理界面：`/ratelimit`（被拒最多的客户端表格：国家、地区、状态、次数、首次被拒时间）；首页的「实时封禁客户端」卡片
 - 设计文档：[docs/design/rate-limit.md](./docs/design/rate-limit.md)
 
 #### 5. 源站守卫
@@ -101,7 +103,7 @@ User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配
 每个域名一个 `auto_issue` 开关；每个域名可独立选挑战方式：自动（挂了 DNS provider 就 `dns-01`，否则 `http-01`）、`http-01`、`dns-01`、`dns-persist-01`；通配符域名不能用 `http-01`。证书文件落在 `acme.cert_dir` 下，ECDSA 叫 `{domain}`、RSA 叫 `{domain}+rsa`，权限 0600；签发只在网关上做。
 
 - 管理界面：`/certs`（状态与失败原因、手工上传、重试）
-- 设计文档：[docs/design/cert-link.md](./docs/design/cert-link.md)
+- 设计文档：[docs/design/cert-link.md](./docs/design/cert-link.md)（证书与域名的链接）；开关与挑战方式见 [docs/schema.md](./docs/schema.md)
 
 #### 9. 自建隧道
 
@@ -119,7 +121,7 @@ User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配
 
 ## 接入中央面板（可选）
 
-中央面板是管理一队网关的中心产品，**可选**。节点主动外连订阅它（`/settings` 的 Dashboard 卡片配面板地址与节点密钥），**不开管理端口**；集群模式下由面板统一决定证书签发，并在节点之间共享证书。接上面板之后，配置与证书状态会同步到面板 —— 这是「数据不出你的基础设施」唯一的例外。
+中央面板是管理一队网关的中心产品，**可选**。节点主动外连订阅它 —— `/settings` 的 Dashboard 卡片填面板地址、节点密钥和面板签发的 access token，并把节点切成**集群模式**（独立模式的节点根本不会拨面板），**不开管理端口**；集群模式下由面板统一决定证书签发，并在节点之间共享证书。接上面板之后，配置与证书状态会同步到面板 —— 这是「数据不出你的基础设施」唯一的例外。
 
 - 设计文档：[docs/design/dashboard-channel.md](./docs/design/dashboard-channel.md)、[docs/design/cert-central.md](./docs/design/cert-central.md)
 
@@ -137,7 +139,7 @@ curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install
 curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
-脚本识别平台和组件、下载归档、按 `SHA256SUMS.txt` 校验摘要、创建 `pangolin` 系统用户、安装所选组件；装 `ngx` 时还把 `addr.http` / `addr.https` 改写为 `0.0.0.0:80` / `0.0.0.0:443`、改管理密码、ACME 邮箱与日志级别，并启动 systemd 服务 `pangolin-ngx`；装 `tun` 时保持停止，等你改完 `tun.yml`。**校验失败不会写入任何文件**，可以直接重试。
+脚本识别平台和组件、下载归档、按 `SHA256SUMS.txt` 校验摘要、创建 `pangolin` 系统用户、安装所选组件；装 `ngx` 时还把 `addr.http` / `addr.https` 改写为 `0.0.0.0:80` / `0.0.0.0:443`、写入公开的默认管理密码 `pangolin`、ACME 邮箱与日志级别，并启动 systemd 服务 `pangolin-ngx`；装 `tun` 时保持停止，等你改完 `tun.yml`。**校验失败不会写入任何文件**，可以直接重试。
 
 装 `ngx` 后：程序在 `/usr/local/pangolin`，`ngx.yml` 权限 `0600`，管理界面在 `http://<host>:9081/`，默认账号 `admin`、默认密码 `pangolin`。装 `tun` 后：安装目录下只有 `pangolin-tun` 与 `tun.yml`；先在网关管理界面的 Tunnels 页面创建 `(name, token)`，把 `tun.yml` 里 `gateways` 列表那一项的 `token` 换成真值，再执行 `sudo systemctl enable --now pangolin-tun`。
 
@@ -235,7 +237,7 @@ cd /usr/local/pangolin && ./pangolin-ngx
 | 能力 | nginx | Cloudflare | Pangolin |
 | --- | --- | --- | --- |
 | **爬虫日志明细** | 无，只能自己解析日志 | 免费版只给汇总数据 | 逐请求落盘，管理界面实时可查 |
-| **限速防 CC，不误伤爬虫** | 不识别爬虫 | Verified Bot 只是个规则字段，WAF 误封爬虫的事故屡见不鲜 | provider 设成前置 CDN（`cloudflare`、`custom_lb` 等）时按真实访客 IP 计数（默认 `direct` 按 TCP 对端计），CDN 节点不背锅；UA + 官方网段双重验证，通过者不计入限速 |
+| **限速防 CC，不误伤爬虫** | 不识别爬虫 | Verified Bot 只是个规则字段，WAF 误封爬虫的事故屡见不鲜 | provider 设成前置 CDN（`cloudflare`、`custom_lb` 等）时按真实访客 IP 计数（默认 `direct` 按 TCP 对端计），CDN 节点不背锅 —— 前提是 CDN 会覆盖客户端送来的头；UA + 官方网段双重验证，通过者不计入限速 |
 | **服务端引荐归因** | 无，只透传 `Referer` 头 | 有（Web Analytics 的 `Referer` 维度），但依赖 JS beacon | 网关侧采集，爬虫与 API 客户端同样计数 |
 | **自托管隧道** | 没有内建隧道（ngx stream / 第三方模块另说） | 有，而且免费 —— Cloudflare Tunnel 从 2021 年起对所有人免费开放 | 自带隧道：QUIC 主通道 + WebSocket / TCP 回退，字节拼接，QUIC 走首次连接信任指纹固定 |
 

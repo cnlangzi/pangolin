@@ -2,7 +2,7 @@
 
 [中文](./README.md)
 
-Pangolin is an SEO-oriented, self-hosted reverse-proxy gateway: a reverse proxy that runs on your own machine, terminates HTTP/HTTPS and distributes the requests by hostname to your sites. Over TCP it speaks HTTP/1.1 and HTTP/2, and the public edge also serves HTTP/3 — over UDP, on the same port number as the HTTPS listener; a site behind a CDN has its HTTP/3 terminated by the CDN, and the gateway itself sees TCP only. The sites do not have to live on the same machine as the gateway — a backend can be reached through a tunnel node on another network. It can also stand in front of a CDN all by itself and act as one more layer of CDN.
+Pangolin is an SEO-oriented, self-hosted reverse-proxy gateway: a reverse proxy that runs on your own machine, terminates HTTP/HTTPS and distributes the requests by hostname to your sites. Over TCP it speaks HTTP/1.1 and HTTP/2, and the public edge also serves HTTP/3 — over UDP, on the same port number as the HTTPS listener; browsers only discover that endpoint when `tls.alt_svc_port` is set, because the gateway advertises no `Alt-Svc` by default; a site behind a CDN has its HTTP/3 terminated by the CDN, and the gateway itself sees TCP only. The sites do not have to live on the same machine as the gateway — a backend can be reached through a tunnel node on another network. It can also stand in front of a CDN all by itself and act as one more layer of CDN.
 
 Both placements work: with no CDN in front, the gateway stands at the front on its own as a **first-level gateway**; behind Cloudflare or another CDN it is a **second-level gateway** — the CDN absorbs the DDoS, Pangolin stops the CC. Before it forwards anything, the gateway answers the three questions only an operator really has: is this visitor a genuine search-engine crawler, has this source IP already saturated the site, and which external site did this visit come from? With the default configuration every decision, every limit and every record happens on that machine — **your data never leaves your infrastructure**. The one exception is the optional central dashboard: once you connect it, the configuration and the certificate state are synchronised to the dashboard, and the node still dials out — it opens no management port.
 
@@ -68,7 +68,9 @@ Two dimensions that are independent of each other: the number of requests per wi
 
 **Whether the limit counts the real visitor or the peer is a matter of the provider.** Set the site's provider (or the global default) to one of the front CDNs / load balancers in the registry (`cloudflare`, `custom_lb` and the rest — the values are in [docs/design/provider.md](./docs/design/provider.md)) and the gateway reads the **real visitor IP** that CDN sends, so the CDN nodes never enter the rate-limit list. The default, `direct`, counts the TCP peer address instead — sit behind a CDN without changing the provider and you are rate-limiting the CDN's nodes.
 
-- Admin UI: `/ratelimit` (the table of the most-rejected clients: country, region, status, count and first rejection time; the live list of banned clients)
+That assumes the header can be trusted: some providers need a switch on the CDN side (Fastly's geo headers, CloudFront's AllViewer, Akamai's "Send True Client IP Header", Aliyun ESA's Managed Transform), some do not overwrite a client-supplied header at all (Fastly), and some degrade the visitor address to /24 granularity (CDN77) — the caveats and the fixes are in [docs/design/provider.md](./docs/design/provider.md).
+
+- Admin UI: `/ratelimit` (the table of the most-rejected clients: country, region, status, count and first rejection time); the home page's live "Blocked clients" card
 - Design document: [docs/design/rate-limit.md](./docs/design/rate-limit.md)
 
 #### 5. The origin guard
@@ -101,7 +103,7 @@ Only top-level document navigations are counted: the request has to carry `Sec-F
 Every domain has its own `auto_issue` switch, and every domain picks its own challenge method: automatic (`dns-01` when a DNS provider is configured, `http-01` otherwise), `http-01`, `dns-01` or `dns-persist-01`; a wildcard domain cannot use `http-01`. The certificate files land under `acme.cert_dir` — the ECDSA one is named `{domain}`, the RSA one `{domain}+rsa`, both mode 0600 — and issuance happens on the gateway only.
 
 - Admin UI: `/certs` (the state and the failure reason, manual upload, retry)
-- Design document: [docs/design/cert-link.md](./docs/design/cert-link.md)
+- Design document: [docs/design/cert-link.md](./docs/design/cert-link.md) (the domain → cert link); the switches and the challenge kinds are in [docs/schema.md](./docs/schema.md)
 
 #### 9. The self-hosted tunnel
 
@@ -119,7 +121,7 @@ On by default: a 64 MB memory tier in front of a 1 GB disk tier; only static-ass
 
 ## Connecting to the dashboard (optional)
 
-The dashboard is the central product that manages a fleet of gateways, and it is **optional**. The node dials out and subscribes to it (the Dashboard card on `/settings` takes the dashboard address and the node key) — **it opens no management port**; in cluster mode the dashboard decides the certificate issuance for the fleet and shares the certificates between the nodes. Once a dashboard is connected, the configuration and the certificate state are synchronised to it — the one exception to "your data never leaves your infrastructure".
+The dashboard is the central product that manages a fleet of gateways, and it is **optional**. The node dials out and subscribes to it — the Dashboard card on `/settings` takes the dashboard address, the node key and the access token the dashboard issued, and the node has to be in **cluster mode**: a standalone node never dials at all. The node **opens no management port**; in cluster mode the dashboard decides the certificate issuance for the fleet and shares the certificates between the nodes. Once a dashboard is connected, the configuration and the certificate state are synchronised to it — the one exception to "your data never leaves your infrastructure".
 
 - Design document: [docs/design/dashboard-channel.md](./docs/design/dashboard-channel.md), [docs/design/cert-central.md](./docs/design/cert-central.md)
 
@@ -137,7 +139,7 @@ curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install
 curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
-The installer detects the platform and the component, downloads the archive, verifies it against `SHA256SUMS.txt`, creates the `pangolin` system user and installs the selected component. For `ngx` it also rewrites `addr.http` / `addr.https` to `0.0.0.0:80` / `0.0.0.0:443`, changes the admin password, the ACME address and the log level, and starts the systemd service `pangolin-ngx`; for `tun` it leaves the service stopped until you finish `tun.yml`. **A failed checksum writes nothing**, so you can safely retry the command.
+The installer detects the platform and the component, downloads the archive, verifies it against `SHA256SUMS.txt`, creates the `pangolin` system user and installs the selected component. For `ngx` it also rewrites `addr.http` / `addr.https` to `0.0.0.0:80` / `0.0.0.0:443`, writes the published default admin password `pangolin`, the ACME contact e-mail and the log level, and starts the systemd service `pangolin-ngx`; for `tun` it leaves the service stopped until you finish `tun.yml`. **A failed checksum writes nothing**, so you can safely retry the command.
 
 After installing `ngx`: the program lives in `/usr/local/pangolin`, `ngx.yml` is mode `0600`, and the admin UI is at `http://<host>:9081/` with the default user `admin` and the default password `pangolin`. After installing `tun`: the install directory holds `pangolin-tun` and `tun.yml` and nothing else — create the `(name, token)` row on the gateway's Tunnels page, replace the `token` of that entry in the `gateways` list in `tun.yml` with a real one, then run `sudo systemctl enable --now pangolin-tun`.
 
@@ -235,7 +237,7 @@ The `ngx.yml` in the archive holds **development defaults**, so the ports, the a
 | Capability | nginx | Cloudflare | Pangolin |
 | --- | --- | --- | --- |
 | **Crawler log detail** | None (you parse the logs yourself) | The free tier only gives you aggregates | Written per request, visible in the admin UI in real-time |
-| **Rate limiting that never misfires on a verified bot** | No crawler identification | "Verified Bot" is only a rule field; WAFs blocking crawlers is a common accident | With the provider set to a front CDN (`cloudflare`, `custom_lb` and the rest) it counts by the real visitor IP (the default `direct` counts the TCP peer), so the CDN nodes never take the blame; User-Agent plus the vendor's published ranges, and a crawler that passes does not count against the limit |
+| **Rate limiting that never misfires on a verified bot** | No crawler identification | "Verified Bot" is only a rule field; WAFs blocking crawlers is a common accident | With the provider set to a front CDN (`cloudflare`, `custom_lb` and the rest) it counts by the real visitor IP (the default `direct` counts the TCP peer), so the CDN nodes never take the blame — provided the CDN overwrites a client-supplied header; User-Agent plus the vendor's published ranges, and a crawler that passes does not count against the limit |
 | **Server-side referral attribution** | None (the `Referer` header is only passed through) | It has one (the `Referer` dimension of Web Analytics), but it rides on a JS beacon | Collected at the gateway — crawlers and API clients count the same |
 | **Self-hosted tunnel** | No built-in tunnel (ngx stream and third-party modules aside) | There is one, and it is free — Cloudflare Tunnel has been free for everyone since 2021 | Ships its own tunnel: QUIC as the primary channel with a WebSocket / TCP fallback, a byte splice, and QUIC pinned by a trust-on-first-use fingerprint |
 
