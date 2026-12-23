@@ -6,6 +6,18 @@
 <title>{% block title %}Pangolin{% endblock %}</title>
 <link href="/assets/app.css?v=__CSS_HASH__" rel="stylesheet">
 <script>window.__PANGOLIN_I18N = {{ lang.js_dict()|safe }};</script>
+{# Without JavaScript the tab strip cannot switch the panels, so the page #}
+{# falls back to the scrolling form it used to be: every panel is shown #}
+{# and the strip is hidden. A browser that runs scripts never parses the #}
+{# content of a <noscript> element, so the rules apply to exactly the    #}
+{# browsers that need them. See "Wide form pages" in                   #}
+{# docs/admin/template-guide.md.                                        #}
+<noscript>
+  <style>
+    [data-tab-panel]{display:block !important}
+    [data-tab-strip]{display:none !important}
+  </style>
+</noscript>
 </head>
 <body class="bg-white dark:bg-slate-900 min-h-screen font-sans antialiased text-slate-900 dark:text-slate-100">
 

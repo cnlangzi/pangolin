@@ -4285,15 +4285,17 @@ async fn sites_edit_bot_list_is_a_filterable_table() {
     assert_eq!(n, ticked, "the counter must match the ticked boxes: {text}");
 }
 
-/// The sticky left column and the bot table live in **different**
-/// grids.
+/// The bot table lives in a panel of its own.
 ///
-/// A sticky grid item is constrained by its grid *container*, not by
-/// its own area: a full-width section inside the same grid slides
-/// *under* the sticky column, which then covers the first rows of the
-/// table and swallows their clicks.
+/// The list used to share a grid with the sticky left column, and a
+/// sticky grid item is constrained by its grid *container*: the table
+/// slid *under* the column, which then covered its first rows and
+/// swallowed their clicks. The tabbed form (issue #386) gives the
+/// table a panel of its own and drops the sticky column — the
+/// guarantee is structural now. See
+/// `the_bot_table_lives_in_a_panel_of_its_own`.
 #[tokio::test]
-async fn sites_edit_sticky_column_does_not_share_a_grid_with_the_bot_table() {
+async fn sites_edit_bot_table_is_not_covered_by_a_sticky_column() {
     let ngx = start_ngx().await;
     let client = AdminClient::new(&ngx);
     client.login("admin", "admin").await.unwrap();
@@ -4327,28 +4329,25 @@ async fn sites_edit_sticky_column_does_not_share_a_grid_with_the_bot_table() {
         .unwrap();
     let doc = Html::parse_document(&body);
 
-    // The 12-column grids of the form.
-    let grids: Vec<_> = doc
-        .select(&Selector::parse("[class*=grid-cols-12]").unwrap())
-        .collect();
-    assert!(
-        grids.len() >= 2,
-        "the form must have a grid for its columns and one for the wide sections: {body}"
-    );
-    // The grid that holds the sticky left column: the element that
-    // carries the sticky class and the row span.
-    let sticky = Selector::parse("[class*=sticky][class*=row-span]").unwrap();
-    let grid = grids
-        .iter()
-        .find(|g| g.select(&sticky).next().is_some())
-        .expect("the sticky column must live in a 12-column grid");
-    // The bot table must not be inside that grid.
-    let inside = grid
-        .select(&Selector::parse("[data-bot-row]").unwrap())
-        .count();
+    // No sticky column any more — so nothing can float over the table.
     assert_eq!(
-        inside, 0,
-        "the bot table must live in a grid of its own, or the sticky column floats over it: {body}"
+        doc.select(&Selector::parse(r#"[class*="lg:sticky"]"#).unwrap())
+            .count(),
+        0,
+        "the site form must not carry a sticky column: {body}"
+    );
+    // The table is in the bots panel, and the panel is a section of its
+    // own — no grid item can overlap it.
+    let bots = doc
+        .select(&Selector::parse("[data-tab-panel=bots]").unwrap())
+        .next()
+        .expect("the site form must have a bots panel");
+    assert!(
+        !bots
+            .select(&Selector::parse("[data-bot-row]").unwrap())
+            .next()
+            .is_none(),
+        "the bot table must live in the bots panel: {body}"
     );
 }
 
@@ -5483,8 +5482,8 @@ async fn admin_ui_cert_dns_ratelimit_and_settings_pages_render_chinese() {
         "the Chinese test-connection button must be rendered: {body}"
     );
     assert!(
-        body.contains("② 凭据"),
-        "the Chinese credentials heading must be rendered: {body}"
+        body.contains("凭据"),
+        "the Chinese credentials tab must be rendered: {body}"
     );
     assert!(
         !body.contains("Credentials"),
@@ -6180,4 +6179,953 @@ async fn admin_ui_referers_summary_endpoint_keeps_the_site_scope() {
         loc.contains("/login"),
         "the redirect must point at the login, got: {loc}"
     );
+}
+
+// ── §19c — The wide, tabbed form pages (issue #386) ──────────────────────────
+
+/// The ids of the panels a page renders, in document order.
+fn panel_ids(body: &str) -> Vec<String> {
+    let doc = Html::parse_document(body);
+    let sel = Selector::parse("[data-tab-panel]").expect("the selector parses");
+    doc.select(&sel)
+        .map(|el| {
+            el.value()
+                .attr("data-tab-panel")
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+/// The ids of the tabs a page's strip carries, in document order.
+fn tab_ids(body: &str) -> Vec<String> {
+    let doc = Html::parse_document(body);
+    let sel = Selector::parse("[data-tab-link]").expect("the selector parses");
+    doc.select(&sel)
+        .map(|el| {
+            el.value()
+                .attr("data-tab-link")
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+/// The panel with the given id.
+fn panel<'a>(doc: &'a Html, id: &str) -> Option<scraper::ElementRef<'a>> {
+    let sel = Selector::parse(&format!("[data-tab-panel=\"{id}\"]")).expect("the selector parses");
+    doc.select(&sel).next()
+}
+
+/// Whether the element carries the `hidden` attribute.
+fn is_hidden(el: &scraper::ElementRef) -> bool {
+    el.value().attr("hidden").is_some()
+}
+
+/// The submit button of a form page.
+fn submit_button<'a>(doc: &'a Html) -> Option<scraper::ElementRef<'a>> {
+    // The header carries the logout form, so the button is looked up
+    // in the page's own `<main>`.
+    let sel = Selector::parse("main form button[type=submit]").expect("the selector parses");
+    doc.select(&sel).next()
+}
+
+/// Create a site and return its name.
+async fn make_site(client: &AdminClient, name: &str) {
+    let page = client
+        .get("/sites/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    client
+        .post_form(
+            "/sites/new",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("name", name),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+/// The five admin form pages use the **wide** layout (issue #386).
+///
+/// The site form was already wide (issue #383); the domain, tunnel,
+/// certificate and DNS forms were still in a 672-pixel column. One
+/// model for every form page means one look for the operator.
+#[tokio::test]
+async fn every_admin_form_page_uses_the_wide_layout() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "wide-site").await;
+
+    for path in [
+        "/sites/new",
+        "/sites/edit?name=wide-site",
+        "/domains/new",
+        "/tun/new",
+        "/certs/new",
+        "/dns/new",
+    ] {
+        let body = client.get(path).await.unwrap().text().await.unwrap();
+        assert_wide_main(&body);
+    }
+}
+
+/// The form pages carry the tabs and the panels the issue defines.
+///
+/// The site form has five, the domain and the DNS forms two each; the
+/// tunnel and the certificate forms have a single panel and no tab
+/// strip at all.
+#[tokio::test]
+async fn the_form_pages_carry_their_tabs_and_panels() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "tabbed-site").await;
+
+    // The site form: five tabs.
+    let body = client
+        .get("/sites/edit?name=tabbed-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        tab_ids(&body),
+        vec!["basic", "limiter", "cdn", "bots", "pages"],
+        "the site form must carry its five tabs"
+    );
+    assert_eq!(
+        panel_ids(&body),
+        vec!["basic", "limiter", "cdn", "bots", "pages"],
+        "the site form must carry its five panels"
+    );
+
+    // The domain form: two tabs.
+    let body = client
+        .get("/domains/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        tab_ids(&body),
+        vec!["basic", "cert"],
+        "the domain form must carry its two tabs"
+    );
+    assert_eq!(panel_ids(&body), vec!["basic", "cert"]);
+
+    // The DNS form: two tabs.
+    let body = client.get("/dns/new").await.unwrap().text().await.unwrap();
+    assert_eq!(
+        tab_ids(&body),
+        vec!["basic", "credentials"],
+        "the DNS form must carry its two tabs"
+    );
+    assert_eq!(panel_ids(&body), vec!["basic", "credentials"]);
+
+    // The tunnel form: no tab strip, one panel.
+    let body = client.get("/tun/new").await.unwrap().text().await.unwrap();
+    assert!(
+        tab_ids(&body).is_empty(),
+        "the tunnel form must not draw a tab strip: {body}"
+    );
+    assert_eq!(
+        panel_ids(&body),
+        vec!["fields"],
+        "the tunnel form must have exactly one panel"
+    );
+
+    // The certificate form: no tab strip, one panel.
+    let body = client
+        .get("/certs/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        tab_ids(&body).is_empty(),
+        "the certificate form must not draw a tab strip: {body}"
+    );
+    assert_eq!(
+        panel_ids(&body),
+        vec!["fields"],
+        "the certificate form must have exactly one panel"
+    );
+}
+
+/// The submit button lives **outside** every panel.
+///
+/// The action bar is the last thing in the form and carries no panel of
+/// its own: the operator sees the button on every tab.
+#[tokio::test]
+async fn the_submit_button_lives_outside_every_panel() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "action-bar-site").await;
+
+    for path in [
+        "/sites/edit?name=action-bar-site",
+        "/domains/new",
+        "/tun/new",
+        "/certs/new",
+        "/dns/new",
+    ] {
+        let body = client.get(path).await.unwrap().text().await.unwrap();
+        let doc = Html::parse_document(&body);
+        assert!(
+            submit_button(&doc).is_some(),
+            "{path} must render a submit button"
+        );
+        // The button sits in the action bar, and the action bar sits
+        // outside every panel: no submit button is inside a panel.
+        assert_eq!(
+            doc.select(
+                &Selector::parse("[data-tab-action-bar] button[type=submit]")
+                    .expect("the selector parses")
+            )
+            .count(),
+            1,
+            "{path} must render the submit button in its action bar"
+        );
+        assert_eq!(
+            doc.select(
+                &Selector::parse("[data-tab-panel] button[type=submit]")
+                    .expect("the selector parses")
+            )
+            .count(),
+            0,
+            "the submit button of {path} must not sit inside a panel"
+        );
+    }
+}
+
+/// The error summary sits outside every panel, so it is on every tab.
+#[tokio::test]
+async fn the_error_summary_lives_outside_every_panel() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    // An empty backend fails the validation.
+    let page = client
+        .get("/sites/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    let body = client
+        .post_form(
+            "/sites/new",
+            &[("backend", ""), ("name", "broken-site"), ("_csrf", &csrf)],
+        )
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let doc = Html::parse_document(&body);
+    let sel = Selector::parse("[data-tab-error]").expect("the selector parses");
+    assert!(
+        doc.select(&sel).next().is_some(),
+        "the failed submission must render an error summary"
+    );
+    assert_eq!(
+        doc.select(
+            &Selector::parse("[data-tab-panel] [data-tab-error]").expect("the selector parses")
+        )
+        .count(),
+        0,
+        "the error summary must not sit inside a panel"
+    );
+    // It is inside the form, though: the operator submits from there.
+    assert_eq!(
+        doc.select(&Selector::parse("form [data-tab-error]").expect("the selector parses"))
+            .count(),
+        1,
+        "the error summary must be inside the form"
+    );
+}
+
+/// A failed site submission comes back to the panel that has the error.
+#[tokio::test]
+async fn the_site_form_comes_back_to_the_panel_with_the_error() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let page = client
+        .get("/sites/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    let body = client
+        .post_form(
+            "/sites/new?tab=limiter",
+            &[("backend", ""), ("name", "broken-site"), ("_csrf", &csrf)],
+        )
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let doc = Html::parse_document(&body);
+    let basic = panel(&doc, "basic").expect("the site form must have a basic panel");
+    let limiter = panel(&doc, "limiter").expect("the site form must have a limiter panel");
+    assert!(
+        !is_hidden(&basic),
+        "the panel that holds the offending field must be the open one"
+    );
+    assert!(is_hidden(&limiter), "the other panels must stay hidden");
+}
+
+/// The `?tab=` query parameter opens the panel it names.
+#[tokio::test]
+async fn the_tab_deep_link_opens_the_panel_it_names() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "deep-link-site").await;
+
+    let body = client
+        .get("/sites/edit?name=deep-link-site&tab=limiter")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    assert!(
+        !is_hidden(&panel(&doc, "limiter").expect("the limiter panel")),
+        "the named panel must be open"
+    );
+    for id in ["basic", "cdn", "bots", "pages"] {
+        assert!(
+            is_hidden(&panel(&doc, id).expect("the panel must exist")),
+            "the panel {id} must stay hidden"
+        );
+    }
+
+    // The domain form answers the same way.
+    let body = client
+        .get("/domains/new?tab=cert")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    assert!(
+        !is_hidden(&panel(&doc, "cert").expect("the cert panel")),
+        "the named panel must be open"
+    );
+    assert!(is_hidden(&panel(&doc, "basic").expect("the basic panel")));
+}
+
+/// A tab the page does not know falls back to the first one.
+#[tokio::test]
+async fn an_unknown_tab_falls_back_to_the_first_panel() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let body = client
+        .get("/sites/new?tab=no-such-tab")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    assert!(
+        !is_hidden(&panel(&doc, "basic").expect("the basic panel")),
+        "an unknown tab must fall back to the first one"
+    );
+    assert!(is_hidden(
+        &panel(&doc, "limiter").expect("the limiter panel")
+    ));
+}
+
+/// Every tab is a real link to the same page (issue #386).
+///
+/// The tab strip works without JavaScript: the links carry the tab and
+/// the query the page itself needs.
+#[tokio::test]
+async fn the_tab_links_carry_the_tab_and_the_page_path() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "link-site").await;
+
+    let body = client
+        .get("/sites/edit?name=link-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    let sel = Selector::parse("[data-tab-link]").expect("the selector parses");
+    let links: Vec<_> = doc.select(&sel).collect();
+    assert_eq!(links.len(), 5, "the site form must have five tabs");
+    for link in links {
+        let href = link.value().attr("href").unwrap_or_default();
+        assert!(
+            href.contains("tab="),
+            "every tab must carry the tab in its URL: {href}"
+        );
+        assert!(
+            href.starts_with("/sites/edit") && href.contains("name=link-site"),
+            "the tab must point at the page it belongs to: {href}"
+        );
+    }
+}
+
+/// The action bar sticks to the bottom of the view and has a solid
+/// background.
+///
+/// The bar sits over the content that scrolls behind it, so a
+/// translucent background would let the page show through.
+#[tokio::test]
+async fn the_action_bar_sticks_to_the_bottom_of_the_view() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    for path in [
+        "/sites/new",
+        "/domains/new",
+        "/tun/new",
+        "/certs/new",
+        "/dns/new",
+    ] {
+        let body = client.get(path).await.unwrap().text().await.unwrap();
+        let doc = Html::parse_document(&body);
+        let sel = Selector::parse("[data-tab-action-bar]").expect("the selector parses");
+        let bar = doc
+            .select(&sel)
+            .next()
+            .unwrap_or_else(|| panic!("{path} must render an action bar"));
+        let classes: Vec<&str> = bar
+            .value()
+            .attr("class")
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        assert!(
+            classes.contains(&"sticky") && classes.contains(&"bottom-0"),
+            "the action bar of {path} must stick to the bottom: {classes:?}"
+        );
+        assert!(
+            classes.iter().any(|c| c.starts_with("bg-")),
+            "the action bar of {path} must have a background: {classes:?}"
+        );
+        assert!(
+            classes
+                .iter()
+                .any(|c| c.starts_with("dark:bg-") && !c.contains("/")),
+            "the action bar of {path} must have an opaque dark background: {classes:?}"
+        );
+    }
+}
+
+/// Without JavaScript the page is a scrolling form again.
+///
+/// The `<noscript>` rules show every panel and hide the tab strip, so
+/// the operator sees all the fields at once and the form still submits.
+#[tokio::test]
+async fn the_form_pages_fall_back_to_a_scrolling_form_without_javascript() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let body = client
+        .get("/sites/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        body.contains("<noscript>"),
+        "the page must carry the no-JavaScript fallback"
+    );
+    assert!(
+        body.contains("[data-tab-panel]{display:block !important}"),
+        "every panel must be shown without JavaScript: {body}"
+    );
+    assert!(
+        body.contains("[data-tab-strip]{display:none !important}"),
+        "the tab strip must be hidden without JavaScript: {body}"
+    );
+}
+
+/// A panel groups its fields into a twelve-column grid.
+///
+/// The grid is how a panel splits its fields into a left and a right
+/// group; `items-start` keeps a group from stretching to the height of
+/// the other.
+#[tokio::test]
+async fn the_panels_group_their_fields_in_a_twelve_column_grid() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "grid-site").await;
+
+    let body = client
+        .get("/sites/edit?name=grid-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+
+    let grid = Selector::parse(r#"[class*="lg:grid-cols-12"]"#).expect("the selector parses");
+    let grids: Vec<_> = doc.select(&grid).collect();
+    assert!(
+        !grids.is_empty(),
+        "the panels must group their fields in a twelve-column grid: {body}"
+    );
+    let has_both = grids.iter().any(|g| {
+        !g.select(&Selector::parse(r#"[class*="lg:col-span-5"]"#).unwrap())
+            .next()
+            .is_none()
+            && !g
+                .select(&Selector::parse(r#"[class*="lg:col-span-7"]"#).unwrap())
+                .next()
+                .is_none()
+    });
+    assert!(
+        has_both,
+        "the grid must hold a left (5) and a right (7) group: {body}"
+    );
+    assert!(
+        grids.iter().any(|g| g
+            .value()
+            .attr("class")
+            .unwrap_or_default()
+            .contains("items-start")),
+        "the grid must carry items-start"
+    );
+}
+
+/// The buttons say what they do, and the cancel link goes back to the
+/// list the form belongs to.
+#[tokio::test]
+async fn the_form_buttons_say_create_or_update() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "button-site").await;
+
+    // A tunnel and a domain to edit.
+    let page = client.get("/tun/new").await.unwrap().text().await.unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    client
+        .post_form("/tun/new", &[("name", "button-tun"), ("_csrf", &csrf)])
+        .await
+        .unwrap();
+    let page = client
+        .get("/domains/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    client
+        .post_form(
+            "/domains/new",
+            &[
+                ("domain", "button.example.com"),
+                ("site_name", "button-site"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // The new pages create.
+    for path in [
+        "/sites/new",
+        "/domains/new",
+        "/tun/new",
+        "/certs/new",
+        "/dns/new",
+    ] {
+        let body = client.get(path).await.unwrap().text().await.unwrap();
+        let doc = Html::parse_document(&body);
+        let button = submit_button(&doc).expect("the page must render a submit button");
+        let label: String = button.text().collect::<String>().trim().to_string();
+        assert_eq!(label, "Create", "the new page of {path} must say Create");
+    }
+
+    // The edit pages update.
+    for path in [
+        "/sites/edit?name=button-site",
+        "/domains/button.example.com/edit",
+        "/tun/edit?name=button-tun",
+    ] {
+        let body = client.get(path).await.unwrap().text().await.unwrap();
+        let doc = Html::parse_document(&body);
+        let button = submit_button(&doc).expect("the page must render a submit button");
+        let label: String = button.text().collect::<String>().trim().to_string();
+        assert_eq!(label, "Update", "the edit page of {path} must say Update");
+    }
+
+    // Every cancel link points at its own list.
+    for (path, list) in [
+        ("/sites/new", "/sites"),
+        ("/domains/new", "/domains"),
+        ("/tun/new", "/tun"),
+        ("/certs/new", "/certs"),
+        ("/dns/new", "/dns"),
+    ] {
+        let body = client.get(path).await.unwrap().text().await.unwrap();
+        let doc = Html::parse_document(&body);
+        let bar = doc
+            .select(&Selector::parse("[data-tab-action-bar]").unwrap())
+            .next()
+            .expect("the page must render an action bar");
+        let cancel = bar
+            .select(&Selector::parse("a").unwrap())
+            .next()
+            .expect("the action bar must carry a cancel link");
+        assert_eq!(
+            cancel.value().attr("href"),
+            Some(list),
+            "the cancel link of {path} must point at {list}"
+        );
+    }
+}
+
+/// The site's domain modal is a **narrow** shell, not a whole page.
+///
+/// The modal is a small form: it has no page navigation and no tab
+/// strip, but it carries the same fields as the wide page.
+#[tokio::test]
+async fn the_site_domains_modal_is_a_narrow_shell() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "modal-site").await;
+
+    let body = client
+        .get("/api/site/modal-site/domains/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    // No page chrome.
+    for fragment in ["<html", "<head", "<header"] {
+        assert!(
+            !body.contains(fragment),
+            "the modal must not carry the page's {fragment}: {body}"
+        );
+    }
+
+    // No tab strip — the modal is a single column.
+    assert!(
+        tab_ids(&body).is_empty(),
+        "the modal must not draw a tab strip: {body}"
+    );
+
+    // But the fields are there, and they are the very same ones the
+    // wide page renders.
+    let doc = Html::parse_document(&body);
+    assert!(
+        doc.select(&Selector::parse(r#"input[name="domain"]"#).unwrap())
+            .next()
+            .is_some(),
+        "the modal must carry the domain input: {body}"
+    );
+    assert!(
+        doc.select(&Selector::parse(r#"input[name="site_name"]"#).unwrap())
+            .next()
+            .is_some(),
+        "the modal must carry the hidden site_name field: {body}"
+    );
+
+    // The wide page renders the same field names.
+    let page = client
+        .get("/domains/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for name in [
+        "domain",
+        "site_name",
+        "enabled",
+        "auto_issue",
+        "dns_provider",
+    ] {
+        assert!(
+            page.contains(&format!(r#"name="{name}""#)),
+            "the wide page must carry the field {name}"
+        );
+        assert!(
+            body.contains(&format!(r#"name="{name}""#)),
+            "the modal must carry the field {name}"
+        );
+    }
+}
+
+/// The panels stay in the DOM: a hidden panel's inputs still submit.
+///
+/// The site form carries the rate-limit policy and the bot list in
+/// panels of their own. A submission that leaves one of them hidden
+/// must still save both — a hidden panel is not a disabled one.
+#[tokio::test]
+async fn a_hidden_panel_still_submits_its_fields() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "hidden-panel-site").await;
+
+    // The limiter and the bots panels are hidden on the page — the
+    // browser submits the form anyway.
+    let page = client
+        .get("/sites/edit?name=hidden-panel-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&page);
+    assert!(
+        is_hidden(&panel(&doc, "limiter").expect("the limiter panel")),
+        "the limiter panel is not the open one"
+    );
+
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    let resp = client
+        .post_form(
+            "/sites/edit?name=hidden-panel-site",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("rate_limit_enabled", "on"),
+                ("rate_limit_req_limit", "17"),
+                ("rate_limit_bots_applied", "1"),
+                ("rate_limit_bot_googlebot", "on"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status().as_u16(),
+        302,
+        "the submission must be accepted"
+    );
+
+    // Both landed in the database.
+    let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
+    let limit: i64 = conn
+        .query_row(
+            "SELECT req_limit FROM site_rate_limits WHERE site_name = ?1",
+            ["hidden-panel-site"],
+            |r| r.get(0),
+        )
+        .expect("the policy must be stored");
+    assert_eq!(limit, 17, "the policy of a hidden panel must be saved");
+
+    let bots: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM site_rate_limit_bots WHERE site_name = ?1",
+            ["hidden-panel-site"],
+            |r| r.get(0),
+        )
+        .expect("the bot list must be stored");
+    assert_eq!(bots, 1, "the bot list of a hidden panel must be saved");
+}
+
+/// The site's bot table lives in a panel of its own.
+///
+/// The list used to share a grid with the sticky column, which could
+/// slide over the table and swallow its clicks. The panels make the
+/// table a sibling of everything else instead.
+#[tokio::test]
+async fn the_bot_table_lives_in_a_panel_of_its_own() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "bot-panel-site").await;
+
+    let body = client
+        .get("/sites/edit?name=bot-panel-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    let bots = panel(&doc, "bots").expect("the site form must have a bots panel");
+    assert!(
+        !bots
+            .select(&Selector::parse("[data-bot-row]").unwrap())
+            .next()
+            .is_none(),
+        "the bot table must live in the bots panel"
+    );
+    // No sticky column any more: the panels replaced it.
+    assert!(
+        doc.select(&Selector::parse(r#"[class*="lg:sticky"]"#).unwrap())
+            .next()
+            .is_none(),
+        "the site form must not keep the sticky column"
+    );
+}
+
+/// A failed submission opens the panel that holds the offending field.
+///
+/// The site form's fields live in five panels, and the error names the
+/// field it belongs to (issue #386): the rate-limit numbers live in the
+/// limiter panel, the provider and the origin guard in the CDN panel.
+/// The operator has to see the field they have to fix.
+#[tokio::test]
+async fn the_site_form_opens_the_panel_of_the_offending_field() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "panel-site").await;
+
+    let page = client
+        .get("/sites/edit?name=panel-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+
+    // A rate-limit number out of range → the limiter panel.
+    let body = client
+        .post_form(
+            "/sites/edit?name=panel-site",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("rate_limit_enabled", "on"),
+                ("rate_limit_req_limit", "999999999"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    assert!(
+        !is_hidden(&panel(&doc, "limiter").expect("the limiter panel")),
+        "the panel that holds the offending number must be the open one"
+    );
+    assert!(
+        is_hidden(&panel(&doc, "basic").expect("the basic panel")),
+        "the other panels must stay hidden"
+    );
+
+    // A source range that is not a CIDR → the CDN panel.
+    let body = client
+        .post_form(
+            "/sites/edit?name=panel-site",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("origin_allow", "not-a-cidr"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    assert!(
+        !is_hidden(&panel(&doc, "cdn").expect("the cdn panel")),
+        "the panel that holds the offending range must be the open one"
+    );
+    assert!(
+        is_hidden(&panel(&doc, "basic").expect("the basic panel")),
+        "the other panels must stay hidden"
+    );
+}
+
+/// The tab travels with the submission in a hidden field.
+///
+/// The script keeps the field in sync with the open panel, so a failed
+/// submission comes back to the panel the operator was on — even when
+/// the switch happened in the browser and the form's action still
+/// carries the tab the page was rendered with.
+#[tokio::test]
+async fn the_form_pages_post_the_tab_they_are_on() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    for (path, tab) in [
+        ("/sites/new", "basic"),
+        ("/domains/new", "basic"),
+        ("/dns/new", "basic"),
+    ] {
+        let body = client.get(path).await.unwrap().text().await.unwrap();
+        let doc = Html::parse_document(&body);
+        let field = doc
+            .select(&Selector::parse(r#"input[name="tab"]"#).unwrap())
+            .next()
+            .unwrap_or_else(|| panic!("{path} must carry the tab in a hidden field"));
+        assert_eq!(
+            field.value().attr("value"),
+            Some(tab),
+            "the hidden field of {path} must carry the open tab"
+        );
+    }
+}
+
+/// The tabbed forms do not let the browser block the submission.
+///
+/// A control that the browser cannot see — a `required` field in a
+/// hidden panel — would make the browser refuse to submit the form,
+/// and it cannot show the operator why. The server validates every
+/// field of these forms instead.
+#[tokio::test]
+async fn the_tabbed_forms_do_not_let_the_browser_block_the_submission() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    for path in ["/sites/new", "/domains/new", "/dns/new"] {
+        let body = client.get(path).await.unwrap().text().await.unwrap();
+        let doc = Html::parse_document(&body);
+        let form = doc
+            .select(&Selector::parse("main form").expect("the selector parses"))
+            .next()
+            .unwrap_or_else(|| panic!("{path} must render a form"));
+        assert!(
+            form.value().attr("novalidate").is_some(),
+            "the form of {path} must not let the browser block the submission"
+        );
+    }
 }

@@ -47,57 +47,155 @@ Two things about askama 0.16 that the templates rely on:
 
 ## Wide form pages
 
-A form with more than a handful of fields gets the **wide layout**:
-the same `max-w-7xl` the list pages use, a 12-column grid inside it,
-and the buttons in a sticky left column.
+**Every** form page in the admin is a **wide, tabbed page** (issue
+#386): the same `max-w-7xl` the list pages use, a tab strip, one panel
+per group of fields, and an action bar that lives outside every panel.
 
 ```html
 <main class="px-4 py-6 md:px-6 lg:px-8 max-w-7xl mx-auto">
-  <form method="POST" action="…" class="card p-6">
-    {% include "components/_csrf.html" %}
-    <div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-0 items-start">
-      <div class="lg:col-span-5 lg:row-span-4 lg:sticky lg:top-20 space-y-5">
-        …the short fields and the buttons…
-      </div>
-      <div class="lg:col-span-7 space-y-6">…the long sections…</div>
-    </div>
+  <div class="mb-6">…the back link, the title, the subtitle…</div>
 
-    <div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-6 mt-6">
-      <div class="lg:col-span-12">…a full-width section…</div>
-    </div>
+  <form method="POST" action="…&amp;tab={{ active_tab }}" class="card p-6">
+    {% include "components/_csrf.html" %}
+    {% include "views/<resource>/_form_fields.html" %}
   </form>
 </main>
+```
+
+The shared fragment carries, from top to bottom:
+
+```html
+{# the tab strip — only when the form has more than one panel #}
+<div data-tab-strip class="mb-6 border-b border-slate-200 dark:border-slate-700">
+  <nav role="tablist" aria-labelledby="…-form-title" class="flex gap-6 -mb-px">
+    <a href="?tab=basic" data-tab-link="basic" role="tab"
+       aria-controls="…-panel-basic"
+       aria-selected="{% if active_tab == "basic" %}true{% else %}false{% endif %}"
+       tabindex="{% if active_tab == "basic" %}0{% else %}-1{% endif %}"
+       class="…border-b-2…">{{ lang.t("….tabs.basic") }}</a>
+    …
+  </nav>
+</div>
+
+{# one panel per group of fields #}
+<section id="…-panel-basic" data-tab-panel="basic" role="tabpanel"
+         {% if active_tab != "basic" %}hidden{% endif %} class="space-y-6">
+  …
+</section>
+
+{# the error summary — outside every panel #}
+{% if let Some(e) = error %}
+<div data-tab-error role="alert" class="…">…</div>
+{% endif %}
+
+{# the action bar — outside every panel #}
+<div data-tab-action-bar class="sticky bottom-0 z-10 -mx-6 mt-6 px-6 py-3
+     flex gap-2 bg-white dark:bg-gray-800 border-t border-slate-200 dark:border-slate-700">
+  <button type="submit" class="…">…</button>
+  <a href="/<resource>" class="…">{{ lang.t("common.cancel") }}</a>
+</div>
 ```
 
 - **`max-w-7xl`, not `max-w-2xl`.** A narrow column turns a short
   field into a 1200-pixel input box and leaves the rest of the screen
   empty.
-- **`items-start` on the grid** — a grid item that stretched to the
-  height of its row could not stick.
-- **The left column spans every row of its grid** (`lg:row-span-4`). A
-  grid item's `position: sticky` only reaches inside the area it
-  occupies: a left column that stopped at the first row would take the
-  buttons out of the viewport as soon as the operator scrolled down.
-  The rows below the right column are empty, so the grid carries no
-  row gap of its own (`gap-y-0`) — the gap would be dead space.
-- **The buttons live in the left column.** A form is longer than the
-  viewport, and a button at the bottom of it is a scroll away from
-  the field the operator is editing.
-- **The full-width sections live in a grid of their own.** A sticky
-  grid item is constrained by its grid **container**, not by its own
-  area: a full-width section inside the same grid would slide *under*
-  the sticky column, covering the first rows of a table and swallowing
-  their clicks. A second grid keeps the sticky column inside its own
-  section.
-- **The grid goes in the shared fragment**, not in the page templates.
-  A form that both a "new" and an "edit" page include has one
-  fragment; a layout written in the pages would have to be copied
+- **The action bar is outside every panel.** The operator sees the
+  button on every tab, and the bar is `sticky bottom-0` with an
+  opaque background, so the content that scrolls behind it does not
+  show through. The DNS form has no card around it and therefore uses
+  the page's own background (`bg-white dark:bg-slate-900`); the forms
+  that live in a card use the card's.
+- **The error summary is outside every panel too.** The error may
+  belong to a field of another tab, so the summary has to be readable
+  no matter which tab is open. A field-level error is rendered next to
+  the field as well.
+- **Every panel stays in the DOM.** A panel is hidden with the
+  `hidden` attribute, never with `disabled` on its inputs: a hidden
+  panel's fields still take part in the submission, so the site form
+  saves its policy and its bot list even when those panels are closed.
+- **A tabbed form carries `novalidate`.** The browser refuses to
+  submit a form whose `required` control it cannot show — and a control
+  in a hidden panel is one it cannot show. The browser would block the
+  submission with a message the operator never sees, so the tabbed
+  forms turn its validation off and the server validates every field.
+- **The tab travels with the submission in a hidden field.** The
+  `<input type="hidden" name="tab">` carries the open tab; the script
+  keeps it in sync when the operator switches panels, so a failed
+  submission comes back to the panel they were on. The field rides in
+  the body, which the server reads before the query string, so it wins
+  over the tab the form's action was rendered with.
+- **The grid is how a panel groups its fields**, not how the panels
+  are laid out. A panel that has two groups of fields uses a
+  `lg:grid-cols-12` container with a `lg:col-span-5` and a
+  `lg:col-span-7` child, and the container carries `items-start`.
+- **The layout goes in the shared fragment**, not in the page
+  templates. A form that both a "new" and an "edit" page include has
+  one fragment; a layout written in the pages would have to be copied
   into each of them.
 
-The precedent is `pages/settings/edit.html` (the wide layout and the
-sticky column); the site form (`views/sites/_form_fields.html`) adds
-the second grid, because it has full-width sections below the two
-columns.
+### The tab
+
+The tab is a **query parameter**: `?tab=<id>`. The server reads it and
+picks the panel; an unknown or missing value falls back to the page's
+first tab. The tab strip's links are real links to the same page with
+a different `?tab=`, so a deep link, a refresh and the back button all
+work without any client-side JavaScript.
+
+`assets/app.js` takes over the *switch* only: it intercepts the click,
+flips the panels' `hidden` attribute, moves the tab's accent classes
+onto the tab that is now open, updates `aria-selected` and the roving
+`tabindex`, writes the new URL with `history.pushState` and keeps the
+hidden `tab` field in sync. The page never reloads, so what the
+operator typed stays where it is. The left and right arrow keys move
+between the tabs, `Home` and `End` jump to the first and the last one;
+an arrow-key move replaces the history entry instead of adding one.
+A `popstate` listener follows the back button, so the URL and the open
+panel never disagree.
+
+Without JavaScript the page falls back to the scrolling form it used
+to be. The rules live in a `<noscript>` block in `layouts/base.html`:
+
+```html
+<noscript>
+  <style>
+    [data-tab-panel]{display:block !important}
+    [data-tab-strip]{display:none !important}
+  </style>
+</noscript>
+```
+
+A browser that runs scripts never parses the content of a `<noscript>`
+element, so the rules apply to exactly the browsers that need them.
+
+### The forms that use the model
+
+| Form page | Tabs | Panels |
+| --- | --- | --- |
+| `/sites/new`, `/sites/edit` | basic / limiter / cdn / bots / pages | five |
+| `/domains/new`, `/domains/{domain}/edit` | basic / cert | two |
+| `/dns/new`, `/dns/{name}/edit` | basic / credentials | two |
+| `/tun/new`, `/tun/edit` | — | one |
+| `/certs/new` | — | one |
+
+A form with a single panel draws **no** tab strip: the strip would be
+decoration.
+
+### One set of fields, two shells
+
+The domain form is rendered in two places: the wide page and the modal
+of the site's domain page (`GET /api/site/{site}/domains/new`). The
+**fields** live in `views/domains/_fields.html` and
+`views/domains/_cert_fields.html`; the two shells include them:
+
+- `views/domains/_form_fields.html` — the wide shell: the tab strip,
+  the two panels, the error summary and the action bar.
+- `views/domains/_form_fields_narrow.html` — the narrow shell: one
+  column of the same fields, the error summary and its own buttons.
+  It carries the `<form>` itself — the modal has no page around it.
+
+The modal's shell therefore has no tab strip and no page navigation,
+and the fields it renders are the very same ones the page renders:
+the field names and the DOM ids cannot drift apart.
 
 ## Mutations
 

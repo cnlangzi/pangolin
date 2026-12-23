@@ -99,6 +99,9 @@ pub struct SitesNewTemplate<'a> {
     /// Every provider of the registry — the dropdown is built from
     /// this list.
     pub providers: Vec<ProviderOption>,
+    /// The tab that is open (issue #386): one of `basic`, `limiter`,
+    /// `cdn`, `bots`, `pages`. The server picks it from `?tab=`.
+    pub active_tab: &'a str,
     /// The interface language this page is rendered in.
     pub lang: Lang,
 }
@@ -166,6 +169,28 @@ impl<'a> SitesNewTemplate<'a> {
     pub fn checked_bot_count(&self) -> usize {
         pangolin_core::bot::checked_bot_count(&self.rate_limit_bots, &self.known_bots)
     }
+
+    /// The site's name, percent-encoded for a URL.
+    ///
+    /// A site name is whatever the operator typed — the form only
+    /// rejects an empty one — so it has to be encoded before it goes
+    /// into a query string (issue #386).
+    pub fn site_name_encoded(&self) -> String {
+        let name = self.site.as_ref().map(|s| s.name.as_str()).unwrap_or("");
+        urlencoding::encode(name).into_owned()
+    }
+
+    /// The URL of one tab of the form (issue #386).
+    ///
+    /// Every tab is a real link, so the page works without JavaScript
+    /// and a deep link survives a refresh. The URL keeps the query the
+    /// page itself needs — the edit page has to name the site it edits.
+    pub fn tab_url(&self, tab: &str) -> String {
+        if self.action == "update" {
+            return format!("/sites/edit?name={}&tab={tab}", self.site_name_encoded());
+        }
+        format!("/sites/new?tab={tab}")
+    }
 }
 
 // ─── Edit page (GET /sites/edit?name=…) ──────────────────────────────────────
@@ -192,6 +217,9 @@ pub struct SitesEditTemplate<'a> {
     /// Every provider of the registry — the dropdown is built from
     /// this list.
     pub providers: Vec<ProviderOption>,
+    /// The tab that is open (issue #386): one of `basic`, `limiter`,
+    /// `cdn`, `bots`, `pages`. The server picks it from `?tab=`.
+    pub active_tab: &'a str,
     /// The interface language this page is rendered in.
     pub lang: Lang,
 }
@@ -259,6 +287,28 @@ impl<'a> SitesEditTemplate<'a> {
     pub fn checked_bot_count(&self) -> usize {
         pangolin_core::bot::checked_bot_count(&self.rate_limit_bots, &self.known_bots)
     }
+
+    /// The site's name, percent-encoded for a URL.
+    ///
+    /// A site name is whatever the operator typed — the form only
+    /// rejects an empty one — so it has to be encoded before it goes
+    /// into a query string (issue #386).
+    pub fn site_name_encoded(&self) -> String {
+        let name = self.site.as_ref().map(|s| s.name.as_str()).unwrap_or("");
+        urlencoding::encode(name).into_owned()
+    }
+
+    /// The URL of one tab of the form (issue #386).
+    ///
+    /// Every tab is a real link, so the page works without JavaScript
+    /// and a deep link survives a refresh. The URL keeps the query the
+    /// page itself needs — the edit page has to name the site it edits.
+    pub fn tab_url(&self, tab: &str) -> String {
+        if self.action == "update" {
+            return format!("/sites/edit?name={}&tab={tab}", self.site_name_encoded());
+        }
+        format!("/sites/new?tab={tab}")
+    }
 }
 
 // ─── Table view (HTMX partial, GET /api/sites/table) ──────────────────────────
@@ -296,6 +346,9 @@ pub struct SitesFormFieldsView<'a> {
     /// Every provider of the registry — the dropdown is built from
     /// this list.
     pub providers: Vec<ProviderOption>,
+    /// The tab that is open (issue #386): one of `basic`, `limiter`,
+    /// `cdn`, `bots`, `pages`. The server picks it from `?tab=`.
+    pub active_tab: &'a str,
     /// The interface language this page is rendered in.
     pub lang: Lang,
 }
@@ -362,5 +415,27 @@ impl<'a> SitesFormFieldsView<'a> {
     /// other two form structs use.
     pub fn checked_bot_count(&self) -> usize {
         pangolin_core::bot::checked_bot_count(&self.rate_limit_bots, &self.known_bots)
+    }
+
+    /// The site's name, percent-encoded for a URL.
+    ///
+    /// A site name is whatever the operator typed — the form only
+    /// rejects an empty one — so it has to be encoded before it goes
+    /// into a query string (issue #386).
+    pub fn site_name_encoded(&self) -> String {
+        let name = self.site.as_ref().map(|s| s.name.as_str()).unwrap_or("");
+        urlencoding::encode(name).into_owned()
+    }
+
+    /// The URL of one tab of the form (issue #386).
+    ///
+    /// Every tab is a real link, so the page works without JavaScript
+    /// and a deep link survives a refresh. The URL keeps the query the
+    /// page itself needs — the edit page has to name the site it edits.
+    pub fn tab_url(&self, tab: &str) -> String {
+        if self.action == "update" {
+            return format!("/sites/edit?name={}&tab={tab}", self.site_name_encoded());
+        }
+        format!("/sites/new?tab={tab}")
     }
 }

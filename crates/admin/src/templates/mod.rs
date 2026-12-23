@@ -25,6 +25,11 @@
 //! - `SitesTableView`         → `views/sites/_table.html`
 //! - `SitesFormFieldsView`    → `views/sites/_form_fields.html`
 //!
+//! The domain form is the one exception: its four templates (the new
+//! page, the edit page and the two shells) share their fields through
+//! the `domain_form_template!` macro in `templates/domains.rs`, so the
+//! struct names do not follow the file paths one for one.
+//!
 //! (The convention deviates for the auth login page, which is one-off:
 //! `LoginTemplate` → `pages/auth/login.html`.)
 
@@ -52,8 +57,8 @@ pub use dns::{
     DnsProvidersNewTemplate,
 };
 pub use domains::{
-    DomainsEditTemplate, DomainsFormFieldsView, DomainsListTemplate, DomainsNewTemplate,
-    DomainsTableView, SiteDomainsTableView, SiteDomainsTemplate,
+    DomainsEditTemplate, DomainsFormFieldsView, DomainsFormNarrowView, DomainsListTemplate,
+    DomainsNewTemplate, DomainsTableView, SiteDomainsTableView, SiteDomainsTemplate,
 };
 pub use logs::{
     BotHistoryFilter, BotHistorySummary, BotLogsHistoryTemplate, BotLogsStatsTemplate,

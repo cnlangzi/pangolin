@@ -9,15 +9,21 @@
       <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7"/></svg>
       {{ lang.t("common.back_to_sites") }}
     </a>
-    <h1 class="mt-2 text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">{{ lang.t("sites.new.title") }}</h1>
+    <h1 id="site-form-title" class="mt-2 text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">{{ lang.t("sites.new.title") }}</h1>
     <p class="text-slate-600 dark:text-slate-300 text-sm md:text-base mt-1">
       {{ lang.t("sites.new.subtitle") }}
     </p>
   </div>
 
-  {# The form body carries the grid and the buttons — see
-     views/sites/_form_fields.html. #}
-  <form method="POST" action="/sites/new" class="card p-6" data-backend-form>
+  {# The form body carries the tabs, the panels and the buttons — see
+     views/sites/_form_fields.html. The `tab` rides along in the action
+     so a failed submission comes back to the tab the operator was on. #}
+  {# `novalidate`: the browser must not refuse to submit the form because
+     a control it cannot show is empty. A panel that is not the open one
+     is `hidden`, and a `required` control inside it would block the
+     submit with a message the operator never sees. The server validates
+     every field of these forms anyway. #}
+  <form method="POST" novalidate action="/sites/new?tab={{ active_tab }}" class="card p-6" data-backend-form>
     {% include "components/_csrf.html" %}
     {% include "views/sites/_form_fields.html" %}
   </form>

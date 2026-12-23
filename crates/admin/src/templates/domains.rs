@@ -1,10 +1,12 @@
 //! Domains templates — list, new, edit, site_domains, table view, form fields view.
 //!
-//! Each struct has its own fields + methods so the new.html and edit.html
-//! pages can both include `views/domains/_form_fields.html` (askama
-//! renders the include with the parent struct's context). The fields
-//! and methods are duplicated across `DomainsNewTemplate`,
-//! `DomainsEditTemplate`, and `DomainsFormFieldsView`.
+//! The domain form has four templates — the new page, the edit page,
+//! the wide shell and the narrow shell (the modal of the site's domain
+//! page) — and every one of them renders the same fields. Askama
+//! resolves `self.field` against the struct that includes the
+//! fragment, so each of the four structs carries the whole set of
+//! fields and methods; the `domain_form_template!` macro writes that
+//! set once. See the macro's own comment below.
 
 use askama::Template;
 
@@ -54,188 +56,167 @@ impl<'a> DomainsListTemplate<'a> {
     }
 }
 
+// ─── The domain form ──────────────────────────────────────────────────────────
+//
+// The domain form has four templates: the new page, the edit page, the
+// wide shell (`views/domains/_form_fields.html`) and the narrow shell
+// (`views/domains/_form_fields_narrow.html` — the modal of the site's
+// domain page). All four render the **same** fields, so that the page
+// and the modal cannot drift apart (issue #386).
+//
+// Askama resolves `self.field` against the struct that includes the
+// fragment, so every one of the four structs has to carry the whole set
+// of fields and the whole set of methods. The macro below writes that
+// set once — the same shape the sites form spells out three times, but
+// four times over would be too much copy-paste to review.
+
+/// The fields of the domain form, and the methods its templates read.
+///
+/// `$path` is the template the struct renders.
+macro_rules! domain_form_template {
+    ($name:ident, $path:literal) => {
+        #[derive(Template)]
+        #[template(path = $path)]
+        pub struct $name<'a> {
+            pub sites: Vec<Site>,
+            /// Available DNS providers, for the DNS-01 association dropdown.
+            pub dns_providers: Vec<DnsProvider>,
+            pub error: Option<&'a str>,
+            pub active_nav: &'a str,
+            /// When set, the site dropdown is pre-selected to this value
+            /// (used when creating from a site sub-page).
+            pub preselected_site: Option<String>,
+            /// Flattened preselected site name for template convenience.
+            pub preselected_site_name: Option<String>,
+            /// Pre-selected DNS provider name (from editing an existing domain).
+            pub dns_provider_value: String,
+            /// Whether the auto_issue checkbox should render as checked.
+            pub auto_issue_checked: bool,
+            /// The domain being edited — `None` on the "new" form. It is
+            /// the primary key, so the edit form renders it read-only.
+            pub edit_domain: Option<String>,
+            pub current_auto_issue: bool,
+            /// Whether the `enabled` checkbox should render as checked.
+            pub enabled_checked: bool,
+            /// Pre-selected challenge kind (issue #55). One of
+            /// `"auto"` (NULL — the planner picks), `"http-01"`,
+            /// `"dns-01"`, `"dns-persist-01"`. Empty string means
+            /// "auto" (the default).
+            pub challenge_kind_value: String,
+            /// `"create"` on the new page, `"update"` on the edit page.
+            pub action: &'a str,
+            /// The tab that is open (issue #386): `basic` or `cert`.
+            pub active_tab: &'a str,
+            /// The interface language this page is rendered in.
+            pub lang: Lang,
+        }
+
+        impl<'a> $name<'a> {
+            /// The URL the form posts to.
+            ///
+            /// The edit form posts to the API endpoint the domain row
+            /// lives behind; the `tab` rides along so a failed
+            /// submission comes back to the panel the operator was on.
+            pub fn form_action(&self) -> String {
+                if let Some(domain) = &self.edit_domain {
+                    return format!(
+                        "/api/domains/{}/edit?tab={}",
+                        urlencoding::encode(domain),
+                        self.active_tab
+                    );
+                }
+                if self.preselected_site_name.is_some() {
+                    // The modal of a site's domain page.
+                    return "/api/domains".to_string();
+                }
+                format!("/domains/new?tab={}", self.active_tab)
+            }
+
+            /// The label of the submit button.
+            pub fn submit_label(&self) -> Cow<'static, str> {
+                if self.action == "update" {
+                    self.lang.t("common.update")
+                } else {
+                    self.lang.t("common.create")
+                }
+            }
+
+            /// The URL of one tab of the form (issue #386).
+            ///
+            /// Every tab is a real link, so the page works without
+            /// JavaScript and a deep link survives a refresh.
+            pub fn tab_url(&self, tab: &str) -> String {
+                if let Some(domain) = &self.edit_domain {
+                    return format!("/domains/{}/edit?tab={}", urlencoding::encode(domain), tab);
+                }
+                format!("/domains/new?tab={tab}")
+            }
+
+            /// Returns true if the given site name matches the preselected site.
+            pub fn is_site_preselected(&self, site_name: &str) -> bool {
+                self.preselected_site_name.as_deref() == Some(site_name)
+            }
+
+            pub fn lock_site(&self) -> bool {
+                self.edit_domain.is_some() || self.preselected_site_name.is_some()
+            }
+            pub fn lock_domain(&self) -> bool {
+                self.edit_domain.is_some()
+            }
+            pub fn is_dns_provider_selected(&self, name: &str) -> bool {
+                self.dns_provider_value == name
+            }
+            /// True if the given challenge kind matches the form's current
+            /// selection. The empty string is treated as "auto" (NULL).
+            pub fn is_challenge_kind_selected(&self, kind: &str) -> bool {
+                is_challenge_kind_selected(&self.challenge_kind_value, kind)
+            }
+            /// `http-01` must be disabled when the domain is a wildcard
+            /// (issue #55 / RFC 8555 §8.3). The new form has no domain
+            /// yet, so the option starts enabled and the inline script
+            /// in the certificate fields toggles it as the operator
+            /// types.
+            pub fn http01_disabled(&self) -> bool {
+                http01_disabled_for(self.edit_domain.as_deref())
+            }
+            pub fn edit_domain_value(&self) -> &str {
+                self.edit_domain.as_deref().unwrap_or("")
+            }
+            pub fn preselected_site_name_value(&self) -> &str {
+                self.preselected_site_name.as_deref().unwrap_or("")
+            }
+            pub fn enabled_checked(&self) -> bool {
+                self.enabled_checked
+            }
+            /// Where the operator lands after a successful submit.
+            pub fn next_redirect(&self) -> String {
+                if let Some(site) = &self.preselected_site_name {
+                    return format!("/site/{}/domains", site);
+                }
+                "/domains".to_string()
+            }
+        }
+    };
+}
+
 // ─── New page (GET /domains/new) ───────────────────────────────────────────────
 
-#[derive(Template)]
-#[template(path = "pages/domains/new.html")]
-pub struct DomainsNewTemplate<'a> {
-    pub sites: Vec<Site>,
-    /// Available DNS providers, for the DNS-01 association dropdown.
-    pub dns_providers: Vec<DnsProvider>,
-    pub error: Option<&'a str>,
-    pub active_nav: &'a str,
-    /// When set, the site dropdown is pre-selected to this value
-    /// (used when creating from a site sub-page).
-    pub preselected_site: Option<String>,
-    /// Flattened preselected site name for template convenience.
-    pub preselected_site_name: Option<String>,
-    /// Pre-selected DNS provider name (from editing an existing domain).
-    pub dns_provider_value: String,
-    /// Whether the auto_issue checkbox should render as checked.
-    /// Defaults to `false` for the "new" form.
-    pub auto_issue_checked: bool,
-    /// Always `None` for the "new" page. Present so the shared
-    /// `views/domains/_form_fields.html` compiles in the new context.
-    pub edit_domain: Option<String>,
-    pub current_auto_issue: bool,
-    /// Whether the `enabled` checkbox should render as checked.
-    /// Defaults to `true` for the "new" form (matches the historical
-    /// `handle_create` behaviour that always inserted with
-    /// `enabled = true`).
-    pub enabled_checked: bool,
-    /// Pre-selected challenge kind (issue #55). One of
-    /// `"auto"` (NULL — the planner picks), `"http-01"`,
-    /// `"dns-01"`, `"dns-persist-01"`. Empty string means
-    /// "auto" (the default).
-    pub challenge_kind_value: String,
-    /// The interface language this page is rendered in.
-    pub lang: Lang,
-}
-
-impl<'a> DomainsNewTemplate<'a> {
-    pub fn is_site_preselected(&self, site_name: &str) -> bool {
-        self.preselected_site_name.as_deref() == Some(site_name)
-    }
-
-    pub fn form_action(&self) -> String {
-        if self.edit_domain.is_some() {
-            return format!(
-                "/api/domains/{}/edit",
-                self.edit_domain.as_deref().unwrap_or("")
-            );
-        }
-        if self.preselected_site_name.is_some() {
-            return "/api/domains".to_string();
-        }
-        "/domains/new".to_string()
-    }
-
-    pub fn submit_label(&self) -> Cow<'static, str> {
-        self.lang.t("common.save")
-    }
-    pub fn lock_site(&self) -> bool {
-        self.preselected_site_name.is_some()
-    }
-    pub fn lock_domain(&self) -> bool {
-        false
-    }
-    pub fn is_dns_provider_selected(&self, name: &str) -> bool {
-        self.dns_provider_value == name
-    }
-    /// True if the given challenge kind matches the form's current
-    /// selection. The empty string is treated as "auto" (NULL).
-    pub fn is_challenge_kind_selected(&self, kind: &str) -> bool {
-        is_challenge_kind_selected(&self.challenge_kind_value, kind)
-    }
-    /// `http-01` must be disabled when the domain is a wildcard
-    /// (issue #55 / RFC 8555 §8.3). For the "new" form the
-    /// domain-name input is empty at render time, so the option
-    /// is initially enabled; the inline script in
-    /// `_form_fields.html` toggles the `disabled` attribute as the
-    /// user types. The `http01_disabled` method on this struct
-    /// always returns `false` for that reason.
-    pub fn http01_disabled(&self) -> bool {
-        false
-    }
-    pub fn edit_domain_value(&self) -> &str {
-        ""
-    }
-    pub fn preselected_site_name_value(&self) -> &str {
-        self.preselected_site_name.as_deref().unwrap_or("")
-    }
-    pub fn enabled_checked(&self) -> bool {
-        self.enabled_checked
-    }
-    pub fn next_redirect(&self) -> String {
-        if let Some(site) = &self.preselected_site_name {
-            return format!("/site/{}/domains", site);
-        }
-        "/domains".to_string()
-    }
-}
+domain_form_template!(DomainsNewTemplate, "pages/domains/new.html");
 
 // ─── Edit page (GET /domains/{domain}/edit) ────────────────────────────────────
 
-#[derive(Template)]
-#[template(path = "pages/domains/edit.html")]
-pub struct DomainsEditTemplate<'a> {
-    pub sites: Vec<Site>,
-    pub dns_providers: Vec<DnsProvider>,
-    pub error: Option<&'a str>,
-    pub active_nav: &'a str,
-    pub preselected_site: Option<String>,
-    pub preselected_site_name: Option<String>,
-    pub dns_provider_value: String,
-    pub auto_issue_checked: bool,
-    pub edit_domain: Option<String>,
-    pub current_auto_issue: bool,
-    /// Whether the `enabled` checkbox should render as checked.
-    /// Populated from the existing row's `enabled` flag when
-    /// rendering the edit page.
-    pub enabled_checked: bool,
-    /// Pre-selected challenge kind (issue #55). One of
-    /// `"auto"` (NULL — the planner picks), `"http-01"`,
-    /// `"dns-01"`, `"dns-persist-01"`. Empty string means
-    /// "auto" (the default).
-    pub challenge_kind_value: String,
-    /// The interface language this page is rendered in.
-    pub lang: Lang,
-}
+domain_form_template!(DomainsEditTemplate, "pages/domains/edit.html");
 
-impl<'a> DomainsEditTemplate<'a> {
-    pub fn is_site_preselected(&self, site_name: &str) -> bool {
-        self.preselected_site_name.as_deref() == Some(site_name)
-    }
+// ─── Form fields view (the wide shell, shared by new + edit) ───────────────────
 
-    pub fn form_action(&self) -> String {
-        if let Some(domain) = &self.edit_domain {
-            return format!("/api/domains/{}/edit", domain);
-        }
-        if self.preselected_site_name.is_some() {
-            return "/api/domains".to_string();
-        }
-        "/domains/new".to_string()
-    }
+domain_form_template!(DomainsFormFieldsView, "views/domains/_form_fields.html");
 
-    pub fn submit_label(&self) -> Cow<'static, str> {
-        self.lang.t("common.save")
-    }
-    pub fn lock_site(&self) -> bool {
-        self.edit_domain.is_some() || self.preselected_site_name.is_some()
-    }
-    pub fn lock_domain(&self) -> bool {
-        self.edit_domain.is_some()
-    }
-    pub fn is_dns_provider_selected(&self, name: &str) -> bool {
-        self.dns_provider_value == name
-    }
-    /// True if the given challenge kind matches the form's current
-    /// selection. The empty string is treated as "auto" (NULL).
-    pub fn is_challenge_kind_selected(&self, kind: &str) -> bool {
-        is_challenge_kind_selected(&self.challenge_kind_value, kind)
-    }
-    /// `http-01` must be disabled when the domain is a wildcard
-    /// (issue #55 / RFC 8555 §8.3). For the edit form the domain
-    /// is fixed (primary key), so the disabled state is static.
-    pub fn http01_disabled(&self) -> bool {
-        http01_disabled_for(self.edit_domain.as_deref())
-    }
-    pub fn edit_domain_value(&self) -> &str {
-        self.edit_domain.as_deref().unwrap_or("")
-    }
-    pub fn preselected_site_name_value(&self) -> &str {
-        self.preselected_site_name.as_deref().unwrap_or("")
-    }
-    pub fn enabled_checked(&self) -> bool {
-        self.enabled_checked
-    }
-    pub fn next_redirect(&self) -> String {
-        if let Some(site) = &self.preselected_site_name {
-            return format!("/site/{}/domains", site);
-        }
-        "/domains".to_string()
-    }
-}
+// ─── The narrow shell — the modal of the site's domain page ────────────────────
+
+domain_form_template!(
+    DomainsFormNarrowView,
+    "views/domains/_form_fields_narrow.html"
+);
 
 // ─── Site-specific domains page (GET /site/{name}/domains) ────────────────────
 
@@ -304,81 +285,4 @@ pub struct SiteDomainsTableView<'a> {
     pub active_nav: &'a str,
     /// The interface language this page is rendered in.
     pub lang: Lang,
-}
-
-// ─── Form fields view (shared by new + edit) ──────────────────────────────────
-
-#[derive(Template)]
-#[template(path = "views/domains/_form_fields.html")]
-pub struct DomainsFormFieldsView<'a> {
-    pub sites: Vec<Site>,
-    pub dns_providers: Vec<DnsProvider>,
-    pub error: Option<&'a str>,
-    pub active_nav: &'a str,
-    pub preselected_site: Option<String>,
-    pub preselected_site_name: Option<String>,
-    pub dns_provider_value: String,
-    pub auto_issue_checked: bool,
-    pub edit_domain: Option<String>,
-    pub current_auto_issue: bool,
-    pub enabled_checked: bool,
-    pub challenge_kind_value: String,
-    /// The interface language this page is rendered in.
-    pub lang: Lang,
-}
-
-impl<'a> DomainsFormFieldsView<'a> {
-    /// Returns true if the given site name matches the preselected site.
-    pub fn is_site_preselected(&self, site_name: &str) -> bool {
-        self.preselected_site_name.as_deref() == Some(site_name)
-    }
-
-    pub fn form_action(&self) -> String {
-        if let Some(domain) = &self.edit_domain {
-            return format!("/api/domains/{}/edit", domain);
-        }
-        if self.preselected_site_name.is_some() {
-            return "/api/domains".to_string();
-        }
-        "/domains/new".to_string()
-    }
-
-    pub fn submit_label(&self) -> Cow<'static, str> {
-        self.lang.t("common.save")
-    }
-    pub fn lock_site(&self) -> bool {
-        self.edit_domain.is_some() || self.preselected_site_name.is_some()
-    }
-    pub fn lock_domain(&self) -> bool {
-        self.edit_domain.is_some()
-    }
-    pub fn is_dns_provider_selected(&self, name: &str) -> bool {
-        self.dns_provider_value == name
-    }
-    /// True if the given challenge kind matches the form's current
-    /// selection. The empty string is treated as "auto" (NULL).
-    pub fn is_challenge_kind_selected(&self, kind: &str) -> bool {
-        is_challenge_kind_selected(&self.challenge_kind_value, kind)
-    }
-    /// `http-01` must be disabled when the domain is a wildcard
-    /// (issue #55 / RFC 8555 §8.3). Mirrors
-    /// `DomainsEditTemplate::http01_disabled`.
-    pub fn http01_disabled(&self) -> bool {
-        http01_disabled_for(self.edit_domain.as_deref())
-    }
-    pub fn edit_domain_value(&self) -> &str {
-        self.edit_domain.as_deref().unwrap_or("")
-    }
-    pub fn preselected_site_name_value(&self) -> &str {
-        self.preselected_site_name.as_deref().unwrap_or("")
-    }
-    pub fn enabled_checked(&self) -> bool {
-        self.enabled_checked
-    }
-    pub fn next_redirect(&self) -> String {
-        if let Some(site) = &self.preselected_site_name {
-            return format!("/site/{}/domains", site);
-        }
-        "/domains".to_string()
-    }
 }

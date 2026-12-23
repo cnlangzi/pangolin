@@ -239,7 +239,7 @@ async fn the_edit_page_renders_a_checkbox_per_known_bot() {
     .unwrap();
 
     let body = html_of(
-        super::super::pages::render_edit_page(&app, Some("a".to_string()), "csrf", Lang::En)
+        super::super::pages::render_edit_page(&app, Some("a".to_string()), "csrf", Lang::En, None)
             .await
             .unwrap(),
     )

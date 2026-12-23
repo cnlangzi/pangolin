@@ -1,0 +1,72 @@
+{# views/domains/_fields.html — the domain's identity fields. #}
+{# A stateless fragment, included by the wide shell                       #}
+{# (views/domains/_form_fields.html) and by the narrow shell             #}
+{# (views/domains/_form_fields_narrow.html) — the fields exist once, so #}
+{# the page and the modal cannot drift apart (issue #386).               #}
+{# Requires parent context fields: sites, error, preselected_site,        #}
+{#   preselected_site_name, edit_domain, enabled_checked, lang.          #}
+{#
+   The certificate settings live in the sibling fragment
+   `views/domains/_cert_fields.html`: the wide shell puts them in their
+   own tab, the narrow shell stacks them under these.
+#}
+
+    {# The fields are short, so they stack in one column instead of
+       stretching across the whole wide page. #}
+    <div class="max-w-xl space-y-4">
+      {# Optional redirect target after a successful submit. Used to land the
+         user back on the site_domains page when the form was opened from
+         there. `handle_create` validates this against /* before use. #}
+      <input type="hidden" name="next" value="{{ self.next_redirect() }}">
+
+      <div>
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-name">{{ lang.t("domains.form.domain_name") }}</label>
+        {% if self.lock_domain() %}
+          {# Edit mode: domain is the primary key, render as read-only text + hidden field. #}
+          <div class="flex items-center gap-2">
+            <code class="px-3 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg text-sm font-mono text-slate-700 dark:text-slate-200 flex-1 truncate">{{ self.edit_domain_value() }}</code>
+          </div>
+          <input type="hidden" name="domain" value="{{ self.edit_domain_value() }}">
+          <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("domains.form.domain_locked") }}</p>
+        {% else %}
+          <input type="text" name="domain" id="domain-name" required
+            placeholder="example.com"
+            class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+        {% endif %}
+    </div>
+
+    <div>
+      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-site">{{ lang.t("common.site") }}</label>
+      {% if self.lock_site() %}
+        {# Site is locked when editing, or when invoked from a site-specific
+           sub-page. Render as read-only text + hidden field so the value
+           still gets POSTed. #}
+        <div class="px-3 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg text-sm text-slate-700 dark:text-slate-200 font-mono">
+          {{ self.preselected_site_name_value() }}
+        </div>
+        <input type="hidden" name="site_name" value="{{ self.preselected_site_name_value() }}">
+        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("domains.form.site_fixed") }}</p>
+      {% else %}
+        <select name="site_name" id="domain-site" required
+          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+          <option value="">{{ lang.t("domains.form.select_site") }}</option>
+          {% for site in sites %}
+          <option value="{{ site.name }}"{% if self.is_site_preselected(site.name) %} selected{% endif %}>{{ site.name }} — {{ site.backend }}</option>
+          {% endfor %}
+        </select>
+      {% endif %}
+    </div>
+
+    <div>
+      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-enabled">{{ lang.t("common.status") }}</label>
+      <label class="inline-flex items-center gap-2">
+        <input type="checkbox" name="enabled" value="1" id="domain-enabled"
+          {% if self.enabled_checked() %}checked{% endif %}
+          class="rounded border-slate-300 text-accent-600 focus:ring-accent-500">
+        <span class="text-sm text-slate-700 dark:text-slate-200">
+          {{ lang.t("domains.form.enabled") }}
+          <span class="text-xs text-slate-500 dark:text-slate-400">{{ lang.t("domains.form.enabled_hint") }}</span>
+        </span>
+      </label>
+    </div>
+    </div>

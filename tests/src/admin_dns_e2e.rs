@@ -83,8 +83,10 @@ async fn dns_new_page_renders_all_panels() {
     assert!(body.contains(r#"data-kind-panel="aliyun""#));
     assert!(body.contains(r#"data-kind-panel="tencent""#));
 
-    // Form has CSRF and the action
-    assert!(body.contains(r#"action="/dns/new""#));
+    // Form has CSRF and the action. The action carries the tab, so a
+    // failed submission comes back to the panel the operator was on
+    // (issue #386).
+    assert!(body.contains(r#"action="/dns/new?tab=basic""#));
     assert!(body.contains(r#"name="_csrf""#));
 
     // Name input has the /v-safe pattern (escaped hyphen)
