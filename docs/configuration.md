@@ -560,7 +560,7 @@ binary. They live in the `system_config` singleton row.
 
 | Field                  | Type              | Default      | Notes |
 | ---------------------- | ----------------- | ------------ | ----- |
-| `provider`             | `direct` \| `cloudflare` \| `custom_lb` | `direct` | The front CDN / load balancer in front of the deployment. It decides both how the visitor's IP is resolved and where the published source-IP ranges come from. `direct` → the TCP peer is the visitor. `cloudflare` → the `CF-Connecting-IP` / `CF-Connecting-IPv6` headers. `custom_lb` → the header names configured below. The column was named `frontend_mode` before V10; the values are unchanged. |
+| `provider`             | `direct` \| `cloudflare` \| `fastly` \| `cloudfront` \| `bunny` \| `akamai` \| `azure_front_door` \| `cdn77` \| `aliyun` \| `aliyun_esa` \| `tencent_cdn` \| `edgeone` \| `custom_lb` | `direct` | The front CDN / load balancer in front of the deployment. It decides both how the visitor's IP is resolved and where the published source-IP ranges come from. `direct` → the TCP peer is the visitor. Every other provider but `custom_lb` names its own header in the registry — see [design/provider.md](design/provider.md) for the table. `custom_lb` → the header names configured below. The column was named `frontend_mode` before V10; the values `direct`, `cloudflare` and `custom_lb` are unchanged, and V22 added the ten that came with it. |
 | `pgl_headers_enabled`  | `bool`            | `true`       | Master switch for the four `P-*` gateway headers (`P-Known-Bot`, `P-Client-Ip`, `P-Client-Country`, `P-Client-Region`). When off, the headers are not added — their names are still stripped from the incoming request, so a client can never impersonate them. |
 | `client_ip_header`     | `string \| null`  | `null`       | The first-level header carrying the visitor's IP. Used in `custom_lb` mode only. |
 | `client_country_header`| `string \| null`  | `null`       | The first-level header carrying the country code. Used in `custom_lb` mode only. |
@@ -569,7 +569,7 @@ binary. They live in the `system_config` singleton row.
 
 The three header keys are independent: a configured key is read, an
 unconfigured key yields an empty value. They apply to `custom_lb`
-mode only — `cloudflare` mode uses the built-in `CF-*` names and
+mode only — every provider of the registry names its own header and
 `direct` mode uses the TCP peer.
 
 The gateway-header contract (which headers are sent, how the client

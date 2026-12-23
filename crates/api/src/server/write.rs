@@ -982,11 +982,11 @@ pub async fn put_site_provider(ctx: &Ctx<'_>, site: &str) -> ApiResponse {
     // The API is a machine-facing surface: its JSON error bodies stay
     // in English.
     let parsed = admin::routes::provider::parse_site_provider(&params, admin::i18n::Lang::En);
-    if let Some(msg) = &parsed.error {
+    if let Some(e) = &parsed.error {
         return ApiResponse::error(&ApiError::unprocessable(
-            "provider_invalid",
-            msg.clone(),
-            Some("provider"),
+            e.code,
+            e.message.clone(),
+            Some(e.field),
         ));
     }
     {
@@ -1061,6 +1061,16 @@ pub async fn put_site_origin_allow(ctx: &Ctx<'_>, site: &str) -> ApiResponse {
     };
     let mut cidrs = Vec::with_capacity(body.cidrs.len());
     for raw in &body.cidrs {
+        // A default route matches every address: it is not a range,
+        // it is "allow the whole internet". The guard's allowlist is
+        // the one place where that must be refused.
+        if pangolin_core::cidr::is_default_route(raw) {
+            return ApiResponse::error(&ApiError::unprocessable(
+                "cidr_default_route",
+                format!("The source range '{raw}' is a default route — it matches every address."),
+                Some("cidrs"),
+            ));
+        }
         match pangolin_core::cidr::normalize_cidr(raw) {
             Ok(c) => cidrs.push(c),
             Err(e) => {

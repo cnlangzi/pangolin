@@ -230,5 +230,28 @@ pub fn normalize_cidr(cidr: &str) -> Result<String, String> {
     set.insert(cidr)
 }
 
+/// Whether `cidr` is a **default route** — `0.0.0.0/0` or `::/0`.
+///
+/// A default route matches every address of its family, so it is not
+/// a range: it is "allow everything".
+///
+/// The origin guard refuses one. A provider's range endpoint that
+/// goes offline answers with a notice and the two default routes,
+/// and a guard that collected them would stop guarding — silently,
+/// and in the direction of letting the whole internet through.
+///
+/// The check lives here rather than in [`CidrSet::insert`] because
+/// the rate limiter's own IP rules are a different thing: a
+/// `0.0.0.0/0` **blacklist** entry there means "block everything",
+/// and it is legal.
+pub fn is_default_route(cidr: &str) -> bool {
+    let trimmed = cidr.trim();
+    // A bare address is never a default route — only a `/0` range is.
+    let Some((_addr, prefix)) = trimmed.rsplit_once('/') else {
+        return false;
+    };
+    matches!(prefix.trim().parse::<u8>(), Ok(0))
+}
+
 #[cfg(test)]
 mod tests;

@@ -362,6 +362,82 @@ async fn the_origin_allow_list_is_replaced() {
 }
 
 #[tokio::test]
+async fn a_site_provider_of_the_registry_is_written() {
+    // The write goes through the same parser as the admin form, so
+    // every provider of the registry is accepted.
+    let server = start_api().await;
+    create_site(&server, "example").await;
+    let body = serde_json::json!({ "provider": "cloudfront" }).to_string();
+    let (status, json) = server
+        .call("PUT", "/api/v1/site_providers/example", body.as_bytes())
+        .await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["provider"], "cloudfront");
+
+    // The read-back carries the same value.
+    let (status, json) = server
+        .call("GET", "/api/v1/site_providers/example", b"")
+        .await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["provider"], "cloudfront");
+}
+
+#[tokio::test]
+async fn an_unknown_site_provider_is_refused_with_the_registry_list() {
+    let server = start_api().await;
+    create_site(&server, "example").await;
+    let body = serde_json::json!({ "provider": "bogus" }).to_string();
+    let (status, json) = server
+        .call("PUT", "/api/v1/site_providers/example", body.as_bytes())
+        .await;
+    assert_eq!(status, 422, "{json}");
+    assert_eq!(error_code(&json), "provider_invalid");
+    let message = json["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("bogus"), "{message}");
+    // The message lists every provider of the registry.
+    for key in pangolin_core::ProviderKey::all() {
+        assert!(message.contains(key.as_str()), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_default_route_is_refused_as_a_manual_range() {
+    // A default route matches every address — the guard's allowlist
+    // must never hold one.
+    let server = start_api().await;
+    create_site(&server, "example").await;
+    let body = serde_json::json!({ "cidrs": ["0.0.0.0/0"] }).to_string();
+    let (status, json) = server
+        .call("PUT", "/api/v1/site_origin_allow/example", body.as_bytes())
+        .await;
+    assert_eq!(status, 422, "{json}");
+    assert_eq!(error_code(&json), "cidr_default_route");
+
+    // The site's list is untouched.
+    let (status, json) = server
+        .call("GET", "/api/v1/site_origin_allow/example", b"")
+        .await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["cidrs"], serde_json::json!([]));
+}
+
+/// The same bad input must answer the same way on both write paths:
+/// a dashboard branches on the code, never on the message.
+#[tokio::test]
+async fn a_default_route_is_refused_the_same_way_on_both_write_paths() {
+    let server = start_api().await;
+    create_site(&server, "example").await;
+    let body = serde_json::json!({ "origin_allow": ["0.0.0.0/0"] }).to_string();
+    let (status, json) = server
+        .call("PUT", "/api/v1/site_providers/example", body.as_bytes())
+        .await;
+    assert_eq!(status, 422, "{json}");
+    assert_eq!(error_code(&json), "cidr_default_route");
+    // The field names the input of **this** request's body.
+    assert_eq!(json["error"]["field"], "origin_allow");
+}
+
+#[tokio::test]
 async fn a_reputation_key_is_kept_and_can_be_cleared() {
     let server = start_api().await;
     let body = serde_json::json!({ "abuseipdb_api_key": "key-1" }).to_string();

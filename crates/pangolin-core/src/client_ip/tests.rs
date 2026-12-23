@@ -348,6 +348,139 @@ fn authoritative_custom_lb_without_key_is_none() {
     );
 }
 
+// ── The registry-driven providers ──────────────────────────────
+
+/// A `Single` provider: the header's whole value is the address.
+#[test]
+fn authoritative_fastly_reads_its_own_header() {
+    assert_eq!(
+        resolve_authoritative(
+            &cfg(ProviderKey::Fastly),
+            peer(1, 2, 3, 4),
+            headers(vec![("Fastly-Client-IP", "203.0.113.7")])
+        ),
+        Some("203.0.113.7".parse::<IpAddr>().unwrap())
+    );
+}
+
+/// A `Single` provider whose header holds a chain parses nothing —
+/// the whole value has to be one address.
+#[test]
+fn authoritative_fastly_ignores_a_chain() {
+    assert_eq!(
+        resolve_authoritative(
+            &cfg(ProviderKey::Fastly),
+            peer(1, 2, 3, 4),
+            headers(vec![("Fastly-Client-IP", "198.51.100.1, 203.0.113.7")])
+        ),
+        None
+    );
+}
+
+/// A `ChainLast` provider: the **last** entry of the chain is the
+/// visitor's, because the CDN appends it.
+#[test]
+fn authoritative_cloudfront_takes_the_last_entry_of_the_chain() {
+    assert_eq!(
+        resolve_authoritative(
+            &cfg(ProviderKey::CloudFront),
+            peer(1, 2, 3, 4),
+            headers(vec![("X-Forwarded-For", "198.51.100.1, 203.0.113.7")])
+        ),
+        Some("203.0.113.7".parse::<IpAddr>().unwrap())
+    );
+}
+
+/// The visitor's own forged entry is the **leftmost** one — the
+/// rightmost is the address CloudFront saw.
+#[test]
+fn authoritative_cloudfront_ignores_a_forged_leftmost_entry() {
+    assert_eq!(
+        resolve_authoritative(
+            &cfg(ProviderKey::CloudFront),
+            peer(1, 2, 3, 4),
+            headers(vec![("X-Forwarded-For", "192.0.2.66, 198.51.100.9")])
+        ),
+        Some("198.51.100.9".parse::<IpAddr>().unwrap())
+    );
+}
+
+/// A chain whose last entry does not parse: the resolver walks left
+/// and takes the first entry that does.
+#[test]
+fn authoritative_cloudfront_skips_an_unparseable_last_entry() {
+    assert_eq!(
+        resolve_authoritative(
+            &cfg(ProviderKey::CloudFront),
+            peer(1, 2, 3, 4),
+            headers(vec![("X-Forwarded-For", "198.51.100.9, unknown")])
+        ),
+        Some("198.51.100.9".parse::<IpAddr>().unwrap())
+    );
+}
+
+/// A chain that holds no address at all yields nothing — the
+/// visitor's address is unknown, which is not the same as "the
+/// peer".
+#[test]
+fn authoritative_cloudfront_without_a_parseable_entry_is_none() {
+    assert_eq!(
+        resolve_authoritative(
+            &cfg(ProviderKey::CloudFront),
+            peer(1, 2, 3, 4),
+            headers(vec![("X-Forwarded-For", "unknown, also-unknown")])
+        ),
+        None
+    );
+}
+
+/// The Tencent CDN is a `ChainLast` provider too.
+#[test]
+fn authoritative_tencent_cdn_takes_the_last_entry_of_the_chain() {
+    assert_eq!(
+        resolve_authoritative(
+            &cfg(ProviderKey::TencentCdn),
+            peer(1, 2, 3, 4),
+            headers(vec![("X-Forwarded-For", "198.51.100.1, 203.0.113.7")])
+        ),
+        Some("203.0.113.7".parse::<IpAddr>().unwrap())
+    );
+}
+
+/// The EdgeOne header is a single address, and the chain next to it
+/// is not consulted.
+#[test]
+fn authoritative_edgeone_reads_its_own_header() {
+    assert_eq!(
+        resolve_authoritative(
+            &cfg(ProviderKey::EdgeOne),
+            peer(1, 2, 3, 4),
+            headers(vec![("EO-Connecting-IP", "203.0.113.7")])
+        ),
+        Some("203.0.113.7".parse::<IpAddr>().unwrap())
+    );
+}
+
+/// A provider with no header at all yields nothing — the access log
+/// falls back to the peer.
+#[test]
+fn authoritative_akamai_without_its_header_is_none() {
+    assert_eq!(
+        resolve_authoritative(&cfg(ProviderKey::Akamai), peer(1, 2, 3, 4), headers(vec![])),
+        None
+    );
+}
+
+/// The access log of a `Single` provider falls back to the peer when
+/// the header is absent.
+#[test]
+fn fastly_missing_falls_back_to_peer() {
+    assert_eq!(
+        resolve(&cfg(ProviderKey::Fastly), peer(1, 2, 3, 4), headers(vec![])),
+        "1.2.3.4"
+    );
+}
+
 #[test]
 fn unknown_constant_matches_record_access_log_fallback() {
     // Pin the literal so a future rename of the placeholder

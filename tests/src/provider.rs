@@ -174,7 +174,7 @@ fn the_migration_applies_to_a_fresh_database() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(count, 21, "V1..V21 must be applied");
+    assert_eq!(count, 22, "V1..V22 must be applied");
 
     // The renamed column and the new tables are there.
     let cols: Vec<String> = conn
@@ -226,6 +226,83 @@ fn the_migration_renames_the_column_and_keeps_the_check_constraint() {
     // The seeded row survived the rename.
     let cfg = db::get_system_config(&conn).unwrap();
     assert_eq!(cfg.provider, ProviderKey::Direct);
+}
+
+#[test]
+fn the_migration_extends_the_provider_values_to_the_whole_registry() {
+    // V22: the CHECK constraint of `provider` covers every provider of
+    // the registry, and still refuses a value that is not one.
+    let (_dir, conn) = temp_conn();
+    for key in ProviderKey::all() {
+        conn.execute(
+            "UPDATE system_config SET provider = ?1 WHERE id = 1",
+            rusqlite::params![key.as_str()],
+        )
+        .unwrap_or_else(|e| panic!("{key} must be writable: {e}"));
+        let cfg = db::get_system_config(&conn).unwrap();
+        assert_eq!(cfg.provider, *key);
+    }
+
+    // The per-site override carries the same constraint.
+    for key in ProviderKey::all() {
+        db::upsert_site_provider(
+            &conn,
+            "site-a",
+            &SiteProviderOverride {
+                provider: Some(*key),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{key} must be writable: {e}"));
+    }
+    assert_eq!(db::list_site_providers(&conn).unwrap().len(), 1);
+
+    // An unknown value is still refused — loudly, at the write.
+    let err = conn
+        .execute(
+            "UPDATE system_config SET provider = 'bogus' WHERE id = 1",
+            [],
+        )
+        .expect_err("the CHECK constraint must reject an unknown provider");
+    assert!(
+        format!("{err}").contains("CHECK constraint failed"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_migration_keeps_the_values_of_the_rows_it_carries_over() {
+    // V22: the rebuild copies the rows as they are — the upgrade
+    // changes no node's behaviour.
+    //
+    // The rows are written **before** the migration, so this pins the
+    // copy and not an ordinary round-trip: the database is built at
+    // V21, the rows are inserted, and V22 is applied on top.
+    let mut conn = Connection::open_in_memory().unwrap();
+    pangolin_core::embedded_migrations::run_migrations_up_to(&mut conn, 21).unwrap();
+    conn.execute(
+        "UPDATE system_config SET provider = 'cloudflare' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO site_providers (site_name, provider, client_ip_header, country_header,
+                                     region_header, origin_guard_enabled, updated_at)
+         VALUES ('site-a', 'cloudflare', 'X-Site-IP', NULL, NULL, 1, '2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+
+    pangolin_core::embedded_migrations::run_migrations_up_to(&mut conn, 22).unwrap();
+
+    let cfg = db::get_system_config(&conn).unwrap();
+    assert_eq!(cfg.provider, ProviderKey::Cloudflare);
+    let over = db::get_site_provider(&conn, "site-a")
+        .unwrap()
+        .expect("the site_providers row survived the rebuild");
+    assert_eq!(over.provider, Some(ProviderKey::Cloudflare));
+    assert_eq!(over.client_ip_header.as_deref(), Some("X-Site-IP"));
+    assert_eq!(over.origin_guard_enabled, Some(true));
 }
 
 #[test]
@@ -662,6 +739,150 @@ async fn an_empty_body_keeps_the_stored_ranges() {
     let rows = db::list_provider_ip_lists(&db).unwrap();
     assert_eq!(rows[0].status, "error");
     assert!(rows[0].cidrs.contains("173.245.48.0/20"));
+}
+
+#[tokio::test]
+async fn a_json_range_list_is_fetched_and_becomes_effective() {
+    // A provider whose list is JSON goes through the same fetch: the
+    // body is parsed by the registry's parser, stored, and put in
+    // force.
+    let dir = TempDir::new().unwrap();
+    let app = make_test_app(&dir);
+    let body = r#"{
+        "addresses": ["23.235.32.0/20", "43.249.232.0/20"],
+        "ipv6_addresses": ["2a04:4e40::/32"]
+    }"#;
+    let stub = StubServer::start("HTTP/1.1 200 OK", body).await;
+    let url = stub.url("/public-ip-list");
+
+    let outcome =
+        ngx::provider_ip::fetch_range_list(&app, &stub_client(), ProviderKey::Fastly, &url)
+            .await
+            .expect("the fetch must succeed");
+    assert_eq!(
+        outcome,
+        ngx::provider_ip::FetchOutcome::Updated { ranges: 3 }
+    );
+
+    // The ranges are persisted…
+    {
+        let db = app.db.lock().await;
+        let rows = db::list_provider_ip_lists(&db).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider, ProviderKey::Fastly);
+        assert_eq!(rows[0].status, "ok");
+        assert!(rows[0].cidrs.contains("23.235.32.0/20"));
+    }
+
+    // …and in force, without a restart.
+    let in_force = app.provider_ranges.load_full();
+    let set = in_force
+        .get(&ProviderKey::Fastly)
+        .expect("the provider has a range set");
+    assert_eq!(set.len(), 3);
+    assert!(set.contains("23.235.32.5".parse().unwrap()));
+    assert!(set.contains("2a04:4e40::1".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn a_default_route_in_a_fetched_list_keeps_the_stored_ranges() {
+    // A provider's range endpoint that goes offline answers with a
+    // notice and the two default routes. Collecting them would turn
+    // the guard into "allow the whole internet", so the fetch fails
+    // and the stored ranges stay in force.
+    let dir = TempDir::new().unwrap();
+    let app = make_test_app(&dir);
+
+    let stub = StubServer::start("HTTP/1.1 200 OK", "173.245.48.0/20\n").await;
+    let url = stub.url("/ips-v4");
+    ngx::provider_ip::fetch_range_list(&app, &stub_client(), ProviderKey::Cloudflare, &url)
+        .await
+        .expect("the first fetch must succeed");
+
+    // The placeholder a decommissioned endpoint answers with: the two
+    // default routes. (The notice that comes with them is a malformed
+    // line, so it fails the parse on its own — the default route is
+    // the case that would otherwise be collected silently.)
+    stub.set_response("HTTP/1.1 200 OK", "0.0.0.0/0\n::/0\n");
+    let err =
+        ngx::provider_ip::fetch_range_list(&app, &stub_client(), ProviderKey::Cloudflare, &url)
+            .await
+            .expect_err("the default route must fail the fetch");
+    assert!(err.contains("0.0.0.0/0"), "{err}");
+
+    // The stored ranges are still in force…
+    let in_force = app.provider_ranges.load_full();
+    let set = in_force
+        .get(&ProviderKey::Cloudflare)
+        .expect("the provider has a range set");
+    assert_eq!(set.len(), 1, "the stored ranges must stay in force");
+    assert!(set.contains("173.245.48.5".parse().unwrap()));
+
+    // …and the failure is recorded.
+    let db = app.db.lock().await;
+    let rows = db::list_provider_ip_lists(&db).unwrap();
+    assert_eq!(rows[0].status, "error");
+    assert!(rows[0].cidrs.contains("173.245.48.0/20"));
+    assert!(!rows[0].cidrs.contains("0.0.0.0/0"));
+}
+
+#[test]
+fn a_provider_without_published_ranges_is_guarded_by_the_manual_ranges() {
+    // A provider that publishes no range list is usable: the site's
+    // manual ranges are the whole allowlist.
+    let site = pangolin_core::types::Site {
+        name: "site-a".into(),
+        backend: "http://127.0.0.1:8080".into(),
+        enabled: true,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        host_mode: pangolin_core::types::HostMode::Passthrough,
+        host_custom: None,
+        domain_count: 0,
+    };
+    let global = GlobalProviderConfig {
+        provider: ProviderKey::Direct,
+        ..Default::default()
+    };
+    let overrides = HashMap::from([(
+        "site-a".to_string(),
+        SiteProviderOverride {
+            provider: Some(ProviderKey::Aliyun),
+            origin_guard_enabled: Some(true),
+            ..Default::default()
+        },
+    )]);
+    let ranges = HashMap::from([("site-a".to_string(), vec!["203.0.113.0/24".to_string()])]);
+
+    let indexes = pangolin_core::index::Indexes::build_with_providers(
+        vec![site],
+        vec![],
+        &HashMap::new(),
+        &[],
+        &HashMap::new(),
+        &overrides,
+        &ranges,
+        &global,
+    );
+    let cfg = indexes
+        .providers
+        .get("site-a")
+        .expect("the site has a provider entry");
+    assert_eq!(cfg.provider, ProviderKey::Aliyun);
+    assert!(cfg.origin_guard_enabled);
+    // The provider publishes no ranges, so the manual ones are the
+    // whole allowlist.
+    assert!(!cfg.has_empty_allowlist(&CidrSet::new()));
+    assert!(cfg.allows_peer(Some("203.0.113.7".parse().unwrap()), &CidrSet::new()));
+    assert!(!cfg.allows_peer(Some("192.0.2.7".parse().unwrap()), &CidrSet::new()));
+
+    // The site's header names come from the registry — the request
+    // path snapshots exactly those.
+    let names = indexes
+        .provider_headers
+        .get("site-a")
+        .expect("the site has a header list");
+    assert_eq!(names.as_ref(), &["Ali-Cdn-Real-Ip".to_string()]);
 }
 
 #[tokio::test]

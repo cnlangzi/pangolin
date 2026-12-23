@@ -163,7 +163,7 @@ The global settings, in a singleton row.
 | Column | Type | Purpose |
 | --- | --- | --- |
 | `id` | INTEGER PRIMARY KEY CHECK (id = 1) | Always `1`. The `CHECK` makes a second row an error rather than a silent duplicate. |
-| `provider` | TEXT NOT NULL DEFAULT `'direct'` | Which front CDN or load balancer sits in front of the gateway: `direct` (the TCP peer is the visitor), `cloudflare`, or `custom_lb`. The `CHECK` constraint allows exactly these three. |
+| `provider` | TEXT NOT NULL DEFAULT `'direct'` | Which front CDN or load balancer sits in front of the gateway: `direct` (the TCP peer is the visitor), `cloudflare`, `fastly`, `cloudfront`, `bunny`, `akamai`, `azure_front_door`, `cdn77`, `aliyun`, `aliyun_esa`, `tencent_cdn`, `edgeone` or `custom_lb`. The `CHECK` constraint allows exactly these thirteen (V22 widened it from three). |
 | `pgl_headers_enabled` | INTEGER NOT NULL DEFAULT 1 | Master switch for the four `P-*` gateway headers. When `0` the headers are still stripped from the incoming request but nothing is written back. |
 | `client_ip_header` | TEXT | The header carrying the visitor's IP. Only consulted in `custom_lb` mode. |
 | `client_country_header` | TEXT | The header carrying the visitor's country. Only consulted in `custom_lb` mode. |
@@ -248,7 +248,7 @@ a row whose columns are all `NULL`.
 | Column | Type | Purpose |
 | --- | --- | --- |
 | `site_name` | TEXT PRIMARY KEY | The site this override belongs to. |
-| `provider` | TEXT | The front CDN or load balancer in front of this site. `NULL` inherits the global value. |
+| `provider` | TEXT | The front CDN or load balancer in front of this site — one of the thirteen values `system_config.provider` allows. `NULL` inherits the global value. |
 | `client_ip_header` | TEXT | The header the load balancer sets for the visitor's IP (`custom_lb` only). `NULL` inherits. |
 | `country_header` | TEXT | The header for the visitor's country. `NULL` inherits. |
 | `region_header` | TEXT | The header for the visitor's region. `NULL` inherits. |

@@ -279,7 +279,10 @@ impl RateLimitDto {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteProviderDto {
-    /// The provider key: `direct`, `cloudflare` or `custom_lb`.
+    /// The provider key: one of the registry's provider keys —
+    /// `direct`, `cloudflare`, `fastly`, `cloudfront`, `bunny`,
+    /// `akamai`, `azure_front_door`, `cdn77`, `aliyun`, `aliyun_esa`,
+    /// `tencent_cdn`, `edgeone` or `custom_lb`.
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]

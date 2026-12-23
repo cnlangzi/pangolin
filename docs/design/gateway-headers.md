@@ -116,8 +116,8 @@ never seen by anybody.
 | provider | Authoritative client IP |
 | -------- | ----------------------- |
 | `direct` | the TCP peer (normalized) |
-| `cloudflare` | the Cloudflare-derived address (below) |
 | `custom_lb` | the value of `client_ip_header` (normalized) |
+| every other provider | the address the registry declares (below) |
 
 The provider is the **effective provider of the site being served** —
 the site's own setting when it has one, the global default
@@ -131,16 +131,21 @@ in `P-Client-Ip` would be wrong. The **access log** still falls back
 to the peer, so operators can correlate with the CDN / LB logs; with
 no peer at all the log carries the literal `unknown`.
 
-Cloudflare-derived address:
+Registry-declared address: the provider names the header the
+visitor's address comes in **and the shape of its value**.
 
-1. `CF-Connecting-IP` and `CF-Connecting-IPv6` are read and
-   normalized independently.
-2. If `CF-Connecting-IP` is an IPv4 address in `240.0.0.0/4`
-   (Cloudflare's **Pseudo IPv4**) *and* a parseable
-   `CF-Connecting-IPv6` exists, the IPv6 wins — the IPv4 is
-   synthetic.
-3. Otherwise `CF-Connecting-IP` wins; if it is absent,
-   `CF-Connecting-IPv6` is used.
+* `Single` — the whole value is one address. A value that happens to
+  be a comma-separated chain parses nothing.
+* `ChainLast` — the value is a comma-separated chain and the
+  **rightmost** entry that parses as an address is the visitor's. A
+  CDN that appends the address it saw on the connection puts the
+  visitor's address at the end of the chain, so the visitor cannot
+  forge it (CloudFront's `X-Forwarded-For`, the Tencent CDN's).
+
+Cloudflare's **Pseudo IPv4** is a registry field, not a branch: when
+the primary header holds a synthetic address in `240.0.0.0/4` *and*
+a parseable `CF-Connecting-IPv6` exists, the IPv6 wins — the IPv4 is
+synthetic.
 
 A first-level header whose value is not a parseable IP is treated as
 **absent** — the access log never carries a non-IP string.
@@ -237,6 +242,7 @@ peer to the tun.)
 | `cloudflare`, no `CF-Connecting-IP` | empty (log shows the peer) | empty | empty |
 | `cloudflare`, `CF-Connecting-IP: 243.201.173.220` + `CF-Connecting-IPv6: 2001:db8::1` | `2001:db8::1` (pseudo IPv4 discarded) | empty | empty |
 | `cloudflare`, `CF-Connecting-IP: 203.0.113.7` | `203.0.113.7` | empty | empty |
+| `cloudfront`, `X-Forwarded-For: 198.51.100.1, 203.0.113.7` | `203.0.113.7` (the last entry) | empty | empty |
 | `custom_lb`, key unset / header absent / value not an IP | empty (log shows the peer) | empty | empty |
 | bot UA + bot IP, RDNS cache cold | visitor IP | empty (fail closed) | — |
 | bot UA + bot IP, verified | visitor IP | the registry id (`googlebot`) | — |

@@ -90,8 +90,8 @@ pub use pgl::{
     PGL_HEADER_NAMES, PglHeaders, resolve_headers,
 };
 pub use provider::{
-    GlobalProviderConfig, ProviderHeaders, ProviderKey, ProviderSpec, RangeParser, RangeSource,
-    RangeUrl, SiteProviderConfig, SiteProviderOverride, spec,
+    ClientIpShape, GlobalProviderConfig, JsonRangePath, ProviderHeaders, ProviderKey, ProviderSpec,
+    RangeParser, RangeSource, RangeUrl, SiteProviderConfig, SiteProviderOverride, spec,
 };
 pub use proxy::{
     BackendTarget, FILE_STREAM_CHUNK_SIZE, FILE_STREAM_THRESHOLD, FileChunkReader, HeaderPolicy,

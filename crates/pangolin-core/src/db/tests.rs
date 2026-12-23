@@ -440,15 +440,16 @@ fn schema_version_table_tracks_applied_migrations() {
     // V19 drops the api_config instance id for issue #364; V20
     // renames the api_config token to the node key and adds the
     // access token for issue #366; V21 adds the node's runtime mode
-    // for issue #371.)
+    // for issue #371; V22 extends the provider values to the whole
+    // registry for issue #378.)
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM refinery_schema_history", [], |r| {
             r.get(0)
         })
         .expect("refinery_schema_history must exist after migrate()");
     assert_eq!(
-        count, 21,
-        "expected V1 + V2 + V3 + V4 + V5 + V6 + V7 + V8 + V9 + V10 + V11 + V12 + V13 + V14 + V15 + V16 + V17 + V18 + V19 + V20 + V21 to be applied"
+        count, 22,
+        "expected V1 + V2 + V3 + V4 + V5 + V6 + V7 + V8 + V9 + V10 + V11 + V12 + V13 + V14 + V15 + V16 + V17 + V18 + V19 + V20 + V21 + V22 to be applied"
     );
 
     // Verify V2 is recorded.

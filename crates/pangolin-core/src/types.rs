@@ -885,9 +885,8 @@ pub struct SystemConfig {
     /// impersonate them.
     pub pgl_headers_enabled: bool,
     /// First-level header carrying the visitor's IP. Used in
-    /// `custom_lb` mode only; `cloudflare` mode uses the built-in
-    /// `CF-Connecting-IP` / `CF-Connecting-IPv6` names and
-    /// `direct` mode uses the TCP peer.
+    /// `custom_lb` mode only; every provider of the registry names
+    /// its own header and `direct` mode uses the TCP peer.
     pub client_ip_header: Option<String>,
     /// First-level header carrying the visitor's country code.
     /// Used in `custom_lb` mode only.

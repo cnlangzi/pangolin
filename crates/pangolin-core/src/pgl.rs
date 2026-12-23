@@ -176,7 +176,8 @@ where
 /// The maximum number of first-level header names a provider names.
 ///
 /// The registry names five of them (`cloudflare`) and `custom_lb` at
-/// most three, so five is the ceiling.
+/// most three, so five is the ceiling. A provider added to the
+/// registry may not name more — the index build asserts it.
 pub const MAX_FIRST_LEVEL_HEADERS: usize = 5;
 
 /// A snapshot of the first-level header values the resolver consults.
@@ -274,29 +275,35 @@ where
 {
     match provider_cfg.provider {
         ProviderKey::Direct => None,
-        ProviderKey::Cloudflare => {
-            let name = spec(ProviderKey::Cloudflare).headers.country?;
-            header_value(get_header, name)
-        }
         ProviderKey::CustomLb => provider_cfg
             .country_header
             .as_deref()
             .and_then(|name| header_value(get_header, name)),
+        provider => {
+            let name = spec(provider).headers.country?;
+            header_value(get_header, name)
+        }
     }
 }
 
 /// The region code, or `None` when there is none.
 ///
-/// Cloudflare exposes the region under two headers depending on the
-/// zone / plan; `CF-Region-Code` wins when both are present.
+/// A provider may expose the region under two headers depending on
+/// the zone / plan — Cloudflare's `CF-Region-Code` wins over its
+/// `CF-Region` fallback — so the registry names both and the
+/// primary wins when both are present.
 fn resolve_region<'a, F>(provider_cfg: &SiteProviderConfig, get_header: &F) -> Option<&'a str>
 where
     F: Fn(&str) -> Option<&'a str>,
 {
     match provider_cfg.provider {
         ProviderKey::Direct => None,
-        ProviderKey::Cloudflare => {
-            let headers = spec(ProviderKey::Cloudflare).headers;
+        ProviderKey::CustomLb => provider_cfg
+            .region_header
+            .as_deref()
+            .and_then(|name| header_value(get_header, name)),
+        provider => {
+            let headers = spec(provider).headers;
             let primary = headers.region.and_then(|n| header_value(get_header, n));
             primary.or_else(|| {
                 headers
@@ -304,10 +311,6 @@ where
                     .and_then(|n| header_value(get_header, n))
             })
         }
-        ProviderKey::CustomLb => provider_cfg
-            .region_header
-            .as_deref()
-            .and_then(|name| header_value(get_header, name)),
     }
 }
 
