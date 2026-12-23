@@ -375,8 +375,12 @@ fi
 # is instead of being swallowed by the Jekyll build.
 : > "$site/.nojekyll"
 
-if [ ! -f "$site/index.html" ]; then
-    cat > "$site/index.html" <<'HTML'
+# The page is written every time, not only when it is missing: it
+# names the source address the operator has to add, and a page left
+# over from an earlier publish would keep naming the old one.  Every
+# other artefact of the site tree is written unconditionally, and this
+# one is listed among the script's outputs for the same reason.
+cat > "$site/index.html" <<'HTML'
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -408,7 +412,6 @@ The documentation is at
 </body>
 </html>
 HTML
-fi
 
 echo "published $site"
 find "$site" -type f | LC_ALL=C sort | sed -e "s|^$site/||"

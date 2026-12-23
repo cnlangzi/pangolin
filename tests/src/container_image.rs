@@ -36,7 +36,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use crate::common::{read_repo_file, repo_root};
+use crate::common::{OWNER, read_repo_file, repo_root};
 use crate::release_version::step_script;
 
 /// The two images a release publishes.
@@ -47,9 +47,6 @@ const PLATFORMS: [&str; 2] = ["linux/amd64", "linux/arm64"];
 
 /// The registry the images live in.
 const REGISTRY: &str = "ghcr.io";
-
-/// The namespace under the registry.
-const OWNER: &str = "kynocdn";
 
 /// The base image of both runtime images.
 const BASE_IMAGE: &str = "debian:bookworm-slim";

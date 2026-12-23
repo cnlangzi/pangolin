@@ -1300,6 +1300,27 @@ fn the_publish_script_generates_and_signs_the_metadata() {
     );
 }
 
+/// The repository script writes the front door on every publish.
+///
+/// The page is what tells an operator which source address to add,
+/// and that address follows the repository's owner.  A page left
+/// over from an earlier publish would keep naming the previous one —
+/// a host that no longer serves the repository — on the very page
+/// that points apt at it.
+#[test]
+fn the_publish_script_rewrites_the_front_door() {
+    let script = read_repo_file("packaging/publish-repo.sh");
+
+    assert!(
+        script.contains("cat > \"$site/index.html\" <<'HTML'"),
+        "publish-repo.sh must write the front door"
+    );
+    assert!(
+        !script.contains("if [ ! -f \"$site/index.html\" ]"),
+        "publish-repo.sh must not keep a front door left over from an earlier publish"
+    );
+}
+
 /// The published key has to be the key that signed the repository.
 ///
 /// The operator trusts the key the site publishes; the signatures are
