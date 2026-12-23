@@ -95,7 +95,7 @@ same spelling — are `direct`, `cloudflare`, `fastly`, `cloudfront`,
 `bunny`, `akamai`, `azure_front_door`, `cdn77`, `aliyun`,
 `aliyun_esa`, `tencent_cdn`, `edgeone` and `custom_lb`.
 
-Three of the entries need a **switch on the CDN's side** before the
+Four of the entries need a **switch on the CDN's side** before the
 header exists, and the provider's description in the admin UI says
 which one:
 
@@ -107,10 +107,19 @@ which one:
 * **Akamai** — `True-Client-IP` needs "Send True Client IP Header"
   in the Origin Server behavior. Without it the header does not
   exist, the authoritative visitor IP is unknown and the access log
-  falls back to the TCP peer.
+  falls back to the TCP peer;
+* **Aliyun ESA** — `ali-real-client-ip` and `ali-ip-country` are
+  added by ESA's *Managed Transform* feature. Without it the headers
+  do not exist, and the visitor IP is unknown.
 
-Two entries carry a caveat the operator has to know:
+Four entries carry a caveat the operator has to know:
 
+* **Fastly does not protect `Fastly-Client-IP` from modification at
+  the edge.** Fastly's own documentation says so: a client that sets
+  the header is believed. Unless the service overwrites it in VCL
+  (`set req.http.Fastly-Client-IP = client.ip;`), a visitor can send
+  any address they like — the access log, the `P-Client-Ip` header,
+  the bot verification and the per-IP rate limits all follow it.
 * **CDN77 anonymises the visitor IP.** The address CDN77 reports has
   its last octet zeroed (`192.1.1.1` → `192.1.1.0`); it is not a
   switch that can be turned off. It is the best value CDN77 gives,
@@ -120,6 +129,28 @@ Two entries carry a caveat the operator has to know:
   the Origin IP ACL feature and to the products that support it. On
   a product outside that scope the operator has to confirm the list
   or paste the ranges by hand.
+* **A proxy hop between the CDN and the origin breaks the "last
+  entry" rule.** `ChainLast` reads the rightmost entry of the chain,
+  which is the visitor's address because CloudFront and the Tencent
+  CDN *append* it. A proxy in front of the origin — CloudFront's
+  **Origin Shield**, the Tencent **中间源** — appends *its* address to
+  the end of the chain too, and the rightmost entry is then that
+  hop's. The visitor's address is one entry further left, and every
+  per-IP decision collapses onto the hop's address.
+
+### Where the two descriptions come from
+
+A provider has **two** descriptions, and they are deliberately not
+copies of each other:
+
+| Where | What it carries |
+| ----- | --------------- |
+| `ProviderSpec::description` (the registry) | the short summary the dashboard reads (`GET /api/v1/providers`) |
+| `common.provider.<key>.description` (the i18n catalogue) | the operator-facing text, with the CDN-side switches and the caveats above |
+
+The registry speaks for the gateway, the catalogue for the operator.
+When a caveat is added, it goes into the catalogue — and into the
+registry description too when it is short enough to fit the summary.
 
 ### The shape of the visitor-IP value
 
@@ -190,6 +221,14 @@ accepted.
 Azure Front Door lists two endpoints — the public cloud and the
 China cloud — and the guard needs the **union** of the two: a
 21Vianet customer is behind the China ranges only.
+
+Azure's ranges come from Microsoft's own service-tag endpoint
+(`azservicetags.azurewebsites.net`, an App Service on Microsoft's
+own domain — the certificate says so). It is the one **unauthenticated**
+source that can be refreshed without credentials: Microsoft's other two
+are the ARM Service Tag Discovery API (which needs a subscription) and
+the weekly `download.microsoft.com` JSON file (whose URL carries a
+per-publication version id, so it cannot be fetched on a timer).
 
 ### The default route is never a range
 
@@ -369,6 +408,14 @@ The loop:
 * **on start**: load the persisted ranges into memory, then fetch
   immediately (no startup delay). The guard has to work before the
   first fetch completes.
+* **every provider of the registry**, whether a site uses it or not.
+  The loop walks [`ProviderKey::all`], so a node that serves a
+  single `direct` site still fetches every provider's list — the
+  settings page shows the state of each one, and a provider that is
+  not in use today may be tomorrow. The cost is one request per URL
+  per interval (`provider.ip_refresh_interval_secs`, 3600 s by
+  default); the lists are small, and the conditional requests make
+  an unchanged list a `304`.
 * **every interval**: for each URL of every provider's range source,
   issue a `GET` carrying `If-None-Match` / `If-Modified-Since` when a
   validator is stored.

@@ -337,6 +337,13 @@ pub struct ProviderSpec {
     /// A one-paragraph explanation shown next to the label in the
     /// admin UI. It lives here so a provider added to the registry
     /// needs no template edit.
+    ///
+    /// It is the **short summary** the dashboard reads (`GET
+    /// /api/v1/providers`). The admin UI's own wording — the one
+    /// that carries the operator's caveats and the CDN-side switches
+    /// — lives in the i18n catalogue (`common.provider.<key>.
+    /// description`); the two are deliberately different texts, not
+    /// two copies of one.
     pub description: &'static str,
     /// The first-level headers this provider sets.
     pub headers: ProviderHeaders,
@@ -398,8 +405,12 @@ const CLOUDFLARE_SPEC: ProviderSpec = ProviderSpec {
 const FASTLY_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::Fastly,
     label: "Fastly",
-    description: "Read the Fastly-Client-IP header. Fastly also publishes the \
-                  source-IP ranges its edges connect from, which the origin guard uses.",
+    description: "Read the Fastly-Client-IP header. Fastly does not protect that \
+                  header from modification at the edge, so a client that sets it is \
+                  believed — set it in VCL (set req.http.Fastly-Client-IP = \
+                  client.ip;) unless the service already does. Fastly also publishes \
+                  the source-IP ranges its edges connect from, which the origin guard \
+                  uses.",
     headers: ProviderHeaders {
         client_ip: Some("Fastly-Client-IP"),
         client_ipv6: None,
@@ -439,8 +450,11 @@ const CLOUDFRONT_SPEC: ProviderSpec = ProviderSpec {
     label: "CloudFront",
     description: "Read the last entry of the X-Forwarded-For header: CloudFront \
                   appends the address it saw to the chain, so the last entry is the \
-                  one a visitor cannot forge. CloudFront also publishes the \
-                  source-IP ranges its edges connect from.",
+                  one a visitor cannot forge. A proxy hop between CloudFront and \
+                  the origin — Origin Shield, for instance — appends its own \
+                  address to the end of the chain, and the last entry is then that \
+                  hop's. CloudFront also publishes the source-IP ranges its edges \
+                  connect from.",
     headers: ProviderHeaders {
         client_ip: Some("X-Forwarded-For"),
         client_ipv6: None,
@@ -541,7 +555,8 @@ const AZURE_FRONT_DOOR_SPEC: ProviderSpec = ProviderSpec {
     label: "Azure Front Door",
     description: "Read the X-Azure-SocketIP header — the socket address of the \
                   connection, which the client cannot overwrite. Azure Front Door \
-                  publishes the source-IP ranges of its backends.",
+                  publishes the source-IP ranges of its backends; they are fetched \
+                  from Microsoft's own service-tag endpoint.",
     headers: ProviderHeaders {
         client_ip: Some("X-Azure-SocketIP"),
         client_ipv6: None,
@@ -595,7 +610,7 @@ const CDN77_SPEC: ProviderSpec = ProviderSpec {
     ranges: Some(RangeSource {
         urls: &[RangeUrl {
             url: "https://prefixlists.tools.cdn77.com/public_lmax_prefixes.json",
-            label: "IPv4 + IPv6",
+            label: "IPv4",
         }],
         parser: RangeParser::Json {
             paths: &[JsonRangePath {
@@ -631,7 +646,9 @@ const ALIYUN_SPEC: ProviderSpec = ProviderSpec {
 const ALIYUN_ESA_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::AliyunEsa,
     label: "Aliyun ESA",
-    description: "Read the ali-real-client-ip header. Aliyun ESA publishes no \
+    description: "Read the ali-real-client-ip header. ESA adds it — and the \
+                  ali-ip-country header — through its Managed Transform feature, so \
+                  it only exists once that is enabled. Aliyun ESA publishes no \
                   public source-IP range list, so the origin guard uses the site's \
                   manual ranges only.",
     headers: ProviderHeaders {
@@ -652,9 +669,11 @@ const TENCENT_CDN_SPEC: ProviderSpec = ProviderSpec {
     label: "Tencent CDN",
     description: "Read the last entry of the X-Forwarded-For header: Tencent CDN \
                   appends the visitor's address to the chain, so the last entry is \
-                  the one a visitor cannot forge. Tencent publishes no public \
-                  source-IP range list, so the origin guard uses the site's manual \
-                  ranges only.",
+                  the one a visitor cannot forge. A middle hop between the CDN and \
+                  the origin — the 中间源, for instance — appends its own address to \
+                  the end of the chain, and the last entry is then that hop's. \
+                  Tencent publishes no public source-IP range list, so the origin \
+                  guard uses the site's manual ranges only.",
     headers: ProviderHeaders {
         client_ip: Some("X-Forwarded-For"),
         client_ipv6: None,
