@@ -1,153 +1,153 @@
-# 🦔 Pangolin — 面向 SEO 的自托管反向代理网关
+# 🦔 Pangolin — an SEO-oriented, self-hosted reverse-proxy gateway
 
-[English](./README.en-US.md)
+[中文](./README.md)
 
-Pangolin 是一个面向 SEO 的自托管反向代理网关 —— 一个跑在你自己机器上的反向代理：终结 HTTP/HTTPS，按域名把请求分发到各个站点。在 TCP 上它跑 HTTP/1.1 与 HTTP/2，公网边缘还额外提供 HTTP/3（走 UDP，和 HTTPS 监听器共用同一个端口号；浏览器要靠 `tls.alt_svc_port` 才会发现这个端点 —— 默认不填就不发 `Alt-Svc`；挂在 CDN 后面的站点由 CDN 终结 HTTP/3，网关这一侧只走 TCP）。站点不必和网关在同一台机器上：后端可以经隧道节点转发到别的网络。它也可以自己顶在 CDN 前面，当一层 CDN 用。
+Pangolin is an SEO-oriented, self-hosted reverse-proxy gateway: a reverse proxy that runs on your own machine, terminates HTTP/HTTPS and distributes the requests by hostname to your sites. Over TCP it speaks HTTP/1.1 and HTTP/2, and the public edge also serves HTTP/3 — over UDP, on the same port number as the HTTPS listener; browsers only discover that endpoint when `tls.alt_svc_port` is set, because the gateway advertises no `Alt-Svc` by default; a site behind a CDN has its HTTP/3 terminated by the CDN, and the gateway itself sees TCP only. The sites do not have to live on the same machine as the gateway — a backend can be reached through a tunnel node on another network. It can also stand in front of a CDN all by itself and act as one more layer of CDN.
 
-两种摆法都支持：不挂 CDN 时，网关自己顶在最前面，做**一级网关**；挂在 Cloudflare 等 CDN 后面，做**二级网关** —— 分工明确，CDN 扛 DDoS，网关挡 CC。转发之前，网关先回答三个只有运营者才关心的问题：来访的是不是真正的搜索引擎爬虫？这个来源 IP 是不是已经把本站打满了？这次访问是从哪个外部网站过来的？默认配置下，所有判断、限速和记录都发生在这台机器上，**数据不出你的基础设施** —— 唯一的例外是可选的中央面板：接上它，配置与证书状态会同步到面板，节点依然是主动外连、不开管理端口。
+Both placements work: with no CDN in front, the gateway stands at the front on its own as a **first-level gateway**; behind Cloudflare or another CDN it is a **second-level gateway** — the CDN absorbs the DDoS, Pangolin stops the CC. Before it forwards anything, the gateway answers the three questions only an operator really has: is this visitor a genuine search-engine crawler, has this source IP already saturated the site, and which external site did this visit come from? With the default configuration every decision, every limit and every record happens on that machine — **your data never leaves your infrastructure**. The one exception is the optional central dashboard: once you connect it, the configuration and the certificate state are synchronised to the dashboard, and the node still dials out — it opens no management port.
 
-## 你是不是也遇到过这些问题？
+## Are you running into these too?
 
-- **「Googlebot 和百度蜘蛛昨晚来过没有？抓了哪几页、各拿到什么状态码？」** Google Search Console 和百度站长平台的数据要滞后一两天，还各只看得到自家引擎；Cloudflare 不给逐请求的爬虫明细。想拿到今天的爬虫日志，要么手工 `grep` 自己的 access.log，要么花钱买工具做事后解析。
-- **「我想开限速防 CC，又怕误伤真蜘蛛、把收录掉光。」** WAF 或 JS 挑战误拦 Baiduspider 导致收录暴跌，是站长圈众所周知的事故：防护越狠，收录掉得越快。挂在 CDN 后面更尴尬 —— 所有请求都来自 CDN 节点，按对端 IP 限速等于把 Cloudflare 封掉。
-- **「一台服务器跑好几个站，CDN 又只能把域名指到一个 IP，多站点怎么搞？」** 剩下的域名分发和证书，只能靠自己维护一堆 nginx server 块。
-- **「源站 IP 一旦泄露，谁都能绕过 CDN 直接打源站。」** 机房和扫描器天天在收集源站地址；一旦泄露，CDN 那层防护就形同虚设。
+- **"Did Googlebot or Baiduspider crawl the site last night, and which pages did they get?"** Google Search Console and Baidu's Search Resource Platform each lag by a day or two, and each only sees its own engine; Cloudflare gives you no per-request crawler log. The only way to get today's crawler log is to grep your own access.log by hand, or to pay for a tool that parses nginx logs after the fact.
+- **"I want rate limiting against CC attacks — how do I do that without blocking Googlebot and losing my rankings?"** A WAF or a JS challenge that stops Baiduspider and costs you indexed pages is a well-known accident in the SEO world: the harder the defence, the faster the rankings fall. Behind a CDN it is worse — every request comes from a CDN node, so a limit on the peer address amounts to blocking Cloudflare itself.
+- **"I run multiple sites on one server, but the CDN can only point every domain at one IP — how do I do multi-site?"** The internal routing and the certificates are yours to maintain, in a pile of hand-written nginx server blocks.
+- **"Once the origin IP leaks, anybody can bypass the CDN and hit my origin directly."** Machine rooms and scanners collect origin addresses all day; once one leaks, the CDN layer in front of you is worth nothing.
 
-## 这是什么
+## What this is
 
-Pangolin 是一个反向代理网关：终结 HTTP/HTTPS，按域名把请求分发到各个站点。两种摆法共用同一套爬虫识别、限速和记录。
+Pangolin is a reverse-proxy gateway: it terminates HTTP/HTTPS and distributes the requests by hostname to your sites. Both placements share the same crawler identification, the same rate limiting and the same records.
 
 ```
-一级网关：访客 → Pangolin（防 CC） → 站点 A / 站点 B / 站点 C
-二级网关：访客 → Cloudflare / 任意 CDN（防 DDoS） → Pangolin（防 CC） → 站点 A / 站点 B / 站点 C
+First-level gateway:  visitor → Pangolin (stops CC) → site A / site B / site C
+Second-level gateway: visitor → Cloudflare / any CDN (absorbs DDoS) → Pangolin (stops CC) → site A / site B / site C
 ```
 
-它不是一个只会转发的代理：转发之前，先认出爬虫、算好限速、记下引荐来源。它有四条记录通道，各回答一个不同的问题，所以分开存、分开看：
+It is not another proxy that only forwards requests: before forwarding, it recognises the crawler, does the rate-limit arithmetic and notes where the referral came from. It has four record channels, each answering a different question, so each is stored and read on its own:
 
-| 通道 | 回答什么问题 | 落在哪里 | 管理界面 |
+| Channel | What it answers | Where it lands | Admin UI |
 | --- | --- | --- | --- |
-| 访问日志 | 现在有什么正在打网关 | 内存环形缓冲，重启即失 | `/logs` |
-| 爬虫日志 | 哪些爬虫抓了什么、用的什么 User-Agent | `bot-YYYY-MM-DD.jsonl`，按 UTC 日轮转 | `/logs/bots` |
-| 引荐日志 | 哪些外部站点引来了流量、带来多少 | `referer-YYYY-MM-DD.jsonl`，按 UTC 日轮转 | `/logs/referers` |
-| 隧道日志 | 隧道这一侧发生了什么：转发了什么、在哪一步失败 | 内存环形缓冲，重启即失 | `/logs/tun` |
+| Access log | What is hitting the gateway right now | In-memory ring buffer, lost on restart | `/logs` |
+| Crawler log | Which crawlers fetched what, and with which User-Agent | `bot-YYYY-MM-DD.jsonl`, rotated per UTC day | `/logs/bots` |
+| Referral log | Which external sites sent the traffic, and how much | `referer-YYYY-MM-DD.jsonl`, rotated per UTC day | `/logs/referers` |
+| Tunnel log | What happened on the tunnel side: what was relayed, and where it failed | In-memory ring buffer, lost on restart | `/logs/tun` |
 
-## 网关替你做的事
+## What the gateway does for you
 
-下面十件事，是普通反向代理不做、而运营者确实需要的。每条写清楚**它做什么**、**在管理界面的哪一页看**、**细节在哪个设计文档里**。
+Below are ten things a plain reverse proxy does not do and an operator actually needs. Each one states **what it does**, **where you see it in the admin UI** and **which design document carries the detail**.
 
-### 一、认人（来访的是谁）
+### Knowing who is coming
 
-#### 1. 爬虫双重验证与按站点豁免
+#### 1. Crawler double verification and per-site exemption
 
-User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配），**且**客户端 IP 属于该爬虫的地址空间（厂商公布的网段，或者反向 DNS 解析出的域名在该爬虫的域名清单里），两条同时成立才算已验证；只满足 UA 一条的是伪造，按普通访客处理 —— 照样计限速、照样进访问日志。已验证的爬虫默认不计入站点限速，站点编辑页的「限速里要计入的爬虫」清单可以点名把某个 registry id 重新纳入。
+The crawler marker in the User-Agent has to match byte for byte (case-sensitive, on word boundaries) **and** the client IP has to belong to that crawler's address space — the vendor's published ranges, or a reverse-DNS name that matches the crawler's domain list; only when both hold is the crawler verified. A request that satisfies the User-Agent alone is forged and is treated as an ordinary visitor — it still counts against the rate limit and still lands in the access log. Verified crawlers are exempt from a site's rate limit by default, and the "crawlers to count against the limit" list on the site edit page can name a registry id to put one back under the limit.
 
-- 管理界面：站点编辑页的爬虫清单；`/logs/bots` 的验证状态面板
-- 设计文档：[docs/design/knownbots.md](./docs/design/knownbots.md)
+- Admin UI: the crawler list on the site edit page; the verification panel on `/logs/bots`
+- Design document: [docs/design/knownbots.md](./docs/design/knownbots.md)
 
-#### 2. 爬虫日志
+#### 2. The crawler log
 
-只收已验证的爬虫；落盘在 `log.bot.dir` 下，文件名 `bot-YYYY-MM-DD.jsonl`，按 UTC 日轮转；每行的字段是 `timestamp` / `host` / `method` / `path` / `status` / `duration_ms` / `backend` / `client_ip` / `bot_name` / `bot_vendor` / `bot_category` / `ua`，请求带了 `Referer` 头时还多一个 `referer` 字段。
+Only verified crawlers are logged — the gateway does its own **crawler log analysis**. Every line lands in a `bot-YYYY-MM-DD.jsonl` file under `log.bot.dir`, rotated per UTC day, and carries `timestamp` / `host` / `method` / `path` / `status` / `duration_ms` / `backend` / `client_ip` / `bot_name` / `bot_vendor` / `bot_category` / `ua`; a request that carried a `Referer` header adds a `referer` field.
 
-- 管理界面：`/logs/bots`（实时 SSE 推送 + 概要 + 爬虫排行 + 验证状态面板）、`/logs/bots/history`、`/logs/bots/stats`
-- 设计文档：[docs/design/bot-log.md](./docs/design/bot-log.md)
+- Admin UI: `/logs/bots` (live SSE push + summary + crawler ranking + verification panel), `/logs/bots/history`, `/logs/bots/stats`
+- Design document: [docs/design/bot-log.md](./docs/design/bot-log.md)
 
-![管理界面的 /logs/bots 页面：按爬虫统计的命中数、URL 数和最后状态码](./docs/images/bots-log-admin.png)
+![The admin UI's /logs/bots page: hits, URLs and the last status code per crawler](./docs/images/bots-log-admin.png)
 
-#### 3. 网关请求头
+#### 3. The gateway headers
 
-网关给后端加四个自己的头：`P-Known-Bot`（已验证爬虫的 registry id，不是爬虫时是空字符串）、`P-Client-Ip`、`P-Client-Country`、`P-Client-Region`；值永远在（可能为空），客户端自己伪造的同名头被无条件剥掉，所以后端拿到的永远是网关写的值。`/settings` 的总开关关掉之后，四个头不再发送 —— 但名字照样剥掉。
+The gateway adds four headers of its own to the backend request: `P-Known-Bot` (the registry id of the verified crawler, an empty string when the visitor is not a crawler), `P-Client-Ip`, `P-Client-Country` and `P-Client-Region`. The values are always there (possibly empty), a client-supplied header of the same name is stripped unconditionally, so the backend always sees the value the gateway wrote. Turn the master switch off on `/settings` and the four headers are no longer sent — their names are still stripped.
 
-- 管理界面：`/settings` 的总开关
-- 设计文档：[docs/design/gateway-headers.md](./docs/design/gateway-headers.md)
+- Admin UI: the master switch on `/settings`
+- Design document: [docs/design/gateway-headers.md](./docs/design/gateway-headers.md)
 
-### 二、防打（挡住打满的人）
+### Keeping the floods out
 
-#### 4. 按站点的限速
+#### 4. Per-site rate limiting
 
-两个互相独立的维度：每个窗口内的请求数（`req_limit` / `req_window_secs`）、每个窗口内的不同页面数（`page_limit` / `page_window_secs`，「页面」= 路径 + 查询串），任一维超限即超限；按客户端 IP 计数；静态资源两个维度都不计数。IP 允许 / 阻止规则匹配单个地址或 CIDR，可全局也可只对某站点生效，最长前缀优先，同长度下允许压过阻止。超限回 `429`（带 `Retry-After`），命中黑名单回 `403`，各站点可自带 HTML 正文；IP 信誉判定可以把 `429` 升级成 `403`，已验证的爬虫不被升级。
+Two dimensions that are independent of each other: the number of requests per window (`req_limit` / `req_window_secs`) and the number of distinct pages per window (`page_limit` / `page_window_secs`, where a "page" is the path plus the query string) — exceeding either one is over the limit. Counting is by client IP, and static assets count in neither dimension. The IP allow and block rules match a single address or a CIDR, can be global or scoped to one site, longest prefix first, and on equal length an allow rule beats a block rule. Over the limit is `429` with a `Retry-After`; a blacklist hit is `403`; each site can carry its own HTML body; and the IP reputation judgement can escalate a `429` into a `403` — verified crawlers are never escalated.
 
-**按真实访客 IP 计还是按对端计，取决于 provider。** 站点（或全局默认）的 provider 设成注册表里的前置 CDN / 负载均衡器（`cloudflare`、`custom_lb` 等，取值见 [docs/design/provider.md](./docs/design/provider.md)）时，网关读的是该 CDN 送来的**真实访客 IP**，CDN 节点因此不进限速名单；默认的 `direct` 则按 TCP 对端地址计 —— 挂在 CDN 后面却没改 provider，就等于按 CDN 节点计限速。
+**Whether the limit counts the real visitor or the peer is a matter of the provider.** Set the site's provider (or the global default) to one of the front CDNs / load balancers in the registry (`cloudflare`, `custom_lb` and the rest — the values are in [docs/design/provider.md](./docs/design/provider.md)) and the gateway reads the **real visitor IP** that CDN sends, so the CDN nodes never enter the rate-limit list. The default, `direct`, counts the TCP peer address instead — sit behind a CDN without changing the provider and you are rate-limiting the CDN's nodes.
 
-前提是这个头本身可信：有的 provider 要在 CDN 侧打开对应开关（Fastly 的 geo header、CloudFront 的 AllViewer、Akamai 的 Send True Client IP Header、阿里云 ESA 的 Managed Transform），有的不覆盖客户端送来的头（Fastly），有的把访客地址降级到 /24 粒度（CDN77）—— 逐条的坑与对策见 [docs/design/provider.md](./docs/design/provider.md)。
+That assumes the header can be trusted: some providers need a switch on the CDN side (Fastly's geo headers, CloudFront's AllViewer, Akamai's "Send True Client IP Header", Aliyun ESA's Managed Transform), some do not overwrite a client-supplied header at all (Fastly), and some degrade the visitor address to /24 granularity (CDN77) — the caveats and the fixes are in [docs/design/provider.md](./docs/design/provider.md).
 
-- 管理界面：`/ratelimit`（被拒最多的客户端表格：国家、地区、状态、次数、首次被拒时间）；首页的「实时封禁客户端」卡片
-- 设计文档：[docs/design/rate-limit.md](./docs/design/rate-limit.md)
+- Admin UI: `/ratelimit` (the table of the most-rejected clients: country, region, status, count and first rejection time); the home page's live "Blocked clients" card
+- Design document: [docs/design/rate-limit.md](./docs/design/rate-limit.md)
 
-#### 5. 源站守卫
+#### 5. The origin guard
 
-每个站点一份允许名单：手工填写的网段 ∪ 该站点前置 CDN 公布的网段；判定用 **TCP 对端地址**，不是来访者 IP（那个能伪造）；允许名单为空时放行（fail-open）并告警；不在名单内的请求回 `403`，不打到后端，也不进访问日志。
+Every site has an allowlist: the ranges you entered by hand, unioned with the ranges the site's front CDN publishes. The check runs against the **TCP peer** address, never against the visitor IP — that one comes from a header a client can forge, the peer address cannot. An empty allowlist lets everything through (fail-open) and logs a warning; a request that is not on the list gets a `403`, never reaches the backend and never enters the access log.
 
-- 管理界面：`/settings`（总开关 + 累计拒绝数）、站点编辑页的三态选择（继承 / 关 / 开）与手工网段输入框
-- 设计文档：[docs/design/provider.md](./docs/design/provider.md)
+- Admin UI: `/settings` (the master switch and the running count of rejections), the tri-state selector on the site edit page (inherit / off / on) and the field for the manual ranges
+- Design document: [docs/design/provider.md](./docs/design/provider.md)
 
-### 三、看清（谁在打、抓了什么、从哪来）
+### Seeing who hit what, and where it came from
 
-#### 6. 实时访问日志、流量面板与隧道日志
+#### 6. The live access log, the traffic panel and the tunnel log
 
-`/logs` 是内存环形缓冲 + SSE 实时推送；`/traffic` 给出 RPS、启动以来请求数、出站 / 入站字节数、错误率、p50 / p95 / p99 延迟、在途请求数，直连 / 隧道 / 静态文件各自的请求数与字节数，TLS / 流式 / WebSocket / 未知 Host 计数，2xx–5xx 分布，以及按 Host 和按 Path 的表；`/logs/tun` 记录隧道转发了什么、在哪一步失败。三者都只在内存里，重启即失。
+`/logs` is an in-memory ring buffer pushed over SSE; `/traffic` gives the RPS, the request count since startup, the outbound and inbound bytes, the error rate, the p50 / p95 / p99 latency and the number of requests in flight, the request and byte counts of the direct, tunnel and static-file paths, the TLS / streaming / WebSocket / unknown-host counters, the 2xx–5xx spread, and the tables by Host and by Path; `/logs/tun` records what the tunnels relayed and at which step they failed. All three live in memory only and are lost on restart.
 
-- 管理界面：`/logs`、`/traffic`、`/logs/tun`
-- 设计文档：[docs/design/access-log.md](./docs/design/access-log.md)、[docs/design/traffic.md](./docs/design/traffic.md)、[docs/design/tun-log.md](./docs/design/tun-log.md)
+- Admin UI: `/logs`, `/traffic`, `/logs/tun`
+- Design document: [docs/design/access-log.md](./docs/design/access-log.md), [docs/design/traffic.md](./docs/design/traffic.md), [docs/design/tun-log.md](./docs/design/tun-log.md)
 
-#### 7. 引荐归因
+#### 7. Referral attribution
 
-只统计顶层文档导航：请求带 `Sec-Fetch-Dest: document`，没有该头时看 `Accept` 里有没有 `text/html`；同一站点内部的跳转算内部流量，不记录。落盘在 `log.referer.dir` 下，文件名 `referer-YYYY-MM-DD.jsonl`，按 UTC 日轮转，每行记去掉查询串、fragment 与 userinfo 之后的来源 URL。爬虫与纯 API 客户端同样计数，不依赖 JS beacon。
+Only top-level document navigations are counted: the request has to carry `Sec-Fetch-Dest: document`, and without that header the gateway looks at whether `Accept` contains `text/html`. A navigation inside the same site is internal traffic and is not recorded. The log lands under `log.referer.dir` in files named `referer-YYYY-MM-DD.jsonl`, rotated per UTC day, and each line records the source URL with the query string, the fragment and the userinfo stripped. Crawlers and plain API clients count too — no JS beacon involved.
 
-- 管理界面：`/logs/referers`（实时 + 概要 + 来源 Top 10）、`/logs/referers/history`、`/logs/referers/stats`
-- 设计文档：[docs/design/referer-log.md](./docs/design/referer-log.md)
+- Admin UI: `/logs/referers` (live + summary + top 10 sources), `/logs/referers/history`, `/logs/referers/stats`
+- Design document: [docs/design/referer-log.md](./docs/design/referer-log.md)
 
-### 四、送达（站点、证书、隧道、缓存）
+### Getting it delivered
 
-#### 8. 证书自动签发
+#### 8. Automatic certificate issuance
 
-每个域名一个 `auto_issue` 开关；每个域名可独立选挑战方式：自动（挂了 DNS provider 就 `dns-01`，否则 `http-01`）、`http-01`、`dns-01`、`dns-persist-01`；通配符域名不能用 `http-01`。证书文件落在 `acme.cert_dir` 下，ECDSA 叫 `{domain}`、RSA 叫 `{domain}+rsa`，权限 0600；签发只在网关上做。
+Every domain has its own `auto_issue` switch, and every domain picks its own challenge method: automatic (`dns-01` when a DNS provider is configured, `http-01` otherwise), `http-01`, `dns-01` or `dns-persist-01`; a wildcard domain cannot use `http-01`. The certificate files land under `acme.cert_dir` — the ECDSA one is named `{domain}`, the RSA one `{domain}+rsa`, both mode 0600 — and issuance happens on the gateway only.
 
-- 管理界面：`/certs`（状态与失败原因、手工上传、重试）
-- 设计文档：[docs/design/cert-link.md](./docs/design/cert-link.md)（证书与域名的链接）；开关与挑战方式见 [docs/schema.md](./docs/schema.md)
+- Admin UI: `/certs` (the state and the failure reason, manual upload, retry)
+- Design document: [docs/design/cert-link.md](./docs/design/cert-link.md) (the domain → cert link); the switches and the challenge kinds are in [docs/schema.md](./docs/schema.md)
 
-#### 9. 自建隧道
+#### 9. The self-hosted tunnel
 
-字节拼接：网关写入 `CONNECT <host>:<port>`，tun 回 `OK` 或 `ERR <原因>`，之后原样转发字节。两条传输：QUIC 主用、WebSocket / TCP 回退；`transport: auto` 先试 QUIC，握手超时 5 秒退回 WebSocket / TCP，10 分钟内不再探测 QUIC。QUIC 用网关自签证书 + 首次连接信任，指纹存在 tun 侧按网关命名的 pin 文件里（一个网关一个文件）。认证是 `(name, token)`：握手把 token 哈希成 SHA-256 摘要比对，无匹配行回 `401`、被禁用回 `403`。一个 tun 进程可同时连多个网关（`tun.yml` 的 `gateways` 列表），节点身份是 `(server, name)`。
+Bytes are spliced: the gateway writes `CONNECT <host>:<port>`, the tun answers `OK` or `ERR <reason>`, and from then on the bytes go through unchanged. Two transports: QUIC is the primary one, WebSocket / TCP is the fallback. With `transport: auto` the tun tries QUIC first, falls back to WebSocket / TCP when the handshake times out after 5 seconds, and does not probe QUIC again for 10 minutes. QUIC uses the gateway's self-signed certificate and a trust-on-first-use handshake, and the fingerprint is kept in a pin file on the tun side, named after the gateway — one file per gateway. Authentication is `(name, token)`: the handshake compares a SHA-256 digest of the token, a row that does not match gets `401` and a disabled one gets `403`. One tun process can hold several gateways at once (the `gateways` list in `tun.yml`), and a node's identity is the pair `(server, name)`.
 
-- 管理界面：`/tun`（隧道节点与 `(name, token)` 行）
-- 设计文档：[docs/design/tunnel.md](./docs/design/tunnel.md)
+- Admin UI: `/tun` (the tunnel nodes and their `(name, token)` rows)
+- Design document: [docs/design/tunnel.md](./docs/design/tunnel.md)
 
-#### 10. 边缘缓存
+#### 10. The edge cache
 
-默认开启：内存层 64 MB 在前、磁盘层 1 GB 在后；只存静态资源扩展名；热度阈值是第 2 次请求才存（`min_uses` = 2，热度半衰期 1 小时）；默认 TTL 1 小时；单对象上限 10 MB，内存层单对象上限 1 MB。
+On by default: a 64 MB memory tier in front of a 1 GB disk tier; only static-asset extensions are stored; the hotness threshold is the second request, so that is when an object is stored (`min_uses` = 2, with a hotness half-life of one hour); the default TTL is one hour; the limit per object is 10 MB, and the memory tier accepts at most 1 MB per object.
 
-- 管理界面：首页的缓存卡片 + `/cache/clear` 清空（POST）
-- 设计文档：[docs/design/cache.md](./docs/design/cache.md)
+- Admin UI: the cache card on the home page + `/cache/clear` to empty it (POST)
+- Design document: [docs/design/cache.md](./docs/design/cache.md)
 
-## 接入中央面板（可选）
+## Connecting to the dashboard (optional)
 
-中央面板是管理一队网关的中心产品，**可选**。节点主动外连订阅它 —— `/settings` 的 Dashboard 卡片填面板地址、节点密钥和面板签发的 access token，并把节点切成**集群模式**（独立模式的节点根本不会拨面板），**不开管理端口**；集群模式下由面板统一决定证书签发，并在节点之间共享证书。接上面板之后，配置与证书状态会同步到面板 —— 这是「数据不出你的基础设施」唯一的例外。
+The dashboard is the central product that manages a fleet of gateways, and it is **optional**. The node dials out and subscribes to it — the Dashboard card on `/settings` takes the dashboard address, the node key and the access token the dashboard issued, and the node has to be in **cluster mode**: a standalone node never dials at all. The node **opens no management port**; in cluster mode the dashboard decides the certificate issuance for the fleet and shares the certificates between the nodes. Once a dashboard is connected, the configuration and the certificate state are synchronised to it — the one exception to "your data never leaves your infrastructure".
 
-- 设计文档：[docs/design/dashboard-channel.md](./docs/design/dashboard-channel.md)、[docs/design/cert-central.md](./docs/design/cert-central.md)
+- Design document: [docs/design/dashboard-channel.md](./docs/design/dashboard-channel.md), [docs/design/cert-central.md](./docs/design/cert-central.md)
 
-## 30 秒跑起来
+## Running in 30 seconds
 
-### 一键安装脚本
+### The one-line installer
 
-每次只安装一个组件：`ngx` 是网关，`tun` 是隧道节点，两者通常部署在不同服务器上。
+Each run installs exactly one component: `ngx` is the gateway and `tun` is the tunnel node. They normally run on separate servers.
 
 ```bash
-# 网关服务器
+# on the gateway server
 curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
 
-# 隧道节点服务器
+# on the tunnel-node server
 curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
-脚本识别平台和组件、下载归档、按 `SHA256SUMS.txt` 校验摘要、创建 `pangolin` 系统用户、安装所选组件；装 `ngx` 时还把 `addr.http` / `addr.https` 改写为 `0.0.0.0:80` / `0.0.0.0:443`、写入公开的默认管理密码 `pangolin`、ACME 邮箱与日志级别，并启动 systemd 服务 `pangolin-ngx`；装 `tun` 时保持停止，等你改完 `tun.yml`。**校验失败不会写入任何文件**，可以直接重试。
+The installer detects the platform and the component, downloads the archive, verifies it against `SHA256SUMS.txt`, creates the `pangolin` system user and installs the selected component. For `ngx` it also rewrites `addr.http` / `addr.https` to `0.0.0.0:80` / `0.0.0.0:443`, writes the published default admin password `pangolin`, the ACME contact e-mail and the log level, and starts the systemd service `pangolin-ngx`; for `tun` it leaves the service stopped until you finish `tun.yml`. **A failed checksum writes nothing**, so you can safely retry the command.
 
-装 `ngx` 后：程序在 `/usr/local/pangolin`，`ngx.yml` 权限 `0600`，管理界面在 `http://<host>:9081/`，默认账号 `admin`、默认密码 `pangolin`。装 `tun` 后：安装目录下只有 `pangolin-tun` 与 `tun.yml`；先在网关管理界面的 Tunnels 页面创建 `(name, token)`，把 `tun.yml` 里 `gateways` 列表那一项的 `token` 换成真值，再执行 `sudo systemctl enable --now pangolin-tun`。
+After installing `ngx`: the program lives in `/usr/local/pangolin`, `ngx.yml` is mode `0600`, and the admin UI is at `http://<host>:9081/` with the default user `admin` and the default password `pangolin`. After installing `tun`: the install directory holds `pangolin-tun` and `tun.yml` and nothing else — create the `(name, token)` row on the gateway's Tunnels page, replace the `token` of that entry in the `gateways` list in `tun.yml` with a real one, then run `sudo systemctl enable --now pangolin-tun`.
 
-**装完网关先改两处**：默认密码 `pangolin` 是公开值；管理界面默认监听 `0.0.0.0:9081`，对整个网络开放。完整清单见 [安装与上线](./docs/getting-started.md)。
+**Change these after installing the gateway:** the default password `pangolin` is public, and the admin UI listens on `0.0.0.0:9081`, reachable from every interface. See the full checklist in [getting started](./docs/getting-started.en-US.md).
 
-### RPM 仓库（RHEL / Rocky / Alma）
+### The RPM repository (RHEL / Rocky / Alma)
 
-仓库由项目托管并签名，后续 `dnf upgrade` 随版本升级。先添加仓库源：
+The project hosts and signs its own repository, so future upgrades follow `dnf upgrade`. Add the repository first:
 
 ```bash
 sudo tee /etc/yum.repos.d/pangolin.repo > /dev/null <<'EOF'
@@ -161,19 +161,19 @@ gpgkey=https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.asc
 EOF
 ```
 
-安装网关（安装后不会自动启动；改完配置执行 `sudo systemctl start pangolin-ngx`）：
+Install the gateway (it does not start automatically; edit the configuration, then run `sudo systemctl start pangolin-ngx`):
 
 ```bash
 sudo dnf install pangolin-ngx
 ```
 
-隧道节点是独立软件包，通常安装在前置 CDN 或其他服务器上：
+The tunnel node is a separate package, usually installed on the front CDN or another server:
 
 ```bash
 sudo dnf install pangolin-tun
 ```
 
-**Debian / Ubuntu（APT）** 也可以使用同一个签名仓库：
+**Debian / Ubuntu (APT)** can use the same signed repository:
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
@@ -186,33 +186,33 @@ sudo apt install pangolin-ngx
 sudo apt install pangolin-tun
 ```
 
-隧道节点包安装后同样不会自动启用或启动。请先在网关管理界面的 Tunnels 页面创建 `(name, token)`，再编辑 `/etc/pangolin/tun.yml` 的 `gateways` 列表（一个网关一项）：`server` 填网关的 `tunnel.addr`（默认端口 `9001`），`token` 填入相同的 token，`name` 填节点名，然后执行：
+The tunnel-node package is likewise neither enabled nor started automatically. Create the `(name, token)` row on the gateway's Tunnels page, then edit the `gateways` list in `/etc/pangolin/tun.yml` (one entry per gateway): point `server` at the gateway's `tunnel.addr` (port `9001` by default), and put the same `token` and the node `name` in. Then run:
 
 ```bash
 sudo systemctl enable --now pangolin-tun
 ```
 
-同时请在网关防火墙放行该端口的 TCP（WebSocket 回退）与 UDP（QUIC）。
+Also open both TCP (the WebSocket fallback) and UDP (QUIC) on that port at the gateway's firewall.
 
-**包里的管理界面默认账号密码都是 `admin`，默认监听 `0.0.0.0:9081`** —— 上线前两个都要改。完整步骤见 [用包管理器安装](./docs/packaging.md)。
+**The packaged admin UI's default user and password are both `admin`, and it listens on `0.0.0.0:9081`** — change both before you go live. See the full procedure in [installing with the package manager](./docs/packaging.en-US.md).
 
-### Docker 镜像
+### The container images
 
-适合不想在主机上安装软件包的情况。镜像支持多架构（`linux/amd64` / `linux/arm64`），包含与 deb 包相同的二进制和配置：
+For when you would rather not install packages on the host. The images support multiple architectures (`linux/amd64` / `linux/arm64`) and contain the same binaries and configuration as the deb package:
 
 ```bash
-# 网关
+# gateway
 docker pull ghcr.io/cnlangzi/pangolin-ngx:latest
 
-# 隧道节点
+# tunnel node
 docker pull ghcr.io/cnlangzi/pangolin-tun:latest
 ```
 
-如需固定版本，请把 `latest` 换成对应的 release tag（例如 `v0.4.0`）。需要挂载哪些 volume、映射哪些端口以及如何配置 `tun.yml`，见 [安装与上线](./docs/getting-started.md)。
+To pin a version, replace `latest` with the matching release tag (for example `v0.4.0`). The volumes, the port mappings and the `tun.yml` setup are documented in [getting started](./docs/getting-started.en-US.md).
 
-### 手动归档安装
+### The manual archive
 
-适合指定版本、离线环境或 Windows `.zip`。以下以 `v0.4.0` 为例，按需替换版本号：
+For pinned versions, offline hosts or Windows `.zip`. The example below uses `v0.4.0`; substitute the version you want:
 
 ```bash
 VERSION=v0.4.0
@@ -222,31 +222,31 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 sudo mkdir -p /usr/local/pangolin && sudo tar -xzf "pangolin_${VERSION}_linux_amd64.tar.gz" -C /usr/local/pangolin
 ```
 
-解包后启动网关：
+To start the gateway:
 
 ```bash
 cd /usr/local/pangolin && ./pangolin-ngx
 ```
 
-管理界面在 `http://<host>:9081/`（默认账号密码都是 `admin`）；归档里也有 `pangolin-tun` 与 `tun.yml`，创建 `(name, token)` 并改完配置后，用 `./pangolin-tun --config ./tun.yml` 启动隧道节点。
+The admin UI is at `http://<host>:9081/` (the default user and password are both `admin`). The archive also contains `pangolin-tun` and `tun.yml`; after creating the `(name, token)` row and editing the configuration, start the tunnel node with `./pangolin-tun --config ./tun.yml`.
 
-归档自带的 `ngx.yml` 是**开发默认配置**，上线前要改端口、管理密码与路径；`tun.yml` 里的 token 换成真值。完整步骤和上线清单见 [安装与上线](./docs/getting-started.md)。
+The `ngx.yml` in the archive holds **development defaults**, so the ports, the admin password and the paths must be changed before production; replace the token in `tun.yml` with a real one as well. See [getting started](./docs/getting-started.en-US.md) for the full procedure and the go-live checklist.
 
-## 和 nginx / Cloudflare 差在哪
+## How it differs from nginx and Cloudflare
 
-| 能力 | nginx | Cloudflare | Pangolin |
+| Capability | nginx | Cloudflare | Pangolin |
 | --- | --- | --- | --- |
-| **爬虫日志明细** | 无，只能自己解析日志 | 免费版只给汇总数据 | 逐请求落盘，管理界面实时可查 |
-| **限速防 CC，不误伤爬虫** | 不识别爬虫 | Verified Bot 只是个规则字段，WAF 误封爬虫的事故屡见不鲜 | provider 设成前置 CDN（`cloudflare`、`custom_lb` 等）时按真实访客 IP 计数（默认 `direct` 按 TCP 对端计），CDN 节点不背锅 —— 前提是 CDN 会覆盖客户端送来的头；UA + 官方网段双重验证，通过者不计入限速 |
-| **服务端引荐归因** | 无，只透传 `Referer` 头 | 有（Web Analytics 的 `Referer` 维度），但依赖 JS beacon | 网关侧采集，爬虫与 API 客户端同样计数 |
-| **自托管隧道** | 没有内建隧道（ngx stream / 第三方模块另说） | 有，而且免费 —— Cloudflare Tunnel 从 2021 年起对所有人免费开放 | 自带隧道：QUIC 主通道 + WebSocket / TCP 回退，字节拼接，QUIC 走首次连接信任指纹固定 |
+| **Crawler log detail** | None (you parse the logs yourself) | The free tier only gives you aggregates | Written per request, visible in the admin UI in real-time |
+| **Rate limiting that never misfires on a verified bot** | No crawler identification | "Verified Bot" is only a rule field; WAFs blocking crawlers is a common accident | With the provider set to a front CDN (`cloudflare`, `custom_lb` and the rest) it counts by the real visitor IP (the default `direct` counts the TCP peer), so the CDN nodes never take the blame — provided the CDN overwrites a client-supplied header; User-Agent plus the vendor's published ranges, and a crawler that passes does not count against the limit |
+| **Server-side referral attribution** | None (the `Referer` header is only passed through) | It has one (the `Referer` dimension of Web Analytics), but it rides on a JS beacon | Collected at the gateway — crawlers and API clients count the same |
+| **Self-hosted tunnel** | No built-in tunnel (ngx stream and third-party modules aside) | There is one, and it is free — Cloudflare Tunnel has been free for everyone since 2021 | Ships its own tunnel: QUIC as the primary channel with a WebSocket / TCP fallback, a byte splice, and QUIC pinned by a trust-on-first-use fingerprint |
 
-完整引用矩阵见 [docs/comparison.md](./docs/comparison.md) —— 每一行都指向对方自己的官方文档，并标注了核对日期。
+The full citation matrix (every row points at the competitor's own documentation and carries the date it was last checked) is in [comparison.en-US.md](./docs/comparison.en-US.md).
 
-## 文档
+## Documentation
 
-全部文档见 [`docs/README.md`](./docs/README.md)。数据库十四张表的逐字段说明见 [表结构](./docs/schema.md)，迁移机制与版本历史见 [数据库迁移](./docs/migrations.md)。
+Every document is listed in [`docs/README.md`](./docs/README.md). The fourteen tables of the database are described field by field in [the schema](./docs/schema.md), and the migration mechanism and version history are in [database migrations](./docs/migrations.md).
 
-## 开发
+## Development
 
-需要 **Rust 1.96**。提交前请跑 `make lint`；贡献代码前请读 [`AGENTS.md`](./AGENTS.md) —— 里面是规则清单，每条规则都指向说明细节的文档（索引见 [`docs/`](./docs/README.md)）。
+Requires **Rust 1.96**. Run `make lint` before committing; read [`AGENTS.md`](./AGENTS.md) before contributing — it holds the rules, and every rule points at the document that carries its detail (the index is [`docs/`](./docs/README.md)).
