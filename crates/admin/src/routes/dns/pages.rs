@@ -12,11 +12,16 @@ use pangolin_core::DnsProviderKind;
 
 use crate::App;
 use crate::i18n::Lang;
+use crate::routes::helpers::tab_of;
 use crate::templates::{
     DnsProvidersEditTemplate, DnsProvidersListTemplate, DnsProvidersNewTemplate,
 };
 
 type Resp = Response<Full<Bytes>>;
+
+/// The tabs of the DNS provider form, in the order the strip shows them
+/// (issue #386).
+const DNS_TABS: &[&str] = &["basic", "credentials"];
 
 fn ok_html(body: String) -> http::Result<Resp> {
     Ok(Response::builder()
@@ -51,8 +56,13 @@ pub async fn render(app: &Arc<App>, csrf: &str, lang: Lang) -> http::Result<Resp
     ok_html(crate::render_with_assets_and_csrf(html, csrf))
 }
 
-pub async fn render_create_page(_app: &Arc<App>, csrf: &str, lang: Lang) -> http::Result<Resp> {
-    let html = build_new_form(None, lang).render().unwrap();
+pub async fn render_create_page(
+    _app: &Arc<App>,
+    csrf: &str,
+    lang: Lang,
+    tab: Option<&str>,
+) -> http::Result<Resp> {
+    let html = build_new_form(None, lang, tab).render().unwrap();
     ok_html(crate::render_with_assets_and_csrf(html, csrf))
 }
 
@@ -61,6 +71,7 @@ pub async fn render_edit_page(
     name: Option<String>,
     csrf: &str,
     lang: Lang,
+    tab: Option<&str>,
 ) -> http::Result<Resp> {
     let Some(name) = name else {
         return Ok(crate::not_found(lang));
@@ -71,7 +82,7 @@ pub async fn render_edit_page(
     let Some(provider) = provider else {
         return Ok(crate::not_found(lang));
     };
-    let html = build_edit_form(&provider, lang).render().unwrap();
+    let html = build_edit_form(&provider, lang, tab).render().unwrap();
     ok_html(crate::render_with_assets_and_csrf(html, csrf))
 }
 
@@ -80,6 +91,7 @@ pub async fn render_edit_page(
 pub(super) fn build_new_form<'a>(
     error: Option<&'a str>,
     lang: Lang,
+    tab: Option<&str>,
 ) -> DnsProvidersNewTemplate<'a> {
     DnsProvidersNewTemplate {
         provider: None,
@@ -96,6 +108,7 @@ pub(super) fn build_new_form<'a>(
         tencent_secret_id: None,
         tencent_secret_key: None,
         tencent_secret_key_set: false,
+        active_tab: tab_of(tab, DNS_TABS),
         lang,
     }
 }
@@ -104,10 +117,11 @@ pub(super) fn build_new_form<'a>(
 /// and the per-kind credential fields. Behaviour-preserving port of the
 /// `empty_form(Some(p), None, "dns")` from the pre-refactor
 /// `routes/dns.rs`.
-pub(super) fn build_edit_form(
-    provider: &pangolin_core::types::DnsProvider,
+pub(super) fn build_edit_form<'a>(
+    provider: &'a pangolin_core::types::DnsProvider,
     lang: Lang,
-) -> DnsProvidersEditTemplate<'_> {
+    tab: Option<&str>,
+) -> DnsProvidersEditTemplate<'a> {
     let v: serde_json::Value = serde_json::from_str(&provider.config).unwrap_or_default();
     let (
         cf_token,
@@ -205,6 +219,7 @@ pub(super) fn build_edit_form(
         tencent_secret_id,
         tencent_secret_key,
         tencent_secret_key_set,
+        active_tab: tab_of(tab, DNS_TABS),
         lang,
     }
 }

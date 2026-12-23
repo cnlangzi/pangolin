@@ -15,7 +15,7 @@ use http_body_util::Full;
 
 use crate::App;
 use crate::i18n::Lang;
-use crate::routes::helpers::bad_request_page;
+use crate::routes::helpers::{bad_request_page, tab_of};
 use crate::routes::provider::{
     ParsedProvider, provider_options, provider_view_from_submitted, site_provider_view,
 };
@@ -24,6 +24,27 @@ use crate::templates::{SitesEditTemplate, SitesListTemplate, SitesNewTemplate};
 use pangolin_core::ratelimit::RateLimitPolicy;
 
 type Resp = Response<Full<Bytes>>;
+
+/// The tabs of the site form, in the order the strip shows them
+/// (issue #386).
+const SITE_TABS: &[&str] = &["basic", "limiter", "cdn", "bots", "pages"];
+
+/// The tab of the site's name and backend address.
+const TAB_BASIC: &str = "basic";
+
+/// The tab a failed submission comes back to.
+///
+/// The site form's only field-level errors are the name and the backend
+/// — both of them live in the first panel — so a failed submission opens
+/// that panel and the operator sees what to fix. A failure that belongs
+/// to no field (a database error) keeps the tab the operator was on.
+pub(super) fn error_tab(field_error: Option<&str>, submitted: Option<&str>) -> &'static str {
+    if field_error.is_some() {
+        TAB_BASIC
+    } else {
+        tab_of(submitted, SITE_TABS)
+    }
+}
 
 fn ok_html(body: String) -> http::Result<Resp> {
     Ok(Response::builder()
@@ -53,7 +74,12 @@ pub async fn render(app: &Arc<App>, csrf: &str, lang: Lang) -> http::Result<Resp
 }
 
 /// Render the New site page.
-pub async fn render_create_page(app: &Arc<App>, csrf: &str, lang: Lang) -> http::Result<Resp> {
+pub async fn render_create_page(
+    app: &Arc<App>,
+    csrf: &str,
+    lang: Lang,
+    tab: Option<&str>,
+) -> http::Result<Resp> {
     // The read runs on the blocking pool (issue #254).
     let tunnels = app
         .with_db_or(|db| pangolin_core::db::list_tuns(db).unwrap_or_default())
@@ -70,6 +96,7 @@ pub async fn render_create_page(app: &Arc<App>, csrf: &str, lang: Lang) -> http:
         rate_limit_bots: BTreeSet::new(),
         provider_view: site_provider_view(app, None).await,
         providers: provider_options(lang),
+        active_tab: tab_of(tab, SITE_TABS),
         lang,
     }
     .render()
@@ -83,6 +110,7 @@ pub async fn render_edit_page(
     name: Option<String>,
     csrf: &str,
     lang: Lang,
+    tab: Option<&str>,
 ) -> http::Result<Resp> {
     let name = match name {
         Some(n) if !n.is_empty() => n,
@@ -122,6 +150,7 @@ pub async fn render_edit_page(
         rate_limit_bots,
         provider_view: site_provider_view(app, Some(&name)).await,
         providers: provider_options(lang),
+        active_tab: tab_of(tab, SITE_TABS),
         lang,
     }
     .render()
@@ -156,6 +185,7 @@ pub(super) async fn render_create_page_with_error(
     field_error: Option<&'static str>,
     csrf: &str,
     lang: Lang,
+    tab: Option<&str>,
 ) -> http::Result<Resp> {
     // The read runs on the blocking pool (issue #254).
     let tunnels = app
@@ -180,6 +210,7 @@ pub(super) async fn render_create_page_with_error(
         rate_limit_bots: ctx.rate_limit_bots,
         provider_view,
         providers: provider_options(lang),
+        active_tab: error_tab(field_error, tab),
         lang,
     }
     .render()
@@ -196,6 +227,7 @@ pub(super) async fn render_edit_page_with_error(
     field_error: Option<&'static str>,
     csrf: &str,
     lang: Lang,
+    tab: Option<&str>,
 ) -> http::Result<Resp> {
     // The read runs on the blocking pool (issue #254).
     let tunnels = app
@@ -225,6 +257,7 @@ pub(super) async fn render_edit_page_with_error(
         rate_limit_bots: ctx.rate_limit_bots,
         provider_view,
         providers: provider_options(lang),
+        active_tab: error_tab(field_error, tab),
         lang,
     }
     .render()

@@ -1,0 +1,37 @@
+{# views/domains/_form_fields_narrow.html — the narrow shell of the domain form. #}
+{# Rendered by `GET /api/site/{site}/domains/new` into the modal of the  #}
+{# site's domain page (issue #386).                                     #}
+{#
+   The modal is a "small form" — no tab strip, one column, its own
+   buttons. It renders the **same fields** as the wide page
+   (`views/domains/_fields.html` and `views/domains/_cert_fields.html`),
+   so the two cannot drift apart.
+
+   Unlike the wide shell, this one carries the `<form>` itself: the modal
+   has no page template around it, and the submit button has to belong to
+   a form.
+#}
+<form method="POST" action="{{ self.form_action() }}" class="space-y-5">
+  {% include "components/_csrf.html" %}
+
+  {# The error summary comes before the fields: the narrow shell has no
+     panels, so the summary is simply the first thing the operator reads. #}
+  {% if let Some(e) = error %}
+  <div data-tab-error role="alert" class="flex items-start gap-3 p-3.5 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-500/30 rounded-lg">
+    <svg class="w-5 h-5 flex-shrink-0 text-red-500 dark:text-red-400 mt-0.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+      <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/>
+    </svg>
+    <div class="flex-1 min-w-0">
+      <p class="text-sm font-medium text-red-800 dark:text-red-200">{{ e }}</p>
+    </div>
+  </div>
+  {% endif %}
+
+  {% include "views/domains/_fields.html" %}
+  {% include "views/domains/_cert_fields.html" %}
+
+  <div class="flex gap-2 pt-2">
+    <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition">{{ self.submit_label() }}</button>
+    <a href="/domains" class="px-4 py-2 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-100 text-sm font-medium rounded-lg">{{ lang.t("common.cancel") }}</a>
+  </div>
+</form>

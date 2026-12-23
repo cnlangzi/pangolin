@@ -13,6 +13,29 @@ use http_body_util::Full;
 
 use crate::i18n::Lang;
 
+/// The tab a form page opens (issue #386).
+///
+/// A form page is a set of panels and a tab strip; the server picks the
+/// panel from the `?tab=` query parameter. An unknown or missing value
+/// falls back to the first tab: the page has to render something, and
+/// the first tab is the one an operator opens the page for.
+///
+/// The list is the page's own set of tabs, in the order the strip shows
+/// them — the first entry is the fallback.
+pub fn tab_of(raw: Option<&str>, tabs: &'static [&'static str]) -> &'static str {
+    let Some(first) = tabs.first() else {
+        return "";
+    };
+    match raw {
+        Some(value) => tabs
+            .iter()
+            .copied()
+            .find(|tab| *tab == value)
+            .unwrap_or(first),
+        None => first,
+    }
+}
+
 /// Parse an `application/x-www-form-urlencoded` body into a map.
 ///
 /// The `+` rule of that content type is honoured: `+` in the body

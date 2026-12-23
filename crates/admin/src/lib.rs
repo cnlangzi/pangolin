@@ -174,7 +174,15 @@ pub async fn handle(
         // ── UI HTML pages at root ──────────────────────────────────
         ("" | "dashboard", "GET") => routes::dashboard::render(&app, &csrf_token, lang).await?,
         ("sites", "GET") => routes::sites::render(&app, &csrf_token, lang).await?,
-        ("sites/new", "GET") => routes::sites::render_create_page(&app, &csrf_token, lang).await?,
+        ("sites/new", "GET") => {
+            routes::sites::render_create_page(
+                &app,
+                &csrf_token,
+                lang,
+                query_param_opt(&merged_params, "tab").as_deref(),
+            )
+            .await?
+        }
         ("sites/new", "POST") => {
             routes::sites::handle_create(&app, &merged_params, &csrf_token, lang).await?
         }
@@ -184,6 +192,7 @@ pub async fn handle(
                 query_param_opt(&merged_params, "name"),
                 &csrf_token,
                 lang,
+                query_param_opt(&merged_params, "tab").as_deref(),
             )
             .await?
         }
@@ -210,7 +219,13 @@ pub async fn handle(
         }
         ("domains", "GET") => routes::domains::render(&app, &csrf_token, lang).await?,
         ("domains/new", "GET") => {
-            routes::domains::render_create_page(&app, &csrf_token, lang).await?
+            routes::domains::render_create_page(
+                &app,
+                &csrf_token,
+                lang,
+                query_param_opt(&merged_params, "tab").as_deref(),
+            )
+            .await?
         }
         ("domains/new", "POST") => {
             routes::domains::handle_create(&app, &merged_params, &csrf_token, lang).await?
@@ -329,7 +344,15 @@ pub async fn handle(
         }
         ("api/certs/summary", "GET") => routes::certs::handle_summary(&app).await?,
         ("dns", "GET") => routes::dns::render(&app, &csrf_token, lang).await?,
-        ("dns/new", "GET") => routes::dns::render_create_page(&app, &csrf_token, lang).await?,
+        ("dns/new", "GET") => {
+            routes::dns::render_create_page(
+                &app,
+                &csrf_token,
+                lang,
+                query_param_opt(&merged_params, "tab").as_deref(),
+            )
+            .await?
+        }
         ("dns/new", "POST") => {
             routes::dns::handle_create(&app, &merged_params, &csrf_token, lang).await?
         }
@@ -644,6 +667,7 @@ pub async fn handle(
                                 Some(name.to_string()),
                                 &csrf_token,
                                 lang,
+                                query_param_opt(&merged_params, "tab").as_deref(),
                             )
                             .await?
                         }
@@ -685,6 +709,7 @@ pub async fn handle(
                                 Some(name.to_string()),
                                 &csrf_token,
                                 lang,
+                                query_param_opt(&merged_params, "tab").as_deref(),
                             )
                             .await?
                         }

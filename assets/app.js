@@ -12,6 +12,7 @@
 //   - htmx toast auto-clear (#toast swap, 4s timeout)
 //   - site form backend mode toggle (data-backend-form)
 //   - site form bot-limited list (data-bot-list → filter / count / bulk)
+//   - form tabs (data-tab-strip → data-tab-link / data-tab-panel)
 //   - client-IP lookup (data-asn-trigger → data-asn-ip cell)
 //   - IP lookup menu (data-ip-menu-toggle → data-ip-menu-panel)
 //
@@ -466,6 +467,118 @@
     document.addEventListener('DOMContentLoaded', initBotList);
   } else {
     initBotList();
+  }
+
+  // ── The form tabs (issue #386) ───────────────────────────────────────────
+  //
+  // A form page is a tab strip, a set of panels and an action bar. The
+  // server decides which panel is open (the `?tab=` query parameter),
+  // and this script only takes over the *switch*: the click is
+  // intercepted, the panels' `hidden` attribute is flipped and the URL
+  // is rewritten with `history.pushState`. The page never reloads, so
+  // what the operator typed stays where it is.
+  //
+  // The tabs are real links (`?tab=<id>`), so the page still works when
+  // the script fails to load: the click then falls through to a plain
+  // GET. The panels all stay in the DOM either way.
+
+  // Show or hide `el`.
+  function setHidden(el, hidden) {
+    if (hidden) {
+      el.setAttribute('hidden', '');
+    } else {
+      el.removeAttribute('hidden');
+    }
+  }
+
+  // Open the tab `id`: show its panel, hide the others, and mark the
+  // tab links as selected or not.
+  function activateTab(id, links) {
+    var panels = document.querySelectorAll('[data-tab-panel]');
+    for (var i = 0; i < panels.length; i++) {
+      setHidden(panels[i], panels[i].getAttribute('data-tab-panel') !== id);
+    }
+    for (var l = 0; l < links.length; l++) {
+      var selected = links[l].getAttribute('data-tab-link') === id;
+      links[l].setAttribute('aria-selected', selected ? 'true' : 'false');
+      // The roving tabindex: only the open tab is in the tab order,
+      // the arrow keys move between them.
+      links[l].setAttribute('tabindex', selected ? '0' : '-1');
+    }
+  }
+
+  // Write the tab into the address bar.
+  //
+  // The link's own `href` is the URL — it carries the query the page
+  // needs (the site's name, say) plus the tab.
+  function pushTabUrl(link, id) {
+    if (!window.history || !window.history.pushState) return;
+    var href = link.getAttribute('href');
+    if (!href) return;
+    window.history.pushState({ tab: id }, '', href);
+  }
+
+  // The index of `link` in `links`, or -1.
+  function indexOfLink(links, link) {
+    for (var i = 0; i < links.length; i++) {
+      if (links[i] === link) return i;
+    }
+    return -1;
+  }
+
+  // Bind one tab link.
+  function bindTabLink(link, links) {
+    link.addEventListener('click', function (e) {
+      // The link is a real link: without JavaScript it is a plain GET
+      // to the same page with the tab in the query string. With
+      // JavaScript the switch happens here, and the page does not
+      // reload — so the values the operator typed stay.
+      e.preventDefault();
+      var id = link.getAttribute('data-tab-link');
+      if (!id) return;
+      activateTab(id, links);
+      pushTabUrl(link, id);
+    });
+
+    link.addEventListener('keydown', function (e) {
+      var index = indexOfLink(links, link);
+      if (index < 0) return;
+      var next = -1;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        next = (index + 1) % links.length;
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        next = (index - 1 + links.length) % links.length;
+      } else if (e.key === 'Home') {
+        next = 0;
+      } else if (e.key === 'End') {
+        next = links.length - 1;
+      } else {
+        return;
+      }
+      e.preventDefault();
+      var target = links[next];
+      var id = target.getAttribute('data-tab-link');
+      activateTab(id, links);
+      pushTabUrl(target, id);
+      if (target.focus) target.focus();
+    });
+  }
+
+  function initTabs() {
+    var strips = document.querySelectorAll('[data-tab-strip]');
+    for (var s = 0; s < strips.length; s++) {
+      var links = strips[s].querySelectorAll('[data-tab-link]');
+      if (!links.length) continue;
+      for (var l = 0; l < links.length; l++) {
+        bindTabLink(links[l], links);
+      }
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initTabs);
+  } else {
+    initTabs();
   }
 
   // ── Client-IP lookup (issue #134) ──────────────────────────────────────

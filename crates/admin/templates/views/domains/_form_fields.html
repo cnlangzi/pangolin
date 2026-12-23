@@ -1,150 +1,70 @@
-{# views/domains/_form_fields.html — domain form internal fields. #}
-{# Stateless fragment: included by pages/domains/new.html and pages/domains/edit.html. #}
-{# Requires parent context fields: sites, dns_providers, error, preselected_site, preselected_site_name, dns_provider_value, auto_issue_checked, edit_domain, current_auto_issue, enabled_checked #}
+{# views/domains/_form_fields.html — the wide shell of the domain form. #}
+{# Included by pages/domains/new.html and pages/domains/edit.html. The  #}
+{# page keeps the header and the <form>; this fragment carries the tab  #}
+{# strip, the panels, the error summary and the action bar.            #}
+{# Requires parent context fields: sites, dns_providers, error,         #}
+{#   preselected_site, preselected_site_name, dns_provider_value,        #}
+{#   auto_issue_checked, edit_domain, current_auto_issue,                #}
+{#   enabled_checked, challenge_kind_value, action, active_tab, lang.    #}
+{#
+   The two shells — this one and `views/domains/_form_fields_narrow.html`
+   — render the same fields: `views/domains/_fields.html` and
+   `views/domains/_cert_fields.html`. The fields therefore exist once, and
+   the page and the modal cannot drift apart (issue #386).
+#}
 
-    {# Optional redirect target after a successful submit. Used to land the
-       user back on the site_domains page when the form was opened from
-       there. `handle_create` validates this against /* before use. #}
-    <input type="hidden" name="next" value="{{ self.next_redirect() }}">
+{# ── The tab strip ──────────────────────────────────────────────────────────── #}
+<div data-tab-strip class="mb-6 border-b border-slate-200 dark:border-slate-700">
+  <nav role="tablist" aria-labelledby="domain-form-title" class="flex gap-6 -mb-px overflow-x-auto">
+    <a href="{{ self.tab_url("basic") }}" data-tab-link="basic" role="tab" id="domain-tab-basic"
+      aria-controls="domain-panel-basic"
+      aria-selected="{% if active_tab == "basic" %}true{% else %}false{% endif %}"
+      tabindex="{% if active_tab == "basic" %}0{% else %}-1{% endif %}"
+      class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
+        {% if active_tab == "basic" %}
+        border-accent-500 text-accent-600 dark:text-accent-400
+        {% else %}
+        border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
+        {% endif %}">{{ lang.t("domains.tabs.basic") }}</a>
+    <a href="{{ self.tab_url("cert") }}" data-tab-link="cert" role="tab" id="domain-tab-cert"
+      aria-controls="domain-panel-cert"
+      aria-selected="{% if active_tab == "cert" %}true{% else %}false{% endif %}"
+      tabindex="{% if active_tab == "cert" %}0{% else %}-1{% endif %}"
+      class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
+        {% if active_tab == "cert" %}
+        border-accent-500 text-accent-600 dark:text-accent-400
+        {% else %}
+        border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
+        {% endif %}">{{ lang.t("domains.tabs.cert") }}</a>
+</nav>
+</div>
 
-    <div>
-      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-name">{{ lang.t("domains.form.domain_name") }}</label>
-      {% if self.lock_domain() %}
-        {# Edit mode: domain is the primary key, render as read-only text + hidden field. #}
-        <div class="flex items-center gap-2">
-          <code class="px-3 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg text-sm font-mono text-slate-700 dark:text-slate-200 flex-1 truncate">{{ self.edit_domain_value() }}</code>
-        </div>
-        <input type="hidden" name="domain" value="{{ self.edit_domain_value() }}">
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("domains.form.domain_locked") }}</p>
-      {% else %}
-        <input type="text" name="domain" id="domain-name" required
-          placeholder="example.com"
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-      {% endif %}
-    </div>
+{# ── Panel: the domain's identity ─────────────────────────────────────────── #}
+<section id="domain-panel-basic" data-tab-panel="basic" role="tabpanel"
+  {% if active_tab != "basic" %}hidden{% endif %} class="space-y-6">
+  {% include "views/domains/_fields.html" %}
+</section>
 
-    <div>
-      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-site">{{ lang.t("common.site") }}</label>
-      {% if self.lock_site() %}
-        {# Site is locked when editing, or when invoked from a site-specific
-           sub-page. Render as read-only text + hidden field so the value
-           still gets POSTed. #}
-        <div class="px-3 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg text-sm text-slate-700 dark:text-slate-200 font-mono">
-          {{ self.preselected_site_name_value() }}
-        </div>
-        <input type="hidden" name="site_name" value="{{ self.preselected_site_name_value() }}">
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("domains.form.site_fixed") }}</p>
-      {% else %}
-        <select name="site_name" id="domain-site" required
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-          <option value="">{{ lang.t("domains.form.select_site") }}</option>
-          {% for site in sites %}
-          <option value="{{ site.name }}"{% if self.is_site_preselected(site.name) %} selected{% endif %}>{{ site.name }} — {{ site.backend }}</option>
-          {% endfor %}
-        </select>
-      {% endif %}
-    </div>
+{# ── Panel: the certificate and the validation ────────────────────────────── #}
+<section id="domain-panel-cert" data-tab-panel="cert" role="tabpanel"
+  {% if active_tab != "cert" %}hidden{% endif %} class="space-y-6">
+  {% include "views/domains/_cert_fields.html" %}
+</section>
 
-    <div>
-      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-enabled">{{ lang.t("common.status") }}</label>
-      <label class="inline-flex items-center gap-2">
-        <input type="checkbox" name="enabled" value="1" id="domain-enabled"
-          {% if self.enabled_checked() %}checked{% endif %}
-          class="rounded border-slate-300 text-accent-600 focus:ring-accent-500">
-        <span class="text-sm text-slate-700 dark:text-slate-200">
-          {{ lang.t("domains.form.enabled") }}
-          <span class="text-xs text-slate-500 dark:text-slate-400">{{ lang.t("domains.form.enabled_hint") }}</span>
-        </span>
-      </label>
-    </div>
+{# ── The error summary: outside every panel, so it is on every tab ────────── #}
+{% if let Some(e) = error %}
+<div data-tab-error role="alert" class="flex items-start gap-3 p-3.5 mt-6 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-500/30 rounded-lg">
+  <svg class="w-5 h-5 flex-shrink-0 text-red-500 dark:text-red-400 mt-0.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/>
+  </svg>
+  <div class="flex-1 min-w-0">
+    <p class="text-sm font-medium text-red-800 dark:text-red-200">{{ e }}</p>
+  </div>
+</div>
+{% endif %}
 
-    <div>
-      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-auto-issue">{{ lang.t("domains.form.cert_management") }}</label>
-      <label class="inline-flex items-center gap-2">
-        <input type="checkbox" name="auto_issue" value="1" id="domain-auto-issue"
-          {% if auto_issue_checked %}checked{% endif %}
-          class="rounded border-slate-300 text-accent-600 focus:ring-accent-500">
-        <span class="text-sm text-slate-700 dark:text-slate-200">
-          {{ lang.t("domains.form.auto_issue") }}
-          <span class="text-xs text-slate-500 dark:text-slate-400">{{ lang.t("domains.form.auto_issue_hint") }}</span>
-        </span>
-      </label>
-    </div>
-
-    <div>
-      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-dns-provider">{{ lang.t("domains.form.dns_provider") }}</label>
-      <select name="dns_provider" id="domain-dns-provider"
-        class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <option value="">{{ lang.t("domains.form.no_dns_provider") }}</option>
-        {% for p in dns_providers %}
-        <option value="{{ p.name }}"{% if self.is_dns_provider_selected(p.name) %} selected{% endif %}>{{ p.name }} ({{ p.kind }})</option>
-        {% endfor %}
-      </select>
-      <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-        {{ lang.t("domains.form.dns_provider_hint_before") }} <a href="/dns" class="text-accent-600 dark:text-accent-400 hover:underline">{{ lang.t("domains.form.dns_provider_hint_after") }}</a>
-      </p>
-    </div>
-
-    {# Challenge kind (issue #55). Four options:
-         auto            — NULL in the DB; the planner picks dns-01 if a
-                           DNS provider is linked, else http-01
-         http-01         — file-based; disabled when the domain is a wildcard
-         dns-01          — TXT at _acme-challenge.<id>; requires a DNS provider
-         dns-persist-01  — persistent TXT at _validation-persist.<id>;
-                           IETF draft, NOT offered by Let's Encrypt prod
-       The `http01_disabled` method returns true when the domain is a
-       wildcard; the inline script at the end of this file keeps the
-       disabled state in sync with the domain-name input for the "new"
-       form (where the input is editable). #}
-    <div>
-      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-challenge-kind">{{ lang.t("domains.form.challenge_kind") }}</label>
-      <select name="challenge_kind" id="domain-challenge-kind"
-        class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <option value="auto"{% if self.is_challenge_kind_selected("auto") %} selected{% endif %}>{{ lang.t("domains.form.challenge_auto") }}</option>
-        <option value="http-01"{% if self.is_challenge_kind_selected("http-01") %} selected{% endif %}{% if self.http01_disabled() %} disabled{% endif %}>HTTP-01{% if self.http01_disabled() %} {{ lang.t("domains.form.challenge_http01_note") }}{% endif %}</option>
-        <option value="dns-01"{% if self.is_challenge_kind_selected("dns-01") %} selected{% endif %}>{{ lang.t("domains.form.challenge_dns01") }}</option>
-        <option value="dns-persist-01"{% if self.is_challenge_kind_selected("dns-persist-01") %} selected{% endif %}>{{ lang.t("domains.form.challenge_dnspersist01") }}</option>
-      </select>
-      <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-        {{ lang.t("domains.form.challenge_hint_before") }} <code class="px-1 py-0.5 bg-slate-100 dark:bg-slate-800 rounded">dns-01</code> {{ lang.t("domains.form.challenge_hint_mid") }} <code class="px-1 py-0.5 bg-slate-100 dark:bg-slate-800 rounded">http-01</code>{{ lang.t("domains.form.challenge_hint_after") }}
-      </p>
-    </div>
-
-    {% if let Some(e) = error %}
-    <div class="alert-error text-sm">
-      <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/>
-      </svg>
-      <span>{{ e }}</span>
-    </div>
-    {% endif %}
-
-    {# Issue #55: when the user types a wildcard SAN in the new-domain
-       form, the HTTP-01 option in the challenge-kind dropdown must be
-       disabled (the ACME server simply does not offer an http-01
-       challenge for wildcard identifiers per RFC 8555 §8.3). The
-       edit form renders with `http01_disabled() = true` already, but
-       the new form starts with an empty input, so we toggle
-       client-side. If the operator picks HTTP-01 first and THEN types
-       a wildcard, we clear the selection back to "auto" so the form
-       does not submit an invalid combination. #}
-    {% if !self.lock_domain() %}
-    <script>
-      (function() {
-        var nameInput = document.getElementById('domain-name');
-        var kindSelect = document.getElementById('domain-challenge-kind');
-        if (!nameInput || !kindSelect) return;
-        var httpOpt = Array.from(kindSelect.options).find(function(o) { return o.value === 'http-01'; });
-        if (!httpOpt) return;
-        function sync() {
-          var isWild = nameInput.value.trim().startsWith('*.');
-          httpOpt.disabled = isWild;
-          if (isWild && kindSelect.value === 'http-01') {
-            kindSelect.value = 'auto';
-          }
-        }
-        nameInput.addEventListener('input', sync);
-        sync();
-      })();
-    </script>
-    {% endif %}
+{# ── The action bar: outside every panel, sticky to the bottom of the view ── #}
+<div data-tab-action-bar class="sticky bottom-0 z-10 -mx-6 mt-6 px-6 py-3 flex gap-2 bg-white dark:bg-slate-800 border-t border-slate-200 dark:border-slate-700">
+  <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition">{{ self.submit_label() }}</button>
+  <a href="/domains" class="px-4 py-2 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-100 text-sm font-medium rounded-lg">{{ lang.t("common.cancel") }}</a>
+</div>

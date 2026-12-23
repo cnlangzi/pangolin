@@ -1,59 +1,87 @@
 {# views/tun/_form_fields.html — tunnel form internal fields. #}
 {# Stateless fragment: included by pages/tun/new.html and pages/tun/edit.html. #}
-{# Requires parent context fields: tun, action, error #}
+{# Requires parent context fields: tun, action, error, lang #}
+{#
+   The tunnel form has **one** panel and no tab strip: there is nothing
+   to switch between, so a strip would be decoration (issue #386). The
+   panel groups its fields into the two halves the form has always had —
+   the tunnel's identity on the left, its credentials on the right.
+#}
 
-    {% if action == "update" %}
-    <div>
-      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">{{ lang.t("common.name") }}</label>
-      <div class="px-3 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg text-sm text-slate-600 dark:text-slate-300 font-mono">{% if let Some(t) = tun %}{{ t.name }}{% endif %}</div>
-    </div>
-    {% else %}
-    <div>
-      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="tun-name">{{ lang.t("common.name") }}</label>
-      <input type="text" name="name" id="tun-name" required
-        pattern="[a-zA-Z0-9_\-]+"
-        maxlength="64"
-        class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500"
-        placeholder="office-node">
-      <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("tunnels.form.name_hint") }}</p>
-    </div>
-    {% endif %}
+{# ── Panel: the tunnel's identity and its credentials ────────────────────── #}
+<section id="tun-panel-fields" data-tab-panel="fields" role="tabpanel" class="space-y-6">
+  <div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-6 items-start">
 
-    <div>
-      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="tun-token">
-        {{ lang.t("common.token") }}
-        <span class="text-xs font-normal text-slate-400 ml-1">{{ lang.t("tunnels.form.token_optional") }}</span>
-      </label>
-      <input type="text" name="token" id="tun-token"
-        value="{% if let Some(t) = tun %}{% if let Some(v) = t.token %}{{ v }}{% endif %}{% endif %}"
-        class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500"
-        placeholder="{{ lang.t("tunnels.form.token_placeholder") }}">
-      <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("tunnels.form.token_hint") }}</p>
-    </div>
+    {# ── The left group: the name and the switch ───────────────────── #}
+    <div class="lg:col-span-5 space-y-5">
+      {% if action == "update" %}
+      <div>
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">{{ lang.t("common.name") }}</label>
+        <div class="px-3 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg text-sm text-slate-600 dark:text-slate-300 font-mono">{% if let Some(t) = tun %}{{ t.name }}{% endif %}</div>
+      </div>
+      {% else %}
+      <div>
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="tun-name">{{ lang.t("common.name") }}</label>
+        <input type="text" name="name" id="tun-name" required
+          pattern="[a-zA-Z0-9_\-]+"
+          maxlength="64"
+          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500"
+          placeholder="office-node">
+        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("tunnels.form.name_hint") }}</p>
+      </div>
+      {% endif %}
 
-    <div>
-      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="expires-at">
-        {{ lang.t("tunnels.form.expires_at") }}
-        <span class="text-xs font-normal text-slate-400 ml-1">{{ lang.t("tunnels.form.expires_optional") }}</span>
-      </label>
-      <input type="datetime-local" name="expires_at" id="expires-at"
-        value="{% if let Some(t) = tun %}{% if let Some(e) = t.expires_at %}{{ e.format("%Y-%m-%dT%H:%M") }}{% endif %}{% endif %}"
-        class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-      <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("tunnels.form.expires_hint") }}</p>
+      <div>
+        <label class="flex items-center gap-2">
+          <input type="checkbox" name="enabled" value="1" {% if action == "update" %}{% if let Some(t) = tun %}{% if t.enabled %}checked{% endif %}{% endif %}{% else %}checked{% endif %}
+            class="h-4 w-4 rounded border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
+          <span class="text-sm text-slate-700 dark:text-slate-200">{{ lang.t("tunnels.form.enabled") }}</span>
+        </label>
+      </div>
     </div>
 
-    <div>
-      <label class="flex items-center gap-2">
-        <input type="checkbox" name="enabled" value="1" {% if action == "update" %}{% if let Some(t) = tun %}{% if t.enabled %}checked{% endif %}{% endif %}{% else %}checked{% endif %}
-          class="h-4 w-4 rounded border-slate-300 text-accent-600 focus:ring-2 focus:ring-accent-500 focus:ring-offset-1">
-        <span class="text-sm text-slate-700 dark:text-slate-200">{{ lang.t("tunnels.form.enabled") }}</span>
-      </label>
-    </div>
+    {# ── The right group: the token and the expiry ─────────────────── #}
+    <div class="lg:col-span-7 space-y-5">
+      <div>
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="tun-token">
+          {{ lang.t("common.token") }}
+          <span class="text-xs font-normal text-slate-400 ml-1">{{ lang.t("tunnels.form.token_optional") }}</span>
+        </label>
+        <input type="text" name="token" id="tun-token"
+          value="{% if let Some(t) = tun %}{% if let Some(v) = t.token %}{{ v }}{% endif %}{% endif %}"
+          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500"
+          placeholder="{{ lang.t("tunnels.form.token_placeholder") }}">
+        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("tunnels.form.token_hint") }}</p>
+      </div>
 
-    {% if let Some(e) = error %}
-    <div class="alert-error text-sm">
-      <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
-        <span>{{ e }}</span>
+      <div>
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="expires-at">
+          {{ lang.t("tunnels.form.expires_at") }}
+          <span class="text-xs font-normal text-slate-400 ml-1">{{ lang.t("tunnels.form.expires_optional") }}</span>
+        </label>
+        <input type="datetime-local" name="expires_at" id="expires-at"
+          value="{% if let Some(t) = tun %}{% if let Some(e) = t.expires_at %}{{ e.format("%Y-%m-%dT%H:%M") }}{% endif %}{% endif %}"
+          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("tunnels.form.expires_hint") }}</p>
+      </div>
     </div>
-    {% endif %}
+  </div>
+</section>
+
+{# ── The error summary: outside the panel, so it is always visible ─────────── #}
+{% if let Some(e) = error %}
+<div data-tab-error role="alert" class="flex items-start gap-3 p-3.5 mt-6 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-500/30 rounded-lg">
+  <svg class="w-5 h-5 flex-shrink-0 text-red-500 dark:text-red-400 mt-0.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/>
+  </svg>
+  <div class="flex-1 min-w-0">
+    <p class="text-sm font-medium text-red-800 dark:text-red-200">{{ e }}</p>
+  </div>
+</div>
+{% endif %}
+
+{# ── The action bar: outside the panel, sticky to the bottom of the view ── #}
+<div data-tab-action-bar class="sticky bottom-0 z-10 -mx-6 mt-6 px-6 py-3 flex gap-2 bg-white dark:bg-slate-800 border-t border-slate-200 dark:border-slate-700">
+  <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition">{% if action == "update" %}{{ lang.t("common.update") }}{% else %}{{ lang.t("common.create") }}{% endif %}</button>
+  <a href="/tun" class="px-4 py-2 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-100 text-sm font-medium rounded-lg">{{ lang.t("common.cancel") }}</a>
+</div>

@@ -1,0 +1,100 @@
+{# views/domains/_cert_fields.html — the domain's certificate settings. #}
+{# A stateless fragment, included by the wide shell                       #}
+{# (views/domains/_form_fields.html) and by the narrow shell             #}
+{# (views/domains/_form_fields_narrow.html) — the fields exist once, so #}
+{# the page and the modal cannot drift apart (issue #386).               #}
+{# Requires parent context fields: dns_providers, auto_issue_checked,    #}
+{#   dns_provider_value, challenge_kind_value, edit_domain, lang.        #}
+{#
+   The inline script at the end of this fragment belongs here and not in
+   `views/domains/_fields.html`: it reads the challenge-kind dropdown,
+   and the dropdown is rendered below the domain-name input.  Both shells
+   put this fragment after the identity fields, so the script always runs
+   after both elements exist.
+#}
+
+    {# The fields are short, so they stack in one column instead of
+       stretching across the whole wide page. #}
+    <div class="max-w-xl space-y-4">
+      <div>
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-auto-issue">{{ lang.t("domains.form.cert_management") }}</label>
+        <label class="inline-flex items-center gap-2">
+          <input type="checkbox" name="auto_issue" value="1" id="domain-auto-issue"
+            {% if auto_issue_checked %}checked{% endif %}
+            class="rounded border-slate-300 text-accent-600 focus:ring-accent-500">
+          <span class="text-sm text-slate-700 dark:text-slate-200">
+            {{ lang.t("domains.form.auto_issue") }}
+            <span class="text-xs text-slate-500 dark:text-slate-400">{{ lang.t("domains.form.auto_issue_hint") }}</span>
+          </span>
+        </label>
+    </div>
+
+    <div>
+      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-dns-provider">{{ lang.t("domains.form.dns_provider") }}</label>
+      <select name="dns_provider" id="domain-dns-provider"
+        class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+        <option value="">{{ lang.t("domains.form.no_dns_provider") }}</option>
+        {% for p in dns_providers %}
+        <option value="{{ p.name }}"{% if self.is_dns_provider_selected(p.name) %} selected{% endif %}>{{ p.name }} ({{ p.kind }})</option>
+        {% endfor %}
+      </select>
+      <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+        {{ lang.t("domains.form.dns_provider_hint_before") }} <a href="/dns" class="text-accent-600 dark:text-accent-400 hover:underline">{{ lang.t("domains.form.dns_provider_hint_after") }}</a>
+      </p>
+    </div>
+
+    {# Challenge kind (issue #55). Four options:
+         auto            — NULL in the DB; the planner picks dns-01 if a
+                           DNS provider is linked, else http-01
+         http-01         — file-based; disabled when the domain is a wildcard
+         dns-01          — TXT at _acme-challenge.<id>; requires a DNS provider
+         dns-persist-01  — persistent TXT at _validation-persist.<id>;
+                           IETF draft, NOT offered by Let's Encrypt prod
+       The `http01_disabled` method returns true when the domain is a
+       wildcard; the inline script at the end of this file keeps the
+       disabled state in sync with the domain-name input for the "new"
+       form (where the input is editable). #}
+    <div>
+      <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-challenge-kind">{{ lang.t("domains.form.challenge_kind") }}</label>
+      <select name="challenge_kind" id="domain-challenge-kind"
+        class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+        <option value="auto"{% if self.is_challenge_kind_selected("auto") %} selected{% endif %}>{{ lang.t("domains.form.challenge_auto") }}</option>
+        <option value="http-01"{% if self.is_challenge_kind_selected("http-01") %} selected{% endif %}{% if self.http01_disabled() %} disabled{% endif %}>HTTP-01{% if self.http01_disabled() %} {{ lang.t("domains.form.challenge_http01_note") }}{% endif %}</option>
+        <option value="dns-01"{% if self.is_challenge_kind_selected("dns-01") %} selected{% endif %}>{{ lang.t("domains.form.challenge_dns01") }}</option>
+        <option value="dns-persist-01"{% if self.is_challenge_kind_selected("dns-persist-01") %} selected{% endif %}>{{ lang.t("domains.form.challenge_dnspersist01") }}</option>
+      </select>
+      <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+        {{ lang.t("domains.form.challenge_hint_before") }} <code class="px-1 py-0.5 bg-slate-100 dark:bg-slate-800 rounded">dns-01</code> {{ lang.t("domains.form.challenge_hint_mid") }} <code class="px-1 py-0.5 bg-slate-100 dark:bg-slate-800 rounded">http-01</code>{{ lang.t("domains.form.challenge_hint_after") }}
+      </p>
+    </div>
+
+    {# Issue #55: when the user types a wildcard SAN in the new-domain
+       form, the HTTP-01 option in the challenge-kind dropdown must be
+       disabled (the ACME server simply does not offer an http-01
+       challenge for wildcard identifiers per RFC 8555 §8.3). The
+       edit form renders with `http01_disabled() = true` already, but
+       the new form starts with an empty input, so we toggle
+       client-side. If the operator picks HTTP-01 first and THEN types
+       a wildcard, we clear the selection back to "auto" so the form
+       does not submit an invalid combination. #}
+    {% if !self.lock_domain() %}
+    <script>
+      (function() {
+        var nameInput = document.getElementById('domain-name');
+        var kindSelect = document.getElementById('domain-challenge-kind');
+        if (!nameInput || !kindSelect) return;
+        var httpOpt = Array.from(kindSelect.options).find(function(o) { return o.value === 'http-01'; });
+        if (!httpOpt) return;
+        function sync() {
+          var isWild = nameInput.value.trim().startsWith('*.');
+          httpOpt.disabled = isWild;
+          if (isWild && kindSelect.value === 'http-01') {
+            kindSelect.value = 'auto';
+          }
+        }
+        nameInput.addEventListener('input', sync);
+        sync();
+      })();
+    </script>
+    {% endif %}
+    </div>
