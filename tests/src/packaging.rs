@@ -326,6 +326,41 @@ fn the_ansible_gateway_config_carries_the_pid_file() {
     );
 }
 
+/// The ansible template has to pin the access log's JSONL directory
+/// (issue #385).
+///
+/// The role pins the bot log's directory absolutely, and the access
+/// log's directory belongs to the same family: without the key the
+/// gateway falls back to the relative `./logs/access`, which resolves
+/// against the unit's working directory — the log lands somewhere the
+/// role never mentions and nothing pins.
+///
+/// The template is Jinja and the suite has no Jinja renderer, so the
+/// key is checked as it is written: the key's name, the variable it
+/// reads and the default it renders.
+#[test]
+fn the_ansible_gateway_config_carries_the_access_log_directory() {
+    let template = read_repo_file("deploy/playbooks/roles/ngx/templates/ngx.yml.j2");
+
+    let line = template
+        .lines()
+        .find(|l| l.trim_start().starts_with("access_log_dir:"))
+        .unwrap_or_else(|| {
+            panic!(
+                "the ansible template must carry an `access_log_dir:` key — the access log's \
+                 JSONL directory (issue #385)"
+            )
+        });
+    assert!(
+        line.contains("ngx_log_access_log_dir"),
+        "the key must be overridable from the playbook: {line}"
+    );
+    assert!(
+        line.contains("/usr/local/pangolin/logs/access"),
+        "the default must be an absolute path under the unit's working directory: {line}"
+    );
+}
+
 /// The packaged tunnel configuration has to parse with the real parser
 /// too.
 ///
@@ -1693,6 +1728,25 @@ fn the_postinstall_enables_the_gateway_and_not_the_tunnel_node() {
         !calls.contains("systemctl start"),
         "the postinstall must not start anything:\n{calls}"
     );
+
+    // The runtime directories the service writes into are created —
+    // the JSONL side-channels' directories included (issue #385 added
+    // the access log's). A missing one leaves the writer to create it
+    // at the first request, under the service's umask and with the
+    // wrong owner.
+    for directory in [
+        "var/lib/pangolin",
+        "var/log/pangolin/bots",
+        "var/log/pangolin/referers",
+        "var/log/pangolin/access",
+        "var/cache/pangolin/bots",
+        "var/cache/pangolin/cache",
+    ] {
+        assert!(
+            sandbox.root().join(directory).is_dir(),
+            "the postinstall must create {directory}"
+        );
+    }
 }
 
 /// An upgrade does not re-enable the service.

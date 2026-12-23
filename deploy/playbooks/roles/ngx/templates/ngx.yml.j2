@@ -42,6 +42,12 @@
 #   log.access_log_capacity broadcast channel cap for live SSE fan-out
 #                           (default 1000; lagged subscribers see
 #                           `: lagged N events` and keep flowing).
+#   log.access_log_dir       output directory for the access log's
+#                           per-day JSONL (issue #385): every proxied
+#                           request leaves one line in
+#                           `access-YYYY-MM-DD.jsonl` (UTC daily
+#                           rotation). Created lazily on first write;
+#                           the writer never blocks a request.
 #   log.bot.enabled         master switch for the searchenginebots
 #                           side-channel (search-engine / AI / social /
 #                           monitoring bot detection). When false,
@@ -126,6 +132,12 @@ log:
   # docs/design/access-log.md for the full design.
   access_log_recent: {{ ngx_log_access_log_recent | default(100) }}
   access_log_capacity: {{ ngx_log_access_log_capacity | default(1000) }}
+  # Issue #385: the access log's per-day JSONL file. Every proxied
+  # request leaves one line in <dir>/access-YYYY-MM-DD.jsonl, rotated
+  # at UTC midnight. The directory is created lazily on the first
+  # write, and the writer never blocks a request: a full queue drops
+  # the oldest row. See docs/design/access-log.md.
+  access_log_dir: {{ ngx_log_access_log_dir | default('/usr/local/pangolin/logs/access') }}
   # searchenginebots stage-1: bot side-channel.
   # Filters every request's User-Agent against a built-in rule
   # table (~50 entries: Googlebot / Bingbot / Baiduspider /
