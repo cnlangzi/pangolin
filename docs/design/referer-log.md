@@ -103,7 +103,7 @@ consequences:
 
 The referer fan-out is also a **separate** `App::push_referer_log` call rather
 than a branch inside `App::push_access_log`: the bot branch of
-`push_access_log` returns early in five places, so a referer branch placed
+`push_access_log` returns early in three places, so a referer branch placed
 after it would never fire.
 
 ## Eligibility
@@ -281,6 +281,11 @@ itself — because `Notify::notify_one` stores a single permit and a second
 consumer would race for it.
 
 ## How the writer writes
+
+The mechanism is the shared `JsonlWriter<T>`
+(`crates/pangolin-core/src/jsonl.rs`), which the bot log and the access
+log (issue #385) write their rows through as well. This section
+describes what is specific to the referer channel.
 
 The writer buffers the rows and lets the clock decide how big a batch is
 (issue #336):

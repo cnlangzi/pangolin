@@ -2673,7 +2673,7 @@ fn classify_referer(
 ///
 /// The referer side-channel is fanned out from here too, through a
 /// **separate** [`App::push_referer_log`] call: the bot branch of
-/// `push_access_log` returns early in five places, so a referer
+/// `push_access_log` returns early in three places, so a referer
 /// branch placed after it would never fire.
 ///
 /// The `User-Agent` is **borrowed** from the request headers, not

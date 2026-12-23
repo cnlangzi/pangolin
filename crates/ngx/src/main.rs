@@ -580,6 +580,13 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
         // safe either way.
         app_for_shutdown.start_referer_writer();
 
+        // Spawn the access-log JSONL writer task (issue #385). Same
+        // reasoning as the bot and referer writers above: `App::new`
+        // runs before the runtime exists, so the task has to be
+        // spawned from inside it. The access log is always on, so the
+        // call is safe either way.
+        app_for_shutdown.start_access_writer();
+
         let mut handles = Vec::with_capacity(services.len() + tunnel_services.len());
         for svc in services.into_iter() {
             handles.push(runtime::spawn_service(svc, ctx.clone()));
@@ -645,6 +652,11 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
         // writer: the last referral rows must reach the disk before
         // the process exits.
         app_for_shutdown.shutdown_referer_writer().await;
+        // Access log JSONL writer flush (issue #385) — same
+        // reasoning as the bot and referer writers: the last
+        // access-log rows must reach the disk before the process
+        // exits.
+        app_for_shutdown.shutdown_access_writer().await;
         // Ask the traffic aggregator to exit on its next tick.
         // Join happens when `App` drops, not on the host runtime.
         app_for_shutdown.traffic.shutdown();

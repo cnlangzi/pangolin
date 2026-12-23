@@ -17,7 +17,7 @@ questions, so they are stored and read separately:
 
 | Channel | What it answers | Where it lands | Admin UI |
 | --- | --- | --- | --- |
-| Access log | What is hitting the gateway right now | In-memory ring buffer, **lost on restart** | `/logs` |
+| Access log | What is hitting the gateway right now; who was hitting it yesterday | `access-YYYY-MM-DD.jsonl`, rotated daily at UTC | `/logs` |
 | Crawler log | Which crawlers fetched what, with which User-Agent | `bot-YYYY-MM-DD.jsonl`, rotated daily at UTC | `/logs/bots` |
 | Referral log | Which external sites send traffic here, and how much | `referer-YYYY-MM-DD.jsonl`, rotated daily at UTC | `/logs/referers` |
 | Tun log | What the tunnel side did: which requests it relayed, where it failed | In-memory ring buffer, **lost on restart** | `/logs/tun` |
@@ -203,9 +203,12 @@ distinct client IPs, and the distribution by referrer and by path).
 
 ### Live traffic and the access log
 
-The **access log** (`/logs`) is an in-memory ring buffer pushed to the browser
-over SSE. It answers "what is hitting the gateway right now", is **never
-written to disk**, and is **lost on restart**.
+The **access log** (`/logs`) answers "what is hitting the gateway right now",
+and "who was hitting it yesterday". The page itself is an in-memory ring
+buffer pushed to the browser over SSE; in parallel every proxied request also
+leaves one JSONL line in `log.access_log_dir` (`access-YYYY-MM-DD.jsonl`,
+rotated daily at UTC). The write happens in a background task, so it **never
+slows the forwarding path down**.
 
 The **traffic panel** (`/traffic`) is a second set of in-memory counters, also
 lost on restart:
@@ -218,7 +221,7 @@ lost on restart:
 - two tables: by host (requests, bytes out, 4xx, 5xx, average duration) and by
   path (hits).
 
-> Code: `crates/pangolin-core/src/events.rs`, `crates/pangolin-core/src/traffic.rs` · Design: [access-log.md](./design/access-log.md), [traffic.md](./design/traffic.md)
+> Code: `crates/pangolin-core/src/events.rs`, `crates/pangolin-core/src/access_log.rs`, `crates/pangolin-core/src/jsonl.rs`, `crates/pangolin-core/src/traffic.rs` · Design: [access-log.md](./design/access-log.md), [traffic.md](./design/traffic.md)
 
 ### Gateway headers and the origin guard
 

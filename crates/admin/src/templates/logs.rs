@@ -97,6 +97,13 @@ pub struct LogsTemplate<'a> {
     pub active_nav: &'a str,
     /// The interface language this page is rendered in.
     pub lang: Lang,
+    /// The health of the access log's JSONL writer (issue #385).
+    ///
+    /// The page has to be able to tell "no traffic today" apart from
+    /// "the writer is dead": the ring buffer, the SSE tail and the
+    /// counters all keep working when the writer task is dead, and
+    /// the JSONL file simply stops growing.
+    pub writer: WriterHealth,
 }
 
 /// Full-page template for `GET /logs/tun` (issue #293).

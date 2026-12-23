@@ -1,6 +1,7 @@
 use super::*;
 use crate::types::{Domain, HostMode, Site};
 use chrono::Utc;
+use std::sync::atomic::Ordering;
 
 fn site(name: &str) -> Site {
     let now = Utc::now();
@@ -361,7 +362,7 @@ async fn writer_rotates_to_a_new_file_on_date_change() {
     let yesterday = today.pred_opt().expect("today has a predecessor");
 
     // Open for today and write a row into it.
-    writer.ensure_open(today).await.unwrap();
+    writer.inner.ensure_open(today).await.unwrap();
     writer.enqueue(arc_at(
         "a.example",
         "example.com",
@@ -369,16 +370,16 @@ async fn writer_rotates_to_a_new_file_on_date_change() {
         "1.2.3.4",
         ts(0),
     ));
-    writer.drain_and_write().await;
+    writer.inner.drain_and_write().await;
     let today_body = std::fs::read_to_string(file_path_for(dir.path(), today)).unwrap();
     assert!(today_body.contains("/before"), "{today_body}");
 
     // Force-rotate to yesterday, then reopen for today.
-    *writer.current_date.lock() = Some(yesterday);
-    *writer.file.lock().await = None;
-    writer.ensure_open(today).await.unwrap();
-    assert_eq!(*writer.current_date.lock(), Some(today));
-    assert!(writer.file.lock().await.is_some());
+    *writer.inner.current_date.lock() = Some(yesterday);
+    *writer.inner.file.lock().await = None;
+    writer.inner.ensure_open(today).await.unwrap();
+    assert_eq!(*writer.inner.current_date.lock(), Some(today));
+    assert!(writer.inner.file.lock().await.is_some());
 
     // A row written after the rotation lands in today's file.
     writer.enqueue(arc_at(
@@ -388,7 +389,7 @@ async fn writer_rotates_to_a_new_file_on_date_change() {
         "1.2.3.4",
         ts(1),
     ));
-    writer.drain_and_write().await;
+    writer.inner.drain_and_write().await;
     let body = std::fs::read_to_string(file_path_for(dir.path(), today)).unwrap();
     assert!(body.contains("/after"), "{body}");
     assert!(body.contains("/before"), "{body}");
@@ -417,15 +418,15 @@ async fn jsonl_writer_flushes_on_shutdown_without_per_batch_fsync() {
             "1.2.3.4",
             ts(0),
         ));
-        writer.drain_and_write().await;
+        writer.inner.drain_and_write().await;
     }
     assert_eq!(
-        writer.batches.load(Ordering::Relaxed),
+        writer.inner.batches.load(Ordering::Relaxed),
         5,
         "one batch per drain"
     );
     assert_eq!(
-        writer.fsync_count.load(Ordering::Relaxed),
+        writer.inner.fsync_count.load(Ordering::Relaxed),
         0,
         "a batch must not cost a disk barrier"
     );
@@ -450,7 +451,7 @@ async fn jsonl_writer_flushes_on_shutdown_without_per_batch_fsync() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
 
     assert_eq!(
-        writer.fsync_count.load(Ordering::Relaxed),
+        writer.inner.fsync_count.load(Ordering::Relaxed),
         1,
         "the shutdown fdatasyncs once — not once per batch"
     );
@@ -483,7 +484,7 @@ async fn jsonl_writer_coalesces_a_burst_into_one_batch() {
     tokio::task::yield_now().await;
     let today = Utc::now().date_naive();
     assert_eq!(
-        writer.batches.load(Ordering::Relaxed),
+        writer.inner.batches.load(Ordering::Relaxed),
         0,
         "the coalescing window has not elapsed yet"
     );
@@ -495,11 +496,12 @@ async fn jsonl_writer_coalesces_a_burst_into_one_batch() {
 
     // After the window the burst is one batch.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while writer.batches.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+    while writer.inner.batches.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline
+    {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(
-        writer.batches.load(Ordering::Relaxed),
+        writer.inner.batches.load(Ordering::Relaxed),
         1,
         "the burst is one batch, not one batch per entry"
     );

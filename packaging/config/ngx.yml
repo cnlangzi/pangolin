@@ -82,6 +82,7 @@ acme:
   key_type: ecdsa
 
 log:
+  access_log_dir: /var/log/pangolin/access
   bot:
     dir: /var/log/pangolin/bots
     cache_dir: /var/cache/pangolin/bots

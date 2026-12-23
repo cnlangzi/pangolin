@@ -136,7 +136,7 @@ curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install
 1. 识别平台（`uname -s` / `uname -m`）和组件（`ngx` / `tun`），确定对应的发布归档；
 2. 解析版本：默认跟随 `releases/latest` 使用**最新稳定版**，也可以通过 `PANGOLIN_VERSION=v0.3.0` 固定版本；
 3. 下载归档、`SHA256SUMS.txt` 和所选组件的 systemd unit，并逐一校验 SHA-256 摘要；
-4. 校验通过后才写入磁盘：解包到 `/usr/local/pangolin`，只安装所选组件的二进制（权限 `0755`）和配置（权限 `0600`）；安装网关时还会创建 `certs/`、`logs/bots/` 和 `logs/referers/` 目录；
+4. 校验通过后才写入磁盘：解包到 `/usr/local/pangolin`，只安装所选组件的二进制（权限 `0755`）和配置（权限 `0600`）；安装网关时还会创建 `certs/`、`logs/bots/`、`logs/referers/` 和 `logs/access/` 目录；
 5. 安装网关时会改写 `ngx.yml` 中的五项生产配置（端口、管理密码、ACME 邮箱、日志级别）；`tun.yml` 保持原样；
 6. 在 Linux 上创建 `pangolin` 系统用户并安装所选组件的 systemd unit：网关会被启用并启动；隧道节点安装后保持停止，等配置好 `(name, token)` 和 `tun.yml` 后再执行 `systemctl enable --now pangolin-tun`。
 
@@ -210,7 +210,7 @@ cd /usr/local/pangolin
 - [x] **`acme.email` → `pangolin@<主机名>.local`。** 归档里是空字符串。**但这不是真邮箱，还是得换 —— 见下面。**
 - [x] **`log.level` → `info`。** 归档里是 `debug`。嘈杂的部署可以再降到 `warn`。
 - [x] **落盘权限**：二进制 `0755`，`ngx.yml` / `tun.yml` `0600`（里面是管理密码和 bearer token）。
-- [x] **运行目录**：`certs/`、`logs/bots/`、`logs/referers/`。
+- [x] **运行目录**：`certs/`、`logs/bots/`、`logs/referers/`、`logs/access/`。
 - [x] **`pangolin` 系统用户、systemd unit、启动网关**（Linux；macOS 上没有 systemd，改为打印启动命令）。
 
 ### 仍然要手工做的
@@ -218,7 +218,7 @@ cd /usr/local/pangolin
 - [ ] **`admin.password` 换掉。** 脚本写的是 `pangolin`，这是公开值。网关**不会**对这个默认值发任何告警，日志里也看不出来。
 - [ ] **`admin.addr` 收窄。** 归档里是 `0.0.0.0:9081`，等于把管理界面暴露在整个网络上。改成 `127.0.0.1:9081`（走 SSH 端口转发访问）或者放到只对内网开放的地址上。
 - [ ] **`acme.email` 填真的邮箱。** 脚本写的是 `pangolin@<主机名>.local` —— 这只是个占位，不是能收信的地址。
-- [ ] **`acme.cert_dir`、`log.file`、`log.bot.dir`、`log.referer.dir` 全部改成绝对路径。** 归档里是相对路径（`./certs`、`./logs/bots`、`./logs/referers`），跟着**工作目录**走。systemd unit 的工作目录是 `/usr/local/pangolin`，日志会散落在你没想到的地方。`log.file` 默认是空字符串（只写 stderr，不落盘），要留文件的话给一个绝对路径，例如 `/var/log/pangolin/pangolin.log`。
+- [ ] **`acme.cert_dir`、`log.file`、`log.bot.dir`、`log.referer.dir`、`log.access_log_dir` 全部改成绝对路径。** 归档里是相对路径（`./certs`、`./logs/bots`、`./logs/referers`、`./logs/access`），跟着**工作目录**走。systemd unit 的工作目录是 `/usr/local/pangolin`，日志会散落在你没想到的地方。`log.file` 默认是空字符串（只写 stderr，不落盘），要留文件的话给一个绝对路径，例如 `/var/log/pangolin/pangolin.log`。
 - [ ] **`tunnel.addr` 改成对外地址，并且 UDP 9001 必须可达。** QUIC 和 WebSocket/TCP 回退**共用同一个端口号** —— 一个走 UDP、一个走 TCP。只放行 TCP 的防火墙规则会让 QUIC 握手失败，隧道被迫退回到未加密的回退路径上。
 - [ ] **UDP 443 必须可达。** 网关的 HTTP/3 端点**和 HTTPS 监听器共用同一个端口号** —— 一个走 UDP（QUIC）、一个走 TCP。只放行 TCP 的防火墙规则会让 HTTP/3 握手失败，客户端回落到 HTTP/2 和 HTTP/1.1（功能正常，只是少了 h3）。不想在公网上开 UDP 的话，把配置里的 `[tls] enable_h3` 设成 `false` —— **而且要设**：端点绑不上 UDP 端口的时候，接管（reload）会直接失败，因为少一个端点就等于把所有的 h3 客户端永久推回 TCP。
 - [ ] **想让浏览器发现 HTTP/3，就填 `[tls] alt_svc_port`。** 端点默认是开着的，但网关不知道客户端看到的是哪个端口（前置负载均衡可能改过），所以默认**不**发 `Alt-Svc` 响应头 —— 填了这个键，响应里才会有 `Alt-Svc: h3=":443"; ma=300`。
@@ -266,7 +266,8 @@ TUN_LOG__LEVEL=debug ./pangolin-tun
 | `log.bot.dir` | `./logs/bots` | 爬虫 JSONL 目录，文件名 `bot-YYYY-MM-DD.jsonl`。 |
 | `log.bot.cache_dir` | `./logs/bots/cache` | knownbots 的地址列表缓存根目录。 |
 | `log.referer.dir` | `./logs/referers` | 引荐 JSONL 目录，文件名 `referer-YYYY-MM-DD.jsonl`。 |
+| `log.access_log_dir` | `./logs/access` | 访问日志 JSONL 目录，文件名 `access-YYYY-MM-DD.jsonl`，每个被代理的请求一行。 |
 
-两个 JSONL 都**按 UTC 日轮转**。访问日志和流量统计只在内存里，**不落盘**。
+三个 JSONL 都**按 UTC 日轮转**。访问日志也在落盘：每个被代理的请求在 `log.access_log_dir` 下留一行，写盘由后台任务完成，**不会拖慢转发**。流量统计仍然只在内存里。
 
 数据库是 SQLite，文件固定在**当前工作目录下的 `pangolin.db`** —— 这个路径**没有配置项，也没有命令行开关**，想换目录就换一个工作目录跑二进制。十四张表的逐字段说明见 [表结构](./schema.md)；迁移机制、版本历史与数据库位置见 [数据库迁移](./migrations.md)。

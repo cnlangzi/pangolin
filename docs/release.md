@@ -533,7 +533,7 @@ configuration:
 | `/etc/pangolin/tun.yml` (0640) | | ✓ |
 | `/var/lib/pangolin` (WORKDIR + VOLUME) | ✓ | |
 | `/var/lib/pangolin-tun` (WORKDIR + VOLUME) | | ✓ |
-| `/var/log/pangolin/bots`, `/var/log/pangolin/referers` | ✓ | |
+| `/var/log/pangolin/bots`, `/var/log/pangolin/referers`, `/var/log/pangolin/access` | ✓ | |
 | `/var/cache/pangolin/bots`, `/var/cache/pangolin/cache` | ✓ | |
 
 The directories are the ones the packages own, and no others. The

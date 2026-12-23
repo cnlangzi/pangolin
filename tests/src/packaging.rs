@@ -249,6 +249,12 @@ fn the_gateway_config_template_parses_with_the_real_parser() {
         config.log.referer.dir,
         PathBuf::from("/var/log/pangolin/referers")
     );
+    assert_eq!(
+        config.log.access_log_dir,
+        PathBuf::from("/var/log/pangolin/access"),
+        "the access log directory has to be absolute — a relative path follows the \
+         service's working directory"
+    );
     // The edge cache's disk tier (issue #259) holds derived data, so
     // it belongs under /var/cache and not under the service's working
     // directory.
@@ -317,6 +323,41 @@ fn the_ansible_gateway_config_carries_the_pid_file() {
     assert_eq!(
         pid_file, "/usr/local/pangolin/pangolin-ngx.pid",
         "the ansible template must point the pid file at the gateway's own directory"
+    );
+}
+
+/// The ansible template has to pin the access log's JSONL directory
+/// (issue #385).
+///
+/// The role pins the bot log's directory absolutely, and the access
+/// log's directory belongs to the same family: without the key the
+/// gateway falls back to the relative `./logs/access`, which resolves
+/// against the unit's working directory — the log lands somewhere the
+/// role never mentions and nothing pins.
+///
+/// The template is Jinja and the suite has no Jinja renderer, so the
+/// key is checked as it is written: the key's name, the variable it
+/// reads and the default it renders.
+#[test]
+fn the_ansible_gateway_config_carries_the_access_log_directory() {
+    let template = read_repo_file("deploy/playbooks/roles/ngx/templates/ngx.yml.j2");
+
+    let line = template
+        .lines()
+        .find(|l| l.trim_start().starts_with("access_log_dir:"))
+        .unwrap_or_else(|| {
+            panic!(
+                "the ansible template must carry an `access_log_dir:` key — the access log's \
+                 JSONL directory (issue #385)"
+            )
+        });
+    assert!(
+        line.contains("ngx_log_access_log_dir"),
+        "the key must be overridable from the playbook: {line}"
+    );
+    assert!(
+        line.contains("/usr/local/pangolin/logs/access"),
+        "the default must be an absolute path under the unit's working directory: {line}"
     );
 }
 
@@ -429,6 +470,7 @@ fn every_path_in_the_config_templates_is_absolute() {
         ngx.log.bot.dir.clone(),
         ngx.log.bot.cache_dir.clone(),
         ngx.log.referer.dir.clone(),
+        ngx.log.access_log_dir.clone(),
         PathBuf::from(&ngx.cache.dir),
     ];
     for gateway in &tun.gateways {
@@ -672,6 +714,13 @@ fn the_package_file_lists_match_the_documented_layout() {
         },
         Content {
             dst: "/var/log/pangolin/referers".into(),
+            kind: "dir".into(),
+            mode: "0750".into(),
+            owner: "pangolin".into(),
+            group: "pangolin".into(),
+        },
+        Content {
+            dst: "/var/log/pangolin/access".into(),
             kind: "dir".into(),
             mode: "0750".into(),
             owner: "pangolin".into(),
@@ -1679,6 +1728,25 @@ fn the_postinstall_enables_the_gateway_and_not_the_tunnel_node() {
         !calls.contains("systemctl start"),
         "the postinstall must not start anything:\n{calls}"
     );
+
+    // The runtime directories the service writes into are created —
+    // the JSONL side-channels' directories included (issue #385 added
+    // the access log's). A missing one leaves the writer to create it
+    // at the first request, under the service's umask and with the
+    // wrong owner.
+    for directory in [
+        "var/lib/pangolin",
+        "var/log/pangolin/bots",
+        "var/log/pangolin/referers",
+        "var/log/pangolin/access",
+        "var/cache/pangolin/bots",
+        "var/cache/pangolin/cache",
+    ] {
+        assert!(
+            sandbox.root().join(directory).is_dir(),
+            "the postinstall must create {directory}"
+        );
+    }
 }
 
 /// An upgrade does not re-enable the service.

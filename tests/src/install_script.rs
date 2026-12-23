@@ -1303,9 +1303,10 @@ fn install_script_sets_the_installed_permissions() {
     }
 }
 
-/// The configuration refers to `./certs`, `./logs/bots` and
-/// `./logs/referers` — relative to the unit's working directory, so
-/// the directories have to exist before the gateway starts.
+/// The configuration refers to `./certs`, `./logs/bots`,
+/// `./logs/referers` and `./logs/access` — relative to the unit's
+/// working directory, so the directories have to exist before the
+/// gateway starts.
 #[test]
 fn install_script_creates_the_runtime_directories() {
     if !prerequisites_available() {
@@ -1323,7 +1324,7 @@ fn install_script_creates_the_runtime_directories() {
         stderr_of(&output)
     );
 
-    for directory in ["certs", "logs/bots", "logs/referers"] {
+    for directory in ["certs", "logs/bots", "logs/referers", "logs/access"] {
         assert!(
             sandbox.install_dir.join(directory).is_dir(),
             "the installer must create {directory}"

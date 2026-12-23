@@ -708,10 +708,89 @@ fn logs_template_renders_minimal_shell() {
         csrf_token: "csrf".into(),
         active_nav: "logs",
         lang: Lang::En,
+        writer: WriterHealth {
+            available: true,
+            alive: false,
+            restarts: 0,
+            window_restarts: 0,
+            failed: false,
+            dropped: 0,
+        },
     };
     let html = tmpl.render().expect("LogsTemplate render");
     assert!(html.contains("Access Logs"));
     assert!(html.contains("EventSource"));
+}
+
+/// The `/logs` page shows the access log's JSONL writer status
+/// (issue #385).
+///
+/// The panel is the shared component, so it reads exactly like the
+/// bot page's and the referer page's — and the same catalog keys
+/// render it. The access log's file is the operator's record of
+/// yesterday's traffic: "the writer is dead" and "there was no
+/// traffic today" have to be distinguishable.
+#[test]
+fn logs_page_shows_the_jsonl_writer_status() {
+    let tmpl = LogsTemplate {
+        csrf_token: "csrf".into(),
+        active_nav: "logs",
+        lang: Lang::En,
+        writer: WriterHealth {
+            available: true,
+            alive: true,
+            restarts: 0,
+            window_restarts: 0,
+            failed: false,
+            dropped: 0,
+        },
+    };
+    let html = tmpl.render().expect("LogsTemplate render");
+    assert!(
+        html.contains(">Running<"),
+        "the running writer must be visible: {html}"
+    );
+}
+
+/// A dead access-log writer has to be visible on `/logs` too: the
+/// file simply stops growing, and nothing else on the page says so.
+#[test]
+fn logs_page_shows_a_stopped_jsonl_writer() {
+    let tmpl = LogsTemplate {
+        csrf_token: "csrf".into(),
+        active_nav: "logs",
+        lang: Lang::En,
+        writer: WriterHealth {
+            available: true,
+            alive: false,
+            restarts: 5,
+            window_restarts: 5,
+            failed: true,
+            dropped: 0,
+        },
+    };
+    let html = tmpl.render().expect("LogsTemplate render");
+    assert!(
+        html.contains("Stopped: automatic repair failed after 5 restart(s)"),
+        "the failed writer must be visible: {html}"
+    );
+}
+
+/// The route reads the writer's health out of the app, so the panel
+/// shows up on the real page too.
+#[tokio::test]
+async fn logs_page_says_not_running_when_the_writer_task_was_never_started() {
+    let (_dir, app) = make_test_app();
+    let resp = render(&app, "csrf-token", Lang::En)
+        .await
+        .expect("render should succeed");
+    let html = response_html(resp).await;
+    // The writer task was never started in this test, so the panel
+    // says "not running" rather than claiming health.
+    assert!(
+        html.contains(">Not running<"),
+        "the writer status must come from the app: {html}"
+    );
 }
 
 /// The tun log's page renders and points at its own stream

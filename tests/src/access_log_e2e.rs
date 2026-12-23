@@ -1,5 +1,5 @@
 //! In-memory access log + SSE real-time push — end-to-end tests
-//! for issue #73.
+//! for issue #73, and the per-day JSONL file for issue #385.
 //!
 //! ## What we exercise
 //!
@@ -33,6 +33,10 @@
 //!    (`<div id="log-stream">`-equivalent markup) that the
 //!    browser-side `EventSource` consumer attaches to.
 //!
+//! 6. **The JSONL file** (issue #385) — every proxied request
+//!    leaves one line in `access-YYYY-MM-DD.jsonl`, and the line
+//!    describes the request the client made.
+//!
 //! ## Why we don't drive a separate mock backend
 //!
 //! The full proxy path (domain lookup → direct backend dial →
@@ -49,6 +53,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use pangolin_core::db;
+use pangolin_core::events::AccessLogEntry;
 use pangolin_core::types::{Domain, HostMode, Site};
 use reqwest::Client;
 use rusqlite::Connection;
@@ -825,4 +830,271 @@ async fn access_log_file_backend_reports_the_status_the_client_got() {
         Some(500),
         "the access log must carry the status the client received. entry={entry:?}"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────
+// The per-day JSONL file (issue #385)
+// ─────────────────────────────────────────────────────────────────
+
+/// The directory the access log's JSONL files land in.
+///
+/// The access log's directory defaults to `./logs/access` — a
+/// *relative* path — and the harness spawns the binary with its CWD
+/// set to the per-test tempdir, so the files land under
+/// `<work_dir>/logs/access/`.
+fn access_jsonl_dir(ngx: &NgxProcess) -> std::path::PathBuf {
+    ngx.work_dir().join("logs").join("access")
+}
+
+/// The JSONL file the running gateway writes for `date`.
+fn access_jsonl_path(ngx: &NgxProcess, date: chrono::NaiveDate) -> std::path::PathBuf {
+    access_jsonl_dir(ngx).join(format!("access-{date}.jsonl"))
+}
+
+/// The days a row can be on: today, and yesterday.
+///
+/// The writer opens the file of the day it drains the queue on, so a
+/// request that crosses UTC midnight lands in the *new* day's file
+/// while the test is still looking for the old one. Reading both days
+/// makes the helpers independent of where midnight falls.
+fn access_jsonl_dates() -> Vec<chrono::NaiveDate> {
+    let today = Utc::now().date_naive();
+    match today.pred_opt() {
+        Some(yesterday) => vec![today, yesterday],
+        None => vec![today],
+    }
+}
+
+/// Read the rows the gateway has written so far. Returns an empty
+/// vec when no file exists yet.
+fn read_access_rows(ngx: &NgxProcess) -> Vec<serde_json::Value> {
+    let mut rows = Vec::new();
+    for date in access_jsonl_dates() {
+        let path = access_jsonl_path(ngx, date);
+        let Ok(body) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        rows.extend(
+            body.lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()),
+        );
+    }
+    rows
+}
+
+/// Poll the JSONL file until a row with `path` shows up, or the
+/// budget runs out.
+///
+/// The writer is a background task: `enqueue` pokes a `Notify` and
+/// the actual write happens on the writer's own task, so a row is
+/// not on disk the instant the response comes back. Polling (rather
+/// than a fixed sleep) keeps the test fast without being flaky.
+async fn wait_for_access_row(ngx: &NgxProcess, path: &str) -> serde_json::Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(row) = read_access_rows(ngx)
+            .into_iter()
+            .find(|r| r.get("path").and_then(|p| p.as_str()) == Some(path))
+        {
+            return row;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "no access row for path={path}. rows={:?}\nngx log:\n{}",
+                read_access_rows(ngx),
+                ngx.log_string()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Every proxied request leaves exactly one line in the day's JSONL
+/// file, and the line describes the request the client made
+/// (issue #385).
+///
+/// The file is the artifact the operator queries with `jq`, so the
+/// assertion is on the row **on disk**: the same `AccessLogEntry`
+/// the SSE frame carries, in the same wire format.
+#[tokio::test]
+async fn access_log_jsonl_records_the_request() {
+    let backend = MockHttpBackend::start().await;
+    let backend_addr = backend.addr().to_string();
+    let ngx = NgxProcess::start({
+        let backend_addr = backend_addr.clone();
+        move |db_path| {
+            init_pangolin_db(db_path);
+            let conn = Connection::open(db_path).expect("open db");
+            seed_site(&conn, "jsonl-site", &format!("http://{backend_addr}"));
+            seed_domain(&conn, "jsonl.test", "jsonl-site");
+        }
+    })
+    .await;
+
+    let (status, _) = raw_request(
+        &format!("127.0.0.1:{}", ngx.http_port),
+        "jsonl.test",
+        "GET",
+        "/persisted",
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200, "the proxied request must succeed");
+
+    let row = wait_for_access_row(&ngx, "/persisted").await;
+
+    // The row is the request the client made.
+    assert_eq!(row["method"], "GET");
+    assert_eq!(row["host"], "jsonl.test");
+    assert_eq!(row["path"], "/persisted");
+    assert_eq!(row["status"], 200);
+    assert_eq!(row["backend"], format!("direct:{backend_addr}"));
+    assert!(
+        row["duration_ms"].as_u64().is_some(),
+        "duration_ms must be a number: {row}"
+    );
+
+    // And it deserialises back into the very same entry type the
+    // SSE stream pushes — one wire format, two sinks.
+    let line = read_access_rows(&ngx)
+        .iter()
+        .find(|r| r.get("path").and_then(|p| p.as_str()) == Some("/persisted"))
+        .expect("the row must be in the file")
+        .to_string();
+    let parsed: AccessLogEntry =
+        serde_json::from_str(&line).expect("the line must parse into an AccessLogEntry");
+    assert_eq!(parsed.path, "/persisted");
+    assert_eq!(parsed.host, "jsonl.test");
+    assert_eq!(parsed.status, 200);
+}
+
+/// A request that is **not** a crawler still leaves a line
+/// (issue #385).
+///
+/// The access log covers every request, not only the bots — the bot
+/// branch of the fan-out returns early for everything else, and the
+/// enqueue has to happen before it.
+#[tokio::test]
+async fn access_log_jsonl_records_a_plain_request() {
+    let backend = MockHttpBackend::start().await;
+    let ngx = NgxProcess::start({
+        let addr = backend.addr().to_string();
+        move |db_path| {
+            init_pangolin_db(db_path);
+            let conn = Connection::open(db_path).expect("open db");
+            seed_site(&conn, "plain-site", &format!("http://{addr}"));
+            seed_domain(&conn, "plain.test", "plain-site");
+        }
+    })
+    .await;
+
+    // A request with a browser-ish User-Agent that is not a crawler.
+    let (status, _) = raw_request_with_headers(
+        &format!("127.0.0.1:{}", ngx.http_port),
+        "plain.test",
+        "GET",
+        "/not-a-bot",
+        b"",
+        &[(
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) Firefox/128.0",
+        )],
+    )
+    .await;
+    assert_eq!(status, 200, "the proxied request must succeed");
+
+    let row = wait_for_access_row(&ngx, "/not-a-bot").await;
+    assert_eq!(row["host"], "plain.test");
+    assert_eq!(row["status"], 200);
+}
+
+/// A restart on the same day **appends** to the day's file
+/// (issue #385).
+///
+/// The writer opens the file in append mode: a gateway that comes
+/// back on the same day must not truncate the rows the previous run
+/// had already written.
+///
+/// The scenario is staged the way a crash leaves it — the day's file
+/// is already on disk with a row from the previous run when the
+/// gateway starts.
+#[tokio::test]
+async fn access_log_jsonl_appends_to_an_existing_file() {
+    let backend = MockHttpBackend::start().await;
+    let backend_addr = backend.addr().to_string();
+
+    // The previous run's file, left behind by a crash. Both of the
+    // days the writer could pick are seeded: the writer opens the
+    // file of the day it drains on, and a midnight rollover between
+    // the seeding and the write must not decide the outcome.
+    let dir = tempfile::tempdir().unwrap();
+    let log_dir = dir.path().join("logs").join("access");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let today = Utc::now().date_naive();
+    let mut days = vec![today];
+    if let Some(yesterday) = today.pred_opt() {
+        days.push(yesterday);
+    }
+    for day in &days {
+        let path = log_dir.join(format!("access-{day}.jsonl"));
+        std::fs::write(&path, "{\"path\":\"/from-the-previous-run\"}\n").unwrap();
+    }
+
+    let ngx = NgxProcess::start_with_log_config(
+        {
+            let backend_addr = backend_addr.clone();
+            move |db_path| {
+                init_pangolin_db(db_path);
+                let conn = Connection::open(db_path).expect("open db");
+                seed_site(&conn, "restart-site", &format!("http://{backend_addr}"));
+                seed_domain(&conn, "restart.test", "restart-site");
+            }
+        },
+        &format!("access_log_dir: {}", log_dir.display()),
+    )
+    .await;
+
+    let (status, _) = raw_request(
+        &format!("127.0.0.1:{}", ngx.http_port),
+        "restart.test",
+        "GET",
+        "/after-the-restart",
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200, "the proxied request must succeed");
+
+    // The file the writer appended to is the one that now carries
+    // both rows; the other day is untouched.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let bodies: Vec<String> = days
+            .iter()
+            .map(|day| {
+                std::fs::read_to_string(log_dir.join(format!("access-{day}.jsonl")))
+                    .unwrap_or_default()
+            })
+            .collect();
+        if let Some(body) = bodies.iter().find(|b| b.contains("/after-the-restart")) {
+            assert!(
+                body.contains("/from-the-previous-run"),
+                "the previous run's row must survive the restart: {body}"
+            );
+            assert_eq!(
+                body.lines().count(),
+                2,
+                "the file must grow, not be truncated: {body}"
+            );
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let body = bodies.join("");
+            panic!(
+                "the row never landed. rows={body:?}\nngx log:\n{}",
+                ngx.log_string()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

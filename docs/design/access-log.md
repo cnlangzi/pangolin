@@ -1,8 +1,11 @@
-# In-Memory Access Log + SSE Real-Time Push
+# Access Log: SSE Real-Time Push + Per-Day JSONL
 
-Live, in-process, admin-only access log viewer for `pangolin-ngx`. Replaces the
-"grep the proxy log" workflow for ad-hoc operational triage with a tab in the
-admin UI that streams every proxied request as it completes.
+Live, in-process, admin-only access log viewer for `pangolin-ngx`, plus the
+per-day JSONL file every proxied request leaves behind. The viewer replaces
+the "grep the proxy log" workflow for ad-hoc operational triage with a tab in
+the admin UI that streams every proxied request as it completes; the file
+answers the question the live view cannot — "who was hitting the gateway
+yesterday?".
 
 For the corresponding config keys, see
 [`configuration.md`](../configuration.md#access-log).
@@ -12,15 +15,20 @@ For the corresponding config keys, see
 | Goal | Notes |
 | ---- | ----- |
 | Operator can see "what's hitting the proxy right now" without leaving the browser | Drives the design toward a dashboard tab rather than a CLI |
-| No disk I/O | The log is volatile; restart of `pangolin-ngx` clears it. A future disk-backed log can layer on top without changing the wire format. |
+| The record survives a restart | Since issue #385 every proxied request also leaves one line in `access-YYYY-MM-DD.jsonl`. The in-memory views stay volatile — the file is the record. |
 | Survives an admin opening the page a few minutes after the events | Bounded ring buffer replay on connect |
 | Auth is mandatory | Anonymous browsers must not be able to subscribe (or to enumerate traffic). Same admin-cookie check as the rest of the dashboard. |
 | Bounded memory | Two configurable caps — ring buffer (per-entry cost) and broadcast channel (per-subscriber cost) |
 
 ## Non-goals
 
-- **Long-term retention.** The ring buffer is the only storage. A separate
-  "ship to Loki / OpenSearch" subsystem is a follow-up.
+- **Long-term retention.** The daily files are the storage, and the gateway
+  does not delete them: a packaged install hands the retention to
+  systemd-tmpfiles (30 days), a development install to logrotate. Shipping
+  the rows somewhere else (Loki / OpenSearch) is a follow-up.
+- **Reading the files back.** The `/logs` page shows the live stream, not
+  the file's history. A `/logs/access/history` view is a separate piece of
+  work; until it lands, the file's first reader is `jq` / `grep` / DuckDB.
 - **Per-site filtering.** Every proxied request is logged; the UI does not
   scope the view to a particular site/host yet. Add a `?host=...` query
   param when there's a use case.
@@ -39,8 +47,8 @@ For the corresponding config keys, see
             ▼
    ┌─────────────────┐
    │ App             │   ← 2. the entry is built once, wrapped in an Arc:
-   │ push_access_log │        (1) the ring buffer and (2) the broadcast
-   │   ↓             │        share it
+   │ push_access_log │        (1) the ring buffer, (2) the broadcast and
+   │   ↓             │        (3) the writer queue share it
    └────────┬────────┘        (ring: VecDeque, capped by access_log_recent;
             │                 channel: LogBroadcast over tokio::sync::broadcast,
             ▼                   capped by access_log_capacity)
@@ -59,6 +67,26 @@ For the corresponding config keys, see
    ┌─────────────────┐
    │ /logs (admin)   │   ← 5. EventSource consumer in the browser
    │ <table>         │        renders one row per `data:` frame
+   └─────────────────┘
+
+   … and, in parallel, the same entry goes to the JSONL writer:
+
+   ┌─────────────────┐
+   │ App             │
+   │ push_access_log │   ← 6. one mutex push + one Notify poke
+   │   ↓ enqueue(…)  │        (never awaits, never touches the disk)
+   └────────┬────────┘
+            │
+            ▼
+   ┌─────────────────┐
+   │ AccessLogWriter │   ← 7. a background task drains the queue in
+   │ .run()          │        batches and appends one JSON line per row
+   └────────┬────────┘
+            │
+            ▼
+   ┌─────────────────┐
+   │ logs/access/    │   ← 8. access-YYYY-MM-DD.jsonl, rotated at
+   │ access-*.jsonl  │        UTC midnight
    └─────────────────┘
 ```
 
@@ -147,6 +175,84 @@ The SSE stream also emits comment frames for diagnostics:
 
 Browsers' `EventSource` does not surface comments, so the JS consumer
 treats any frame whose `data:` is not valid JSON as a no-op.
+
+## The per-day JSONL file (issue #385)
+
+The live view answers "what is happening now". The file answers "what
+happened yesterday" — and it is the same data: the line on disk is
+the serialisation of the very same `AccessLogEntry` the SSE frame
+carries. One wire format, two sinks.
+
+| Property | Value |
+| -------- | ----- |
+| Directory | `log.access_log_dir` (default `./logs/access`) |
+| File name | `access-YYYY-MM-DD.jsonl`, one file per **UTC** day |
+| Rotation | At UTC midnight; the finished day's file is flushed and fdatasync'd before it is closed |
+| Mode | Append — a gateway that restarts on the same day continues the file instead of truncating it |
+| Row | One `AccessLogEntry` per line, exactly as the SSE frame |
+| Retention | The gateway never deletes a file. A packaged install hands the retention to systemd-tmpfiles (30 days), a development install to logrotate / `find -mtime +30 -delete` |
+| Enabled | Always on. There is no switch: the access log is the record of the traffic the gateway served |
+
+### The request path never waits for the disk
+
+`App::push_access_log_verified` hands the entry to the writer with
+one `parking_lot::Mutex` push and one `Notify` poke. There is no
+`await`, no file handle and no syscall on the request path — a slow
+disk, a full disk or a dead writer costs the log a few rows and never
+a request its latency (AGENTS.md invariant #5).
+
+The enqueue sits **before** the bot branch of the fan-out, which
+returns early for every request that is not a verified crawler. Most
+traffic is not a crawler, so an enqueue placed after that branch would
+leave the file empty for everything but the bots.
+
+### The writer
+
+The access log's writer is the same program as the bot log's and the
+referer log's, with a different row type: the mechanism lives in
+`crates/pangolin-core/src/jsonl.rs` (`JsonlWriter<T>`) and the three
+channels share it.
+
+- **Queue** — `parking_lot::Mutex<VecDeque<Arc<T>>>`, capped at
+  `MAX_ACCESS_LOG_QUEUE` (50 000). The queue holds the **same**
+  `Arc<AccessLogEntry>` the ring buffer and the channel got, so the
+  hot path copies a reference count and not the entry.
+- **Overflow** — a full queue drops the **oldest** row and counts the
+  drop (`dropped_total()`, shown on the `/logs` panel). Blocking the
+  request path on a slow disk is far worse than losing the oldest
+  rows.
+- **Batching** — the writer waits a 20 ms window after a wake-up
+  before it drains, so the rows that arrive inside it become **one**
+  batch. The batch count is decided by the clock, not by the arrival
+  rate.
+- **Buffering** — 64 KiB `BufWriter`, so a batch costs one write
+  syscall. Every row is serialised into a reused scratch buffer
+  first: a row that fails to serialise must not leave half a line in
+  the file, and "one line per request" is a published contract.
+- **fdatasync** — the open file is fdatasync'd every 5 s, on rotation
+  and on shutdown. A crash therefore loses at most **five seconds**
+  of the day's rows.
+- **Supervision** — the writer task runs under
+  `supervisor::supervise`: a panic restarts it (five restarts inside
+  one rolling window), and after that the channel stays dead until the
+  gateway restarts. The `/logs` panel says which of the two happened.
+
+### The panel
+
+`/logs` carries the shared writer-status card
+(`components/_writer_status.html`), the same one `/logs/bots` and
+`/logs/referers` use and the same `common.writer_*` catalog keys. It
+is the only place that can tell "no traffic today" apart from "the
+writer is dead": the ring buffer, the SSE tail and the counters all
+keep working when the writer task is dead, and the JSONL file simply
+stops growing.
+
+The card reports the writer **task**, not the disk — the same
+contract the bot and referer panels have. A writer whose `open` or
+`write_all` keeps failing is "Running" on the card, and the failure
+is in the gateway's log (`access_log: ensure_open failed`, …). A
+counter for the rows lost that way would be a panel change, not a
+writer change, and it belongs with the history reader.
 
 ## Auth
 
@@ -238,11 +344,38 @@ misconfigured key must not take the gateway down.
 | Page shows "replaying…" indefinitely | Replay frames stalled mid-stream | Server bug — check `pangolin-ngx` log for `SSE: ...` warnings |
 | Rows are dropped silently (no `: lagged N events` comment) | Subscriber slower than 1000 entries between polls | Raise `log.access_log_capacity`, or fix the slow consumer (the admin UI's `MAX_ROWS = 500` cap in `pages/logs.html` evicts oldest rows once exceeded — server-side replay/live stream still works) |
 | No entries at all | `log.access_log_recent: 0` *and* a request was just sent | Expected. Set the key > 0. |
+| The JSONL file does not grow | The writer task died (the panel says "Stopped: automatic repair failed after 5 restart(s)"), or the writer was never spawned | Check the panel on `/logs` and the `pangolin-ngx` log for `access_log:` lines |
+| The JSONL file has gaps | The writer's queue was full — the oldest rows were dropped | The panel's "dropped" counter says how many. The disk is too slow for the traffic |
+| The JSONL file has no rows for today | `log.access_log_dir` points at a directory the service user cannot write | The gateway logs `access_log: ensure_open failed`; the live view is unaffected |
+
+## Test coverage
+
+| Behaviour | Test |
+| --------- | ---- |
+| The SSE stream requires a session | `tests/src/access_log_e2e.rs::access_log_sse_requires_auth` |
+| Replay then live frames, and the JSON shape | `tests/src/access_log_e2e.rs::access_log_sse_replays_then_streams_live` |
+| The `Referer` header is carried verbatim | `tests/src/access_log_e2e.rs::access_log_sse_carries_the_referer_verbatim` |
+| Every backend type emits an entry | `tests/src/access_log_e2e.rs::access_log_all_backend_types_emit_entries` |
+| The file backend's status is the one the client got | `tests/src/access_log_e2e.rs::access_log_file_backend_reports_the_status_the_client_got` |
+| Every request leaves one line in the day's file | `tests/src/access_log_e2e.rs::access_log_jsonl_records_the_request` |
+| A request that is not a crawler leaves a line too | `tests/src/access_log_e2e.rs::access_log_jsonl_records_a_plain_request` |
+| A restart on the same day appends to the file | `tests/src/access_log_e2e.rs::access_log_jsonl_appends_to_an_existing_file` |
+| The file name is `access-<UTC date>.jsonl` | `crates/pangolin-core/src/access_log/tests.rs::access_log_file_path_is_prefixed_with_access_and_the_utc_date` |
+| The line parses back into an `AccessLogEntry` | `crates/pangolin-core/src/access_log/tests.rs::every_request_leaves_one_line_that_parses_back_into_the_entry` |
+| A full queue drops the oldest row | `crates/pangolin-core/src/access_log/tests.rs::a_full_queue_drops_the_oldest_row_and_counts_the_drop` |
+| The fan-out reaches the writer before the bot branch | `crates/pangolin-core/src/app/tests.rs::a_plain_request_reaches_the_access_writer_queue` |
+| The request path never touches the disk | `crates/pangolin-core/src/app/tests.rs::push_access_log_does_not_touch_the_disk` |
+| The panel can tell a dead writer from a quiet day | `crates/pangolin-core/src/app/tests.rs::the_access_writer_health_is_reported`, `crates/admin/src/routes/logs/tests.rs::logs_page_shows_a_stopped_jsonl_writer` |
+| The writer mechanism (rotation, append, batching, fdatasync, lazy directory) | `crates/pangolin-core/src/jsonl/tests.rs` |
 
 ## References
 
 - `crates/pangolin-core/src/events.rs` — `AccessLogBuffer` and the
   ring buffer.
+- `crates/pangolin-core/src/access_log.rs` — `AccessLogWriter`, the
+  access log's side of the shared JSONL writer (issue #385).
+- `crates/pangolin-core/src/jsonl.rs` — `JsonlWriter<T>`, the writer
+  mechanism the bot log, the referer log and the access log share.
 - `crates/pangolin-core/src/log_broadcast.rs` — `LogBroadcast`, the
   channel wrapper that keeps the request path off the channel's lock
   while nobody is subscribed.
@@ -261,6 +394,6 @@ misconfigured key must not take the gateway down.
   wrapper over it. `unauthorized` writes the 401.
 - `crates/admin/src/routes/logs.rs` — `/logs` page handler.
 - `crates/admin/templates/pages/logs.html` — browser-side EventSource
-  consumer.
+  consumer, and the writer-status card.
 - `tests/src/access_log_e2e.rs` — end-to-end coverage of replay, live
-  stream, auth, JSON shape, and page rendering.
+  stream, auth, JSON shape, page rendering, and the per-day JSONL file.

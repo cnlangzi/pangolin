@@ -119,6 +119,12 @@ address list is missing or stale (issue #158).
 
 JSONL writer + ring buffer + (stage-3) history reader.
 
+The writer *mechanism* — the queue, the coalescing window, the daily
+rotation, the fdatasync timer, the overflow policy — lives in
+`crates/pangolin-core/src/jsonl.rs` (`JsonlWriter<T>`), which the
+referer log and the access log (issue #385) share. This section
+describes what is specific to the bot channel.
+
 - `BotLogEntry` — flat JSONL row, `Clone + Serialize + Deserialize`.
   Field set: timestamp / host / method / path / status / duration_ms /
   backend / client_ip / bot_name / bot_vendor / bot_category / ua /
