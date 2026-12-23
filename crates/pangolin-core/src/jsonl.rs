@@ -38,8 +38,8 @@
 //!
 //!   - `queue` (parking_lot): pushed on the request hot path; never
 //!     held across an await.
-//!   - `current_date` / `current_size` (parking_lot): metadata;
-//!     read/written in short critical sections.
+//!   - `current_date` (parking_lot): metadata; read/written in a
+//!     short critical section.
 //!   - `file` (`tokio::sync::Mutex`): the open writer is awaited on,
 //!     so its guard must be async-aware. Using `parking_lot` here
 //!     would make `run` `!Send`, which `tokio::spawn` rejects.
@@ -91,11 +91,6 @@ pub struct JsonlWriter<T: Serialize + Send + Sync + 'static> {
     max_queue: usize,
     /// Currently-open file's UTC date. `None` ⇒ no file open yet.
     pub(crate) current_date: parking_lot::Mutex<Option<NaiveDate>>,
-    /// The size of the currently-open file: what it held when it
-    /// was opened plus what has been written since. Tracked so we
-    /// can rotate by size (currently disabled in v1 but the field is
-    /// kept for a future commit that re-enables it).
-    pub(crate) current_size: parking_lot::Mutex<u64>,
     /// The open file and its buffers. `None` when the writer is
     /// between rotations. Async-aware mutex because the write is
     /// awaited on inside `drain_and_write` and the fdatasync is
@@ -172,7 +167,6 @@ impl<T: Serialize + Send + Sync + 'static> JsonlWriter<T> {
             prefix,
             max_queue,
             current_date: parking_lot::Mutex::new(None),
-            current_size: parking_lot::Mutex::new(0),
             file: tokio::sync::Mutex::new(None),
             dropped_total: AtomicU64::new(0),
             batches: AtomicU64::new(0),
@@ -256,7 +250,7 @@ impl<T: Serialize + Send + Sync + 'static> JsonlWriter<T> {
     }
 
     /// The path of the file this writer writes for `date`.
-    pub fn path_for(&self, date: NaiveDate) -> PathBuf {
+    fn path_for(&self, date: NaiveDate) -> PathBuf {
         file_path_for(&self.dir, self.prefix, date)
     }
 
@@ -329,7 +323,6 @@ impl<T: Serialize + Send + Sync + 'static> JsonlWriter<T> {
         //    The entry is shared (`Arc`), so the line is serialised
         //    from the inner value — the JSONL row format is the one
         //    it has always been.
-        let mut written = 0usize;
         {
             let mut guard = self.file.lock().await;
             let Some(open) = guard.as_mut() else {
@@ -347,7 +340,6 @@ impl<T: Serialize + Send + Sync + 'static> JsonlWriter<T> {
                     log::warn!("{}: write failed: {e}", self.name);
                     return;
                 }
-                written += open.scratch.len();
             }
             // One write syscall per batch: the buffer holds the
             // rows until the batch is done.
@@ -355,7 +347,6 @@ impl<T: Serialize + Send + Sync + 'static> JsonlWriter<T> {
                 log::warn!("{}: flush failed: {e}", self.name);
             }
         }
-        *self.current_size.lock() += written as u64;
         self.batches.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -433,7 +424,6 @@ impl<T: Serialize + Send + Sync + 'static> JsonlWriter<T> {
             scratch: Vec::with_capacity(4096),
         });
         *self.current_date.lock() = Some(today);
-        *self.current_size.lock() = size;
         log::info!(
             "{}: opened {} (existing size {} bytes)",
             self.name,

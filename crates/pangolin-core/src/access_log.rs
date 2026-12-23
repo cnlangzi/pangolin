@@ -88,11 +88,6 @@ impl AccessLogWriter {
         self.inner.shutdown();
     }
 
-    /// The path of the file this writer writes for `date`.
-    pub fn path_for(&self, date: NaiveDate) -> PathBuf {
-        self.inner.path_for(date)
-    }
-
     /// Run the writer loop. Spawned exactly once by
     /// [`App::start_access_writer`](crate::app::App::start_access_writer).
     /// Returns when `shutdown` is signalled.
@@ -112,8 +107,12 @@ impl AccessLogWriter {
     }
 }
 
-/// Compute the JSONL file path for `today`. Pure function — used by
-/// the writer and exposed for tests and for a future history reader.
+/// Compute the JSONL file path for `today`. Pure function.
+///
+/// The channel's path-name API: the file the writer appends to for
+/// that UTC day. Exposed for the tests and for the history reader a
+/// later commit will add — the writer itself resolves its path through
+/// [`JsonlWriter`].
 pub fn file_path_for(dir: &Path, today: NaiveDate) -> PathBuf {
     crate::jsonl::file_path_for(dir, "access", today)
 }
