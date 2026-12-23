@@ -4090,6 +4090,392 @@ async fn ratelimit_ip_rule_add_and_delete() {
     assert_eq!(count, 0, "the rule must be gone");
 }
 
+// ── §19b — The wide site form and the bot-limited list (issue #383) ─────────
+
+/// The `<main>` of a page carries the wide layout's class — and not
+/// the narrow one it replaced.
+fn assert_wide_main(body: &str) {
+    let doc = Html::parse_document(body);
+    let main = Selector::parse("main").expect("the selector parses");
+    let element = doc
+        .select(&main)
+        .next()
+        .expect("the page must have a <main>");
+    let class = element.value().attr("class").unwrap_or_default();
+    let classes: Vec<&str> = class.split_whitespace().collect();
+    assert!(
+        classes.contains(&"max-w-7xl"),
+        "the <main> must be the wide one: {class}"
+    );
+    assert!(
+        !classes.contains(&"max-w-2xl"),
+        "the <main> must not be the narrow one any more: {class}"
+    );
+}
+
+/// The site form is a **wide** page — the same `max-w-7xl` the other
+/// admin pages use.
+///
+/// The form carries more fields than any other page of the UI (the
+/// backend URL, the rate-limit policy, the front CDN, the bot list),
+/// and the narrow column it used to live in left the rest of the
+/// screen empty.
+#[tokio::test]
+async fn sites_edit_page_uses_the_wide_layout() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    // The new page.
+    let body = client
+        .get("/sites/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_wide_main(&body);
+
+    // The edit page — the same form, one site further along.
+    let page = client
+        .get("/sites/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    client
+        .post_form(
+            "/sites/new",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("name", "wide-site"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let body = client
+        .get("/sites/edit?name=wide-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_wide_main(&body);
+}
+
+/// The bot-limited list is a **table** with a filter, a counter and
+/// two bulk buttons.
+///
+/// The registry carries dozens of crawlers; the three-column grid the
+/// list used to be spread them over a 256-pixel scroll box, and
+/// finding one of them meant squinting at wrapped small print.
+#[tokio::test]
+async fn sites_edit_bot_list_is_a_filterable_table() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let page = client
+        .get("/sites/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    client
+        .post_form(
+            "/sites/new",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("name", "bot-table-site"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Tick one bot, so the counter has something to count.
+    let edit = client
+        .get("/sites/edit?name=bot-table-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&edit).unwrap_or_default();
+    client
+        .post_form(
+            "/sites/edit?name=bot-table-site",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("rate_limit_bots_applied", "1"),
+                ("rate_limit_bot_googlebot", "on"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let body = client
+        .get("/sites/edit?name=bot-table-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+
+    // One row per bot of the registry.
+    let rows = Selector::parse("tr[data-bot-row]").expect("the selector parses");
+    let row_count = doc.select(&rows).count();
+    assert!(row_count > 0, "the registry must render rows: {body}");
+
+    // One checkbox per row, named after the bot.
+    let boxes = Selector::parse("input[name^=\"rate_limit_bot_\"]").expect("the selector parses");
+    assert_eq!(
+        row_count,
+        doc.select(&boxes).count(),
+        "every row must carry exactly one checkbox"
+    );
+
+    // The marker that says "this submission carries the list".
+    client
+        .assert_selector_exists(&body, "input[name=rate_limit_bots_applied]")
+        .unwrap();
+
+    // The toolbar: the filter, the counter, the two bulk buttons and
+    // the empty state.
+    client
+        .assert_selector_exists(&body, "input[data-bot-filter]")
+        .unwrap();
+    client
+        .assert_selector_exists(&body, "span[data-bot-counter]")
+        .unwrap();
+    client
+        .assert_selector_exists(&body, "button[data-bot-select]")
+        .unwrap();
+    client
+        .assert_selector_exists(&body, "button[data-bot-clear]")
+        .unwrap();
+    client
+        .assert_selector_exists(&body, "p[data-bot-empty]")
+        .unwrap();
+
+    // The counter starts at the number of ticked boxes on the page.
+    let ticked = doc
+        .select(&Selector::parse("input[name^=\"rate_limit_bot_\"][checked]").unwrap())
+        .count();
+    let counter = doc
+        .select(&Selector::parse("span[data-bot-counter]").unwrap())
+        .next()
+        .expect("the counter must be rendered");
+    let text: String = counter.text().collect::<String>().trim().to_string();
+    let n: usize = text
+        .split_whitespace()
+        .next()
+        .and_then(|first| first.parse().ok())
+        .unwrap_or_else(|| {
+            panic!("the counter must start with the number of ticked boxes: {text}")
+        });
+    assert_eq!(n, ticked, "the counter must match the ticked boxes: {text}");
+}
+
+/// The sticky left column and the bot table live in **different**
+/// grids.
+///
+/// A sticky grid item is constrained by its grid *container*, not by
+/// its own area: a full-width section inside the same grid slides
+/// *under* the sticky column, which then covers the first rows of the
+/// table and swallows their clicks.
+#[tokio::test]
+async fn sites_edit_sticky_column_does_not_share_a_grid_with_the_bot_table() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let page = client
+        .get("/sites/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    client
+        .post_form(
+            "/sites/new",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("name", "sticky-site"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let body = client
+        .get("/sites/edit?name=sticky-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+
+    // The 12-column grids of the form.
+    let grids: Vec<_> = doc
+        .select(&Selector::parse("[class*=grid-cols-12]").unwrap())
+        .collect();
+    assert!(
+        grids.len() >= 2,
+        "the form must have a grid for its columns and one for the wide sections: {body}"
+    );
+    // The grid that holds the sticky left column: the element that
+    // carries the sticky class and the row span.
+    let sticky = Selector::parse("[class*=sticky][class*=row-span]").unwrap();
+    let grid = grids
+        .iter()
+        .find(|g| g.select(&sticky).next().is_some())
+        .expect("the sticky column must live in a 12-column grid");
+    // The bot table must not be inside that grid.
+    let inside = grid
+        .select(&Selector::parse("[data-bot-row]").unwrap())
+        .count();
+    assert_eq!(
+        inside, 0,
+        "the bot table must live in a grid of its own, or the sticky column floats over it: {body}"
+    );
+}
+
+/// The server-rendered backend preview spells the URL separator.
+///
+/// The preview is what the operator reads before the script runs — and
+/// with JavaScript off, it is the only one they read. Its format has
+/// to be the one the client-side assembler builds (`<scheme>://<host>`),
+/// or the first paint shows a malformed URL.
+#[tokio::test]
+async fn sites_edit_backend_preview_keeps_the_url_separator() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let page = client
+        .get("/sites/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    client
+        .post_form(
+            "/sites/new",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("name", "preview-site"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let body = client
+        .get("/sites/edit?name=preview-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    let preview = doc
+        .select(&Selector::parse("#backend-preview").unwrap())
+        .next()
+        .expect("the form must render the backend preview");
+    let text: String = preview.text().collect();
+    assert!(
+        text.contains("://"),
+        "the preview must spell the scheme separator: {text}"
+    );
+}
+
+/// The bot checkboxes still save the site's list.
+///
+/// The table is a **display** change: the fields the form posts are
+/// the ones it posted before, and the server reads them the same way.
+/// This test posts the form the way a browser without JavaScript
+/// would, and looks the bot up in the database.
+#[tokio::test]
+async fn sites_edit_bot_checkboxes_still_save_the_bot_list() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    // Create the site.
+    let page = client
+        .get("/sites/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    client
+        .post_form(
+            "/sites/new",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("name", "bot-save-site"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Tick one bot on the edit page.
+    let edit = client
+        .get("/sites/edit?name=bot-save-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&edit).unwrap_or_default();
+    let resp = client
+        .post_form(
+            "/sites/edit?name=bot-save-site",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("rate_limit_bots_applied", "1"),
+                ("rate_limit_bot_googlebot", "on"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status().as_u16(),
+        302,
+        "update should redirect, got {}",
+        resp.status()
+    );
+
+    // The bot is in the site's list.
+    let conn = rusqlite::Connection::open(ngx.db_path()).expect("open db");
+    let bot: String = conn
+        .query_row(
+            "SELECT bot_name FROM site_rate_limit_bots WHERE site_name = 'bot-save-site'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("the bot must be in the site's list");
+    assert_eq!(bot, "googlebot");
+}
+
 // ── §20 — Dashboard: the live "blocked clients" list (issue #117) ───────────
 
 /// A client that the rate limiter rejects shows up in the dashboard's

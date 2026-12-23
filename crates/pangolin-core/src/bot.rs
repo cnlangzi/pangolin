@@ -7,6 +7,7 @@
 //! produces a [`BotIdentity`]; pending / failed / unknown are treated as
 //! "not a bot" for the side-channel (fail closed).
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::OnceLock;
 
@@ -442,6 +443,25 @@ pub fn is_safe_bot_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// How many of the site's bots the form can show as ticked.
+///
+/// The site's stored list can hold ids the form never renders — a bot
+/// whose registry id is not safe as a form field name, or one the
+/// registry does not know at all. Such an id has no checkbox, so the
+/// operator cannot see it; counting it would claim more ticked boxes
+/// than the page shows.
+///
+/// The count is therefore over the **registry**: the bots the form
+/// renders, of which the ticked ones are the site's list. The single
+/// algorithm lives here so the counter the operator reads and the
+/// checkboxes the operator sees cannot disagree.
+pub fn checked_bot_count(stored: &BTreeSet<String>, registry: &[BotInfo]) -> usize {
+    registry
+        .iter()
+        .filter(|bot| stored.contains(&bot.name))
+        .count()
 }
 
 #[cfg(test)]

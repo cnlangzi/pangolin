@@ -156,6 +156,16 @@ impl<'a> SitesNewTemplate<'a> {
             .and_then(|s| s.host_custom.as_deref())
             .unwrap_or("")
     }
+
+    /// How many bots of the site's list the form shows as ticked.
+    ///
+    /// The counter the operator reads has to equal the number of
+    /// ticked boxes on the page, so the algorithm lives in
+    /// [`pangolin_core::bot::checked_bot_count`] — the same one the
+    /// other two form structs use.
+    pub fn checked_bot_count(&self) -> usize {
+        pangolin_core::bot::checked_bot_count(&self.rate_limit_bots, &self.known_bots)
+    }
 }
 
 // ─── Edit page (GET /sites/edit?name=…) ──────────────────────────────────────
@@ -238,6 +248,16 @@ impl<'a> SitesEditTemplate<'a> {
             .as_ref()
             .and_then(|s| s.host_custom.as_deref())
             .unwrap_or("")
+    }
+
+    /// How many bots of the site's list the form shows as ticked.
+    ///
+    /// The counter the operator reads has to equal the number of
+    /// ticked boxes on the page, so the algorithm lives in
+    /// [`pangolin_core::bot::checked_bot_count`] — the same one the
+    /// other two form structs use.
+    pub fn checked_bot_count(&self) -> usize {
+        pangolin_core::bot::checked_bot_count(&self.rate_limit_bots, &self.known_bots)
     }
 }
 
@@ -332,5 +352,15 @@ impl<'a> SitesFormFieldsView<'a> {
             .as_ref()
             .and_then(|s| s.host_custom.as_deref())
             .unwrap_or("")
+    }
+
+    /// How many bots of the site's list the form shows as ticked.
+    ///
+    /// The counter the operator reads has to equal the number of
+    /// ticked boxes on the page, so the algorithm lives in
+    /// [`pangolin_core::bot::checked_bot_count`] — the same one the
+    /// other two form structs use.
+    pub fn checked_bot_count(&self) -> usize {
+        pangolin_core::bot::checked_bot_count(&self.rate_limit_bots, &self.known_bots)
     }
 }
