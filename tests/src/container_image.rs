@@ -504,7 +504,7 @@ fn the_operator_facing_documents_name_the_container_images() {
         "docs/packaging.md",
         "docs/packaging.en-US.md",
         "README.md",
-        "README.en-US.md",
+        "README.zh-CN.md",
     ];
 
     for document in DOCUMENTS {
