@@ -11,6 +11,7 @@
 //   - htmx modal lifecycle (#modal + #modal-body swap)
 //   - htmx toast auto-clear (#toast swap, 4s timeout)
 //   - site form backend mode toggle (data-backend-form)
+//   - site form bot-limited list (data-bot-list → filter / count / bulk)
 //   - client-IP lookup (data-asn-trigger → data-asn-ip cell)
 //   - IP lookup menu (data-ip-menu-toggle → data-ip-menu-panel)
 //
@@ -338,6 +339,131 @@
     document.addEventListener('DOMContentLoaded', initBackendForm);
   } else {
     initBackendForm();
+  }
+
+  // ── The site's bot-limited list (issue #383) ─────────────────────────
+  //
+  // The registry carries dozens of crawlers, and the operator has to
+  // find one of them in the list. The filter narrows the table, the
+  // two bulk buttons act on the **visible** rows only, and the
+  // counter says how many of all the rows are ticked.
+  //
+  // The filter is a **display** concern: it toggles the `hidden`
+  // class of a row and never disables a checkbox, so a ticked row the
+  // filter hides is still submitted — the list the server keeps does
+  // not depend on what the operator has typed into the filter.
+  function initBotList() {
+    var list = document.querySelector('[data-bot-list]');
+    if (!list) return;
+
+    var filter = list.querySelector('[data-bot-filter]');
+    var counter = list.querySelector('[data-bot-counter]');
+    var empty = list.querySelector('[data-bot-empty]');
+
+    function rows() {
+      return Array.prototype.slice.call(
+        list.querySelectorAll('[data-bot-row]')
+      );
+    }
+
+    function isVisible(row) {
+      return !row.classList.contains('hidden');
+    }
+
+    // The counter reads the whole table: it is the length of the list
+    // the site keeps, not the length of what the filter happens to
+    // show.
+    function refreshCount() {
+      if (!counter) return;
+      var format = counter.getAttribute('data-count-format') || '';
+      var checked = list.querySelectorAll('input[type=checkbox]:checked')
+        .length;
+      var total = rows().length;
+      counter.textContent = format
+        .replace('{n}', String(checked))
+        .replace('{total}', String(total));
+    }
+
+    function refreshEmptyState() {
+      if (!empty) return;
+      var visible = rows().filter(isVisible).length;
+      if (visible === 0) {
+        empty.classList.remove('hidden');
+      } else {
+        empty.classList.add('hidden');
+      }
+    }
+
+    function applyFilter() {
+      var term = filter ? (filter.value || '').toLowerCase().trim() : '';
+      rows().forEach(function (row) {
+        var haystack = (row.getAttribute('data-bot-search') || '').toLowerCase();
+        if (!term || haystack.indexOf(term) !== -1) {
+          row.classList.remove('hidden');
+        } else {
+          row.classList.add('hidden');
+        }
+      });
+      refreshCount();
+      refreshEmptyState();
+    }
+
+    // The bulk buttons touch the visible rows only: a row the filter
+    // hides keeps its state, so the operator never loses track of
+    // what is ticked.
+    function setVisible(checked) {
+      rows().forEach(function (row) {
+        if (!isVisible(row)) return;
+        var box = row.querySelector('input[type=checkbox]');
+        if (box) box.checked = checked;
+      });
+      refreshCount();
+    }
+
+    list.addEventListener('input', function (e) {
+      if (e.target !== filter) return;
+      applyFilter();
+    });
+
+    // Enter in the filter box must not submit the form: the operator
+    // is typing a search term, not saving the site — and the site
+    // form's submit button would otherwise be the one that answers
+    // the key press.
+    list.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter') return;
+      if (e.target !== filter) return;
+      e.preventDefault();
+    });
+
+    list.addEventListener('change', function (e) {
+      var target = e.target;
+      if (!target || !target.matches) return;
+      if (!target.matches('input[type=checkbox]')) return;
+      refreshCount();
+    });
+
+    list.addEventListener('click', function (e) {
+      var target = e.target;
+      if (!target || !target.getAttribute) return;
+      if (target.getAttribute('data-bot-select') !== null) {
+        setVisible(true);
+        return;
+      }
+      if (target.getAttribute('data-bot-clear') !== null) {
+        setVisible(false);
+      }
+    });
+
+    // The counter starts at the value the server rendered — the
+    // ticked boxes the page was rendered with.
+    refreshCount();
+    refreshEmptyState();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initBotList);
+  } else {
+    initBotList();
   }
 
   // ── Client-IP lookup (issue #134) ──────────────────────────────────────

@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 #[test]
@@ -197,6 +198,47 @@ fn safe_bot_ids_are_the_form_field_safe_ones() {
     assert!(!is_safe_bot_id("bot.name"));
     assert!(!is_safe_bot_id("bot/name"));
     assert!(!is_safe_bot_id("bot\"onmouseover"));
+}
+
+/// The ticked count is over the bots the form can show.
+///
+/// A stored id the registry does not know — a bot an operator wrote
+/// into a hand-made YAML, or one whose id is not safe as a form field
+/// name — has no checkbox on the page, so the counter must not claim
+/// it: the operator would see fewer ticked boxes than the number says.
+#[test]
+fn checked_bot_count_ignores_ids_the_form_cannot_show() {
+    let registry = vec![
+        BotInfo {
+            name: "googlebot".to_string(),
+            vendor: "Google".to_string(),
+            category: BotCategory::SearchEngine,
+        },
+        BotInfo {
+            name: "gptbot".to_string(),
+            vendor: "OpenAI".to_string(),
+            category: BotCategory::AiBot,
+        },
+    ];
+
+    let mut stored = BTreeSet::new();
+    stored.insert("googlebot".to_string());
+    stored.insert("gptbot".to_string());
+    // A bot the registry does not know — the operator cannot tick it
+    // and untick it, so it is not part of what the form shows.
+    stored.insert("handwritten".to_string());
+    // And one whose id is not safe as a form field name.
+    stored.insert("bot with space".to_string());
+
+    assert_eq!(checked_bot_count(&stored, &registry), 2);
+    // The stored list itself is untouched — the count is a reading of
+    // it, not a filter applied to it.
+    assert_eq!(stored.len(), 4);
+
+    // An empty registry has nothing to show, whatever is stored.
+    assert_eq!(checked_bot_count(&stored, &[]), 0);
+    // And an empty stored list counts nothing.
+    assert_eq!(checked_bot_count(&BTreeSet::new(), &registry), 0);
 }
 
 /// Every category has a badge class — the admin UI colours the

@@ -45,6 +45,60 @@ Two things about askama 0.16 that the templates rely on:
   but a test that looks for the escaped form has to look for the one
   askama writes.
 
+## Wide form pages
+
+A form with more than a handful of fields gets the **wide layout**:
+the same `max-w-7xl` the list pages use, a 12-column grid inside it,
+and the buttons in a sticky left column.
+
+```html
+<main class="px-4 py-6 md:px-6 lg:px-8 max-w-7xl mx-auto">
+  <form method="POST" action="…" class="card p-6">
+    {% include "components/_csrf.html" %}
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-0 items-start">
+      <div class="lg:col-span-5 lg:row-span-4 lg:sticky lg:top-20 space-y-5">
+        …the short fields and the buttons…
+      </div>
+      <div class="lg:col-span-7 space-y-6">…the long sections…</div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-6 mt-6">
+      <div class="lg:col-span-12">…a full-width section…</div>
+    </div>
+  </form>
+</main>
+```
+
+- **`max-w-7xl`, not `max-w-2xl`.** A narrow column turns a short
+  field into a 1200-pixel input box and leaves the rest of the screen
+  empty.
+- **`items-start` on the grid** — a grid item that stretched to the
+  height of its row could not stick.
+- **The left column spans every row of its grid** (`lg:row-span-4`). A
+  grid item's `position: sticky` only reaches inside the area it
+  occupies: a left column that stopped at the first row would take the
+  buttons out of the viewport as soon as the operator scrolled down.
+  The rows below the right column are empty, so the grid carries no
+  row gap of its own (`gap-y-0`) — the gap would be dead space.
+- **The buttons live in the left column.** A form is longer than the
+  viewport, and a button at the bottom of it is a scroll away from
+  the field the operator is editing.
+- **The full-width sections live in a grid of their own.** A sticky
+  grid item is constrained by its grid **container**, not by its own
+  area: a full-width section inside the same grid would slide *under*
+  the sticky column, covering the first rows of a table and swallowing
+  their clicks. A second grid keeps the sticky column inside its own
+  section.
+- **The grid goes in the shared fragment**, not in the page templates.
+  A form that both a "new" and an "edit" page include has one
+  fragment; a layout written in the pages would have to be copied
+  into each of them.
+
+The precedent is `pages/settings/edit.html` (the wide layout and the
+sticky column); the site form (`views/sites/_form_fields.html`) adds
+the second grid, because it has full-width sections below the two
+columns.
+
 ## Mutations
 
 Every mutating action (create / update / delete / retry / reload) MUST
@@ -56,9 +110,10 @@ Use only for **non-row-level** flows where the user expects a fresh
 page after submit: `New`, `Edit`, login/logout, "Reload configuration".
 
 ```html
-<form method="POST" action="/sites/new" class="card p-6 space-y-5">
+<form method="POST" action="/sites/new" class="card p-6">
   {% include "components/_csrf.html" %}
-  <button type="submit" class="...">Create</button>
+  {# the form body — see "Wide form pages" #}
+  {% include "views/sites/_form_fields.html" %}
 </form>
 ```
 

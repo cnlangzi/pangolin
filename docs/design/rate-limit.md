@@ -649,6 +649,23 @@ restarts; the configuration lives in SQLite and survives restarts.
   registry id is safe as a form field name (`A-Z`, `a-z`, `0-9`, `-`,
   `_`) are offered, so an id from a hand-written YAML cannot produce
   an invalid field name.
+- The list is a **table** — one row per bot, with the bot id, the
+  vendor and the category in their own columns — with a filter box
+  above it, a counter ("n of total selected"), and two bulk buttons
+  that tick or untick the rows the filter currently shows. The counter
+  counts the ticked boxes of the **whole** table: it is the length of
+  the list the site keeps, not the length of what the filter happens
+  to show.
+- The filter is a **display** concern: it hides a row by adding the
+  `hidden` class to it and never disables its checkbox, so a ticked
+  row the filter hides is still submitted. The list the server stores
+  therefore does not depend on what the operator has typed into the
+  filter, and the form works without JavaScript at all — the filter
+  and the bulk buttons stop working, the counter keeps the value the
+  server rendered, and the checkboxes save as they always did.
+- The posted format did not change with the table: one field per bot
+  (`rate_limit_bot_<registry id>`) and the marker field
+  (`rate_limit_bots_applied`), read exactly as before.
 - A stored id the form **cannot** show — a bot whose registry id is
   not safe as a form field name — survives a save: the operator has no
   way to tick or untick it, so an unrelated save must not silently

@@ -1,7 +1,32 @@
 {# views/sites/_form_fields.html — site form internal fields. #}
 {# Stateless fragment: included by pages/sites/new.html and pages/sites/edit.html. #}
-{# Requires parent context fields: site, action, error, field_error, tunnels, active_nav #}
+{# Requires parent context fields: site, action, error, field_error, tunnels, #}
+{#   active_nav, rate_limit, known_bots, rate_limit_bots, provider_view, #}
+{#   providers, lang. #}
 {# The `action` field discriminates: "create" for new, "update" for edit. #}
+
+{# The grid lives here and not in the two page templates: the fragment is
+   shared by both, so a layout written in the pages would have to be
+   copied into each of them.
+
+   The left column spans four rows (`lg:row-span-4`) so that its sticky
+   reach covers the whole first section: a grid item's `position: sticky`
+   only reaches inside the area it occupies, and a left column that
+   stopped at the first row would take the buttons out of the viewport
+   as soon as the operator scrolled down. The three rows below the right
+   column are empty, so the grid carries no row gap of its own
+   (`gap-y-0`) — the gap would be dead space.
+
+   The wide sections (the bot table and the two custom pages) live in a
+   grid of their own, below. A sticky grid item is constrained by its
+   grid **container**, so a full-width section inside the same grid
+   would slide *under* the sticky column — covering the bot table's
+   first rows and swallowing their clicks. Two grids keep the sticky
+   column inside its own section. #}
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-0 items-start">
+
+  {# ── The left column: the site's identity and the buttons ────────── #}
+  <div class="lg:col-span-5 lg:row-span-4 lg:sticky lg:top-20 space-y-5">
 
     {# The actual backend string sent to the server. JS keeps this in sync
        with the hierarchical form below — the server-side parser is the
@@ -194,7 +219,7 @@
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.assembled_as") }} <code class="font-mono" id="backend-preview">{{ self.initial_tun_name() }}:{{ self.initial_scheme() }}://{{ self.initial_host_port() }}</code></p>
             {% endif %}
           {% else %}
-          <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.assembled_as") }} <code class="font-mono" id="backend-preview">{{ self.initial_tun_name() }}:{{ self.initial_scheme() }}://{{ self.initial_host_port() }}</code></p>
+          <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.assembled_as") }} <code class="font-mono" id="backend-preview">{{ self.initial_tun_name() }}:{{ self.initial_scheme() }}//{{ self.initial_host_port() }}</code></p>
           {% endif %}
         </div>
       </div>
@@ -221,6 +246,18 @@
       </div>
     </div>
 
+    {# The buttons live in the sticky column: the form is longer than the
+       viewport, and a button at the bottom of it is a scroll away from
+       the field the operator is editing. #}
+    <div class="flex gap-2 pt-1">
+      <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition">{% if action == "update" %}{{ lang.t("common.update") }}{% else %}{{ lang.t("common.create") }}{% endif %}</button>
+      <a href="/sites" class="px-4 py-2 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-100 text-sm font-medium rounded-lg">{{ lang.t("common.cancel") }}</a>
+    </div>
+  </div>
+
+  {# ── The right column: the policy and the front CDN ───────────────── #}
+  <div class="lg:col-span-7 space-y-6">
+
     {# ── Rate limit (issue #117) ────────────────────────────────────── #}
     <div class="border-t border-slate-200 dark:border-slate-700 pt-4">
       <label class="flex items-center gap-2 text-sm font-medium text-slate-700 dark:text-slate-200 mb-3">
@@ -233,6 +270,9 @@
         {{ lang.t("sites.form.rate_limit_hint_1") }} <code>0</code> {{ lang.t("sites.form.rate_limit_hint_2") }}
       </p>
 
+      {# The seven numbers stay in two columns: each one carries a hint
+         line below it, and three columns inside a 7/12-wide column would
+         wrap every hint into several lines. #}
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
           <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-req-limit">{{ lang.t("sites.form.rate_limit_req_limit") }}</label>
@@ -283,51 +323,6 @@
             class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
           <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_throttle_secs_hint") }}</p>
         </div>
-      </div>
-
-      <div class="mt-4">
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">
-          {{ lang.t("sites.form.rate_limit_bots") }}
-        </label>
-        <p class="text-xs text-slate-500 dark:text-slate-400 mb-2">
-          {{ lang.t("sites.form.rate_limit_bots_hint_before") }}
-          <code class="font-mono">P-Known-Bot</code> {{ lang.t("sites.form.rate_limit_bots_hint_after") }}
-        </p>
-        {# The marker tells the server that this submission carries the list at
-           all, so un-checking every box empties the list instead of being
-           mistaken for "the submission said nothing". #}
-        <input type="hidden" name="rate_limit_bots_applied" value="1">
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-1 max-h-64 overflow-y-auto border border-slate-200 dark:border-slate-700 rounded-lg p-3">
-          {% for bot in known_bots %}
-          <label class="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-            <input type="checkbox" name="rate_limit_bot_{{ bot.name }}" value="1" {% if rate_limit_bots.contains(bot.name.as_str()) %}checked{% endif %}
-              class="w-3.5 h-3.5 rounded border-slate-300 dark:border-slate-600 text-accent-500 focus:ring-accent-500">
-            <span class="font-mono">{{ bot.name }}</span>
-            <span class="text-slate-400 dark:text-slate-500">{{ bot.vendor }}</span>
-            <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium {{ bot.category.class() }}">{{ bot.category }}</span>
-          </label>
-          {% endfor %}
-        </div>
-      </div>
-
-      <div class="mt-4">
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-custom-429">{{ lang.t("sites.form.custom_429") }}</label>
-        <textarea name="rate_limit_custom_429_body" id="rate-limit-custom-429" rows="10"
-          placeholder="&lt;h1&gt;Too many requests&lt;/h1&gt;"
-          class="w-full rounded-lg px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-1 focus:border-accent-500 focus:ring-accent-500">{% if let Some(b) = rate_limit.custom_429_body.as_deref() %}{{ b }}{% endif %}</textarea>
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          {{ lang.t("sites.form.custom_429_hint") }}
-        </p>
-      </div>
-
-      <div class="mt-4">
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="custom-403">{{ lang.t("sites.form.custom_403") }}</label>
-        <textarea name="custom_403_body" id="custom-403" rows="10"
-          placeholder="&lt;h1&gt;Forbidden&lt;/h1&gt;"
-          class="w-full rounded-lg px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-1 focus:border-accent-500 focus:ring-accent-500">{% if let Some(b) = rate_limit.custom_403_body.as_deref() %}{{ b }}{% endif %}</textarea>
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
-          {{ lang.t("sites.form.custom_403_hint") }}
-        </p>
       </div>
     </div>
 
@@ -412,9 +407,109 @@
         <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="origin-allow">{{ lang.t("sites.form.origin_allow") }}</label>
         <textarea name="origin_allow" id="origin-allow" rows="4"
           placeholder="203.0.113.0/24"
-          class="w-full rounded-lg px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-1 focus:border-accent-500 focus:ring-accent-500">{{ provider_view.origin_allow }}</textarea>
+          class="w-full rounded-lg px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">{{ provider_view.origin_allow }}</textarea>
         <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
           {{ lang.t("sites.form.origin_allow_hint") }}
         </p>
       </div>
     </div>
+  </div>
+
+  {# ── The wide sections: their own grid, below the two columns ──── #}
+</div>
+
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-6 mt-6">
+  {# ── The bot-limited list (issue #131, reworked by issue #383) ────── #}
+  <div class="lg:col-span-12">
+    <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">
+      {{ lang.t("sites.form.rate_limit_bots") }}
+    </label>
+    <p class="text-xs text-slate-500 dark:text-slate-400 mb-3">
+      {{ lang.t("sites.form.rate_limit_bots_hint_before") }}
+      <code class="font-mono">P-Known-Bot</code> {{ lang.t("sites.form.rate_limit_bots_hint_after") }}
+    </p>
+    {# The marker tells the server that this submission carries the list at
+       all, so un-checking every box empties the list instead of being
+       mistaken for "the submission said nothing". #}
+    <input type="hidden" name="rate_limit_bots_applied" value="1">
+    <div data-bot-list>
+      <div class="flex flex-wrap items-center gap-3 mb-3">
+        <input type="search" data-bot-filter
+          placeholder="{{ lang.t("sites.form.rate_limit_bots_filter") }}"
+          aria-label="{{ lang.t("sites.form.rate_limit_bots_filter") }}"
+          class="w-full sm:w-72 rounded-lg px-3 py-2 text-sm border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+        {# The counter counts the ticked boxes of the **whole** table: it is
+           the length of the list the site keeps, not the length of what
+           the filter happens to show. The format string carries the
+           placeholders, so the client can fill them in without a second
+           copy of the wording. #}
+        <span data-bot-counter
+          data-count-format="{{ lang.t("sites.form.rate_limit_bots_count") }}"
+          class="text-xs text-slate-500 dark:text-slate-400 tabular-nums">{{ lang.tf("sites.form.rate_limit_bots_count", [("n", self.checked_bot_count()), ("total", known_bots.len())]) }}</span>
+        <button type="button" data-bot-select
+          class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors">{{ lang.t("sites.form.rate_limit_bots_select") }}</button>
+        <button type="button" data-bot-clear
+          class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors">{{ lang.t("sites.form.rate_limit_bots_clear") }}</button>
+      </div>
+
+      <div class="max-h-[28rem] overflow-y-auto border border-slate-200 dark:border-slate-700 rounded-lg">
+        <table class="min-w-full text-sm">
+          <thead class="sticky top-0 bg-slate-50 dark:bg-slate-800 text-xs uppercase tracking-wide text-slate-500 dark:text-slate-400">
+            <tr>
+              <th scope="col" class="px-3 py-2 text-left font-medium">{{ lang.t("common.bot") }}</th>
+              <th scope="col" class="px-3 py-2 text-left font-medium">{{ lang.t("bots.col.vendor") }}</th>
+              <th scope="col" class="px-3 py-2 text-left font-medium">{{ lang.t("bots.col.category") }}</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-200 dark:divide-slate-700">
+            {% for bot in known_bots %}
+            {# The search string is what the filter matches against: the
+               id, the vendor and the category, lower-cased on the
+               client. #}
+            <tr data-bot-row data-bot-search="{{ bot.name }} {{ bot.vendor }} {{ bot.category }}">
+              <td class="px-3 py-2">
+                <label class="flex items-center gap-2 min-w-0">
+                  <input type="checkbox" name="rate_limit_bot_{{ bot.name }}" value="1" {% if rate_limit_bots.contains(bot.name.as_str()) %}checked{% endif %}
+                    class="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-accent-500 focus:ring-accent-500">
+                  <span class="font-mono truncate" title="{{ bot.name }}">{{ bot.name }}</span>
+                </label>
+              </td>
+              <td class="px-3 py-2 text-slate-600 dark:text-slate-300 max-w-[16rem] truncate" title="{{ bot.vendor }}">{{ bot.vendor }}</td>
+              <td class="px-3 py-2">
+                <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium {{ bot.category.class() }}">{{ bot.category }}</span>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      {# The empty state only shows when the filter hides every row. It
+         is rendered by the template (not by the script) because the
+         Tailwind build only scans the templates — a class that appears
+         in the script alone is purged from the stylesheet. #}
+      <p data-bot-empty class="hidden mt-2 text-xs text-slate-500 dark:text-slate-400">{{ lang.t("sites.form.rate_limit_bots_empty") }}</p>
+    </div>
+  </div>
+
+  {# ── The custom 429 and 403 pages ─────────────────────────────────── #}
+  <div class="lg:col-span-12">
+    <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-custom-429">{{ lang.t("sites.form.custom_429") }}</label>
+    <textarea name="rate_limit_custom_429_body" id="rate-limit-custom-429" rows="10"
+      placeholder="&lt;h1&gt;Too many requests&lt;/h1&gt;"
+      class="w-full rounded-lg px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-1 focus:border-accent-500 focus:ring-accent-500">{% if let Some(b) = rate_limit.custom_429_body.as_deref() %}{{ b }}{% endif %}</textarea>
+    <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+      {{ lang.t("sites.form.custom_429_hint") }}
+    </p>
+  </div>
+
+  <div class="lg:col-span-12">
+    <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="custom-403">{{ lang.t("sites.form.custom_403") }}</label>
+    <textarea name="custom_403_body" id="custom-403" rows="10"
+      placeholder="&lt;h1&gt;Forbidden&lt;/h1&gt;"
+      class="w-full rounded-lg px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 focus:outline-none focus:ring-1 focus:border-accent-500 focus:ring-accent-500">{% if let Some(b) = rate_limit.custom_403_body.as_deref() %}{{ b }}{% endif %}</textarea>
+    <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+      {{ lang.t("sites.form.custom_403_hint") }}
+    </p>
+  </div>
+</div>
