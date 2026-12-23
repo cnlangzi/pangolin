@@ -41,6 +41,27 @@ fn access_log_file_path_is_prefixed_with_access_and_the_utc_date() {
     );
 }
 
+/// The rows the writer wrote, whichever day it opened the file for.
+///
+/// The writer picks the day when it drains its queue, so a midnight
+/// rollover between the write and the read must not decide the
+/// outcome: both of the days are read.
+fn read_written_rows(dir: &Path) -> String {
+    let today = Utc::now().date_naive();
+    let mut days = vec![today];
+    if let Some(yesterday) = today.pred_opt() {
+        days.push(yesterday);
+    }
+    let mut body = String::new();
+    for day in days {
+        let Ok(rows) = std::fs::read_to_string(file_path_for(dir, day)) else {
+            continue;
+        };
+        body.push_str(&rows);
+    }
+    body
+}
+
 /// Every request leaves **one** line, and the line is the entry.
 ///
 /// The row on disk is the serialisation of the very same
@@ -53,9 +74,10 @@ async fn every_request_leaves_one_line_that_parses_back_into_the_entry() {
     writer.enqueue(Arc::new(entry("/api/widgets")));
     writer.inner.drain_and_write().await;
 
-    let today = Utc::now().date_naive();
-    let path = file_path_for(dir.path(), today);
-    let body = std::fs::read_to_string(&path).expect("the file must exist");
+    // The file of the day the writer opened: a midnight rollover
+    // between the write and the read must not decide the outcome, so
+    // both of the days are looked at.
+    let body = read_written_rows(dir.path());
     let lines: Vec<&str> = body.lines().collect();
     assert_eq!(lines.len(), 1, "expected exactly one JSONL line: {body}");
 
@@ -80,8 +102,7 @@ async fn a_request_without_a_user_agent_still_leaves_a_line() {
     writer.enqueue(Arc::new(bare));
     writer.inner.drain_and_write().await;
 
-    let today = Utc::now().date_naive();
-    let body = std::fs::read_to_string(file_path_for(dir.path(), today)).expect("the file");
+    let body = read_written_rows(dir.path());
     let line = body.lines().next().expect("one line");
     let parsed: serde_json::Value = serde_json::from_str(line).expect("the line must parse");
     assert_eq!(parsed["path"], "/no-ua");

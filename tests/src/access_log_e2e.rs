@@ -836,31 +836,51 @@ async fn access_log_file_backend_reports_the_status_the_client_got() {
 // The per-day JSONL file (issue #385)
 // ─────────────────────────────────────────────────────────────────
 
-/// The JSONL file the running gateway writes for today.
+/// The directory the access log's JSONL files land in.
 ///
 /// The access log's directory defaults to `./logs/access` — a
 /// *relative* path — and the harness spawns the binary with its CWD
-/// set to the per-test tempdir, so the file lands under
+/// set to the per-test tempdir, so the files land under
 /// `<work_dir>/logs/access/`.
-fn access_jsonl_path(ngx: &NgxProcess) -> std::path::PathBuf {
+fn access_jsonl_dir(ngx: &NgxProcess) -> std::path::PathBuf {
+    ngx.work_dir().join("logs").join("access")
+}
+
+/// The JSONL file the running gateway writes for `date`.
+fn access_jsonl_path(ngx: &NgxProcess, date: chrono::NaiveDate) -> std::path::PathBuf {
+    access_jsonl_dir(ngx).join(format!("access-{date}.jsonl"))
+}
+
+/// The days a row can be on: today, and yesterday.
+///
+/// The writer opens the file of the day it drains the queue on, so a
+/// request that crosses UTC midnight lands in the *new* day's file
+/// while the test is still looking for the old one. Reading both days
+/// makes the helpers independent of where midnight falls.
+fn access_jsonl_dates() -> Vec<chrono::NaiveDate> {
     let today = Utc::now().date_naive();
-    ngx.work_dir()
-        .join("logs")
-        .join("access")
-        .join(format!("access-{today}.jsonl"))
+    match today.pred_opt() {
+        Some(yesterday) => vec![today, yesterday],
+        None => vec![today],
+    }
 }
 
 /// Read the rows the gateway has written so far. Returns an empty
-/// vec when the file doesn't exist yet.
+/// vec when no file exists yet.
 fn read_access_rows(ngx: &NgxProcess) -> Vec<serde_json::Value> {
-    let path = access_jsonl_path(ngx);
-    let Ok(body) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    body.lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .collect()
+    let mut rows = Vec::new();
+    for date in access_jsonl_dates() {
+        let path = access_jsonl_path(ngx, date);
+        let Ok(body) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        rows.extend(
+            body.lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()),
+        );
+    }
+    rows
 }
 
 /// Poll the JSONL file until a row with `path` shows up, or the
@@ -937,10 +957,9 @@ async fn access_log_jsonl_records_the_request() {
 
     // And it deserialises back into the very same entry type the
     // SSE stream pushes — one wire format, two sinks.
-    let line = std::fs::read_to_string(access_jsonl_path(&ngx))
-        .expect("the day's file must exist")
-        .lines()
-        .find(|l| l.contains("/persisted"))
+    let line = read_access_rows(&ngx)
+        .iter()
+        .find(|r| r.get("path").and_then(|p| p.as_str()) == Some("/persisted"))
         .expect("the row must be in the file")
         .to_string();
     let parsed: AccessLogEntry =
@@ -1005,13 +1024,22 @@ async fn access_log_jsonl_appends_to_an_existing_file() {
     let backend = MockHttpBackend::start().await;
     let backend_addr = backend.addr().to_string();
 
-    // The previous run's file, left behind by a crash.
+    // The previous run's file, left behind by a crash. Both of the
+    // days the writer could pick are seeded: the writer opens the
+    // file of the day it drains on, and a midnight rollover between
+    // the seeding and the write must not decide the outcome.
     let dir = tempfile::tempdir().unwrap();
     let log_dir = dir.path().join("logs").join("access");
     std::fs::create_dir_all(&log_dir).unwrap();
     let today = Utc::now().date_naive();
-    let path = log_dir.join(format!("access-{today}.jsonl"));
-    std::fs::write(&path, "{\"path\":\"/from-the-previous-run\"}\n").unwrap();
+    let mut days = vec![today];
+    if let Some(yesterday) = today.pred_opt() {
+        days.push(yesterday);
+    }
+    for day in &days {
+        let path = log_dir.join(format!("access-{day}.jsonl"));
+        std::fs::write(&path, "{\"path\":\"/from-the-previous-run\"}\n").unwrap();
+    }
 
     let ngx = NgxProcess::start_with_log_config(
         {
@@ -1037,10 +1065,18 @@ async fn access_log_jsonl_appends_to_an_existing_file() {
     .await;
     assert_eq!(status, 200, "the proxied request must succeed");
 
+    // The file the writer appended to is the one that now carries
+    // both rows; the other day is untouched.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        let body = std::fs::read_to_string(&path).unwrap_or_default();
-        if body.contains("/after-the-restart") {
+        let bodies: Vec<String> = days
+            .iter()
+            .map(|day| {
+                std::fs::read_to_string(log_dir.join(format!("access-{day}.jsonl")))
+                    .unwrap_or_default()
+            })
+            .collect();
+        if let Some(body) = bodies.iter().find(|b| b.contains("/after-the-restart")) {
             assert!(
                 body.contains("/from-the-previous-run"),
                 "the previous run's row must survive the restart: {body}"
@@ -1053,6 +1089,7 @@ async fn access_log_jsonl_appends_to_an_existing_file() {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
+            let body = bodies.join("");
             panic!(
                 "the row never landed. rows={body:?}\nngx log:\n{}",
                 ngx.log_string()

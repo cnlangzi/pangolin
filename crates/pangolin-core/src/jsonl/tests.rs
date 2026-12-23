@@ -165,20 +165,38 @@ async fn a_day_change_opens_a_new_file_and_the_old_one_stops_growing() {
 #[tokio::test]
 async fn a_restart_on_the_same_day_appends_to_the_existing_file() {
     let dir = tempfile::tempdir().unwrap();
+    // Both of the days the writer could open are seeded: the writer
+    // picks the day when it drains, and a midnight rollover between
+    // the seeding and the write must not decide the outcome.
     let today = Utc::now().date_naive();
-    let path = file_path_for(dir.path(), "access", today);
-    std::fs::write(&path, "{\"path\":\"/from-the-previous-run\"}\n").unwrap();
+    let mut days = vec![today];
+    if let Some(yesterday) = today.pred_opt() {
+        days.push(yesterday);
+    }
+    for day in &days {
+        let path = file_path_for(dir.path(), "access", *day);
+        std::fs::write(&path, "{\"path\":\"/from-the-previous-run\"}\n").unwrap();
+    }
 
     // A fresh writer — the process restarted.
     let writer = writer(dir.path().to_path_buf());
     writer.enqueue(row("/after-the-restart"));
     writer.drain_and_write().await;
 
-    let body = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(body.lines().count(), 2, "{body}");
+    // The file the writer opened carries both rows; the other day is
+    // untouched.
+    let bodies: Vec<String> = days
+        .iter()
+        .map(|day| std::fs::read_to_string(file_path_for(dir.path(), "access", *day)).unwrap())
+        .collect();
+    let appended = bodies
+        .iter()
+        .find(|b| b.contains("/after-the-restart"))
+        .expect("the writer must have appended to one of the two files");
+    assert_eq!(appended.lines().count(), 2, "{appended}");
     assert!(
-        body.contains("/from-the-previous-run"),
-        "the previous run's row must survive the restart: {body}"
+        appended.contains("/from-the-previous-run"),
+        "the previous run's row must survive the restart: {appended}"
     );
 }
 
