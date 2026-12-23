@@ -18,7 +18,7 @@
 #                    packaging/keys/pangolin-archive-keyring.asc.
 #   --set-secrets    Upload the private key and passphrase with `gh secret set`.
 #   --repo OWNER/REPO
-#                    Repository used by --set-secrets (default: cnlangzi/pangolin).
+#                    Repository used by --set-secrets (default: kynocdn/pangolin).
 #   --force          Overwrite an existing output directory.
 #   --no-passphrase  Generate an unprotected key (not recommended).
 #
@@ -33,7 +33,7 @@ repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
 
 uid="Pangolin Archive Key <noreply@github.com>"
 out_dir="${HOME}/.config/pangolin/archive-key"
-repo="cnlangzi/pangolin"
+repo="kynocdn/pangolin"
 install_key=0
 set_secrets=0
 force=0

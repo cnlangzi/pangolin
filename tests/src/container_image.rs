@@ -3,8 +3,8 @@
 //! A release publishes two container images next to the archives and
 //! the packages:
 //!
-//!   * `ghcr.io/cnlangzi/pangolin-ngx` — the gateway
-//!   * `ghcr.io/cnlangzi/pangolin-tun` — the tunnel node
+//!   * `ghcr.io/kynocdn/pangolin-ngx` — the gateway
+//!   * `ghcr.io/kynocdn/pangolin-tun` — the tunnel node
 //!
 //! Both are **assembled** from the release binaries, never compiled
 //! inside a container, and both carry the *packaged* configuration
@@ -49,7 +49,7 @@ const PLATFORMS: [&str; 2] = ["linux/amd64", "linux/arm64"];
 const REGISTRY: &str = "ghcr.io";
 
 /// The namespace under the registry.
-const OWNER: &str = "cnlangzi";
+const OWNER: &str = "kynocdn";
 
 /// The base image of both runtime images.
 const BASE_IMAGE: &str = "debian:bookworm-slim";
@@ -998,7 +998,7 @@ fn the_images_carry_the_oci_labels() {
         let labels = instruction(&stage(name), "LABEL");
         assert!(
             labels.contains(
-                "org.opencontainers.image.source=\"https://github.com/cnlangzi/pangolin\""
+                "org.opencontainers.image.source=\"https://github.com/kynocdn/pangolin\""
             ),
             "the {name} image must name its source: {labels}"
         );

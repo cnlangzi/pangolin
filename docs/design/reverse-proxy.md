@@ -1,7 +1,7 @@
 # Reverse-Proxy Design (v8)
 
 > **Status**: this document is the design baseline for the
-> `ngx` ↔ `tun` refactor. Issue [#61](https://github.com/cnlangzi/pangolin/issues/61)
+> `ngx` ↔ `tun` refactor. Issue [#61](https://github.com/kynocdn/pangolin/issues/61)
 > covers the bug that motivated it; the refactor is the longer-term fix
 > that pulls shared logic out of both binaries.
 >
@@ -937,7 +937,7 @@ To keep the scope tight:
   crates.io release of pingora, not on a fork — see
   [pingora-dependency.md](pingora-dependency.md) (issue #189). The
   fork this repository used to maintain (issue
-  [#7](https://github.com/cnlangzi/pangolin/issues/7), for
+  [#7](https://github.com/kynocdn/pangolin/issues/7), for
   `as_http1_mut`) became dead code with the splice rewrite (issues
   #153 / #154) and is not consumed any more. `pingora-core` 0.9's
   `Connector` / `HttpSession` API is sufficient.

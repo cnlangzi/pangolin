@@ -4,8 +4,8 @@
 # tunnel node usually live on different hosts, so the installer installs
 # exactly one of them:
 #
-#   curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
-#   curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
+#   curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+#   curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 #
 # What it does, in order:
 #
@@ -40,9 +40,9 @@
 #                         Default: /usr/local/pangolin
 #   PANGOLIN_BASE_URL     release download base.  The artefacts live at
 #                         $PANGOLIN_BASE_URL/$VERSION/<asset>.
-#                         Default: https://github.com/cnlangzi/pangolin/releases/download
+#                         Default: https://github.com/kynocdn/pangolin/releases/download
 #   PANGOLIN_LATEST_URL   where the latest version is resolved from.
-#                         Default: https://github.com/cnlangzi/pangolin/releases/latest
+#                         Default: https://github.com/kynocdn/pangolin/releases/latest
 #   PANGOLIN_NO_SERVICE   set to 1 to skip the system user, the systemd
 #                         units and every systemctl call.
 #   PANGOLIN_SYSTEMD_DIR  where the systemd units are installed.
@@ -53,8 +53,8 @@ set -eu
 # ── configuration ───────────────────────────────────────────────────────────
 
 install_dir_default='/usr/local/pangolin'
-base_url_default='https://github.com/cnlangzi/pangolin/releases/download'
-latest_url_default='https://github.com/cnlangzi/pangolin/releases/latest'
+base_url_default='https://github.com/kynocdn/pangolin/releases/download'
+latest_url_default='https://github.com/kynocdn/pangolin/releases/latest'
 systemd_dir_default='/etc/systemd/system'
 
 component="${PANGOLIN_COMPONENT:-}"
@@ -213,8 +213,8 @@ case "$component" in
     tun) want_ngx=0; want_tun=1 ;;
     '')
         die "choose what to install: ngx (gateway) or tun (tunnel node).
-  curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
-  curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun"
+  curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+  curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun"
         ;;
     *)
         die "unknown component '$component' — choose ngx (gateway) or tun (tunnel node)"
@@ -230,7 +230,7 @@ Pangolin publishes one-line installers for these four platforms:
   linux_arm64   Linux   aarch64
   macos_arm64   macOS   Apple Silicon
   macos_x64     macOS   Intel
-Install by hand instead: https://github.com/cnlangzi/pangolin/blob/main/docs/getting-started.md"
+Install by hand instead: https://github.com/kynocdn/pangolin/blob/main/docs/getting-started.md"
 }
 
 os_name=$(uname -s 2>/dev/null || printf 'unknown')
@@ -367,15 +367,15 @@ service_is_planned() {
 if ! is_root; then
     if [ ! -w "$(install_dir_parent "$install_dir")" ]; then
         die "$install_dir is not writable by $(id -un 2>/dev/null || printf 'this user') — re-run with sudo:
-  curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- $component"
+  curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- $component"
     fi
     if service_is_planned; then
         if [ "$want_ngx" -eq 1 ]; then
             die "installing the systemd unit and starting the gateway needs root — re-run with sudo:
-  curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx"
+  curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx"
         else
             die "installing the systemd unit needs root — re-run with sudo:
-  curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun"
+  curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun"
         fi
     fi
 fi
@@ -421,7 +421,7 @@ if ! fetch_optional "$unit_url" "$work_dir/$unit_name"; then
     die "release $version does not ship $unit_name — it predates the one-line installer.
 Only a release that ships the packaged configuration and the systemd units can be
 installed with it.  Install this one by hand:
-  https://github.com/cnlangzi/pangolin/blob/main/docs/getting-started.md"
+  https://github.com/kynocdn/pangolin/blob/main/docs/getting-started.md"
 fi
 
 # ── the checksums ───────────────────────────────────────────────────────────
@@ -544,7 +544,7 @@ fi
 if [ ! -f "$stage_dir/$required_config" ]; then
     die "release $version ships no packaged configuration ($required_config) — it
 predates the one-line installer.  Install this one by hand:
-  https://github.com/cnlangzi/pangolin/blob/main/docs/getting-started.md"
+  https://github.com/kynocdn/pangolin/blob/main/docs/getting-started.md"
 fi
 
 # One file at a time, because the operator's own configuration must
@@ -841,7 +841,7 @@ if [ "$want_ngx" -eq 1 ]; then
     log "    TCP+UDP $tunnel_port      tunnel (QUIC on UDP, WebSocket/TCP fallback)"
     log ""
     log "  The tunnel node (pangolin-tun) is a separate install for another host:"
-    log "    curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun"
+    log "    curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun"
     log ""
     print_admin_warning
 else
