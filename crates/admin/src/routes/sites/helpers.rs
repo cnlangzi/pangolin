@@ -239,7 +239,7 @@ pub fn parse_site_form(
     // provider block, then the rate limits, then the guard, then the
     // plain fields.
     let rejected = if let Some(e) = &provider.error {
-        Some((SiteFormSection::Provider, e.clone(), Some("provider")))
+        Some((SiteFormSection::Provider, e.message.clone(), Some(e.field)))
     } else if let Some(e) = &parsed.error {
         Some((SiteFormSection::RateLimit, e.clone(), Some("rate_limit")))
     } else if let Some(e) = &guard_error {

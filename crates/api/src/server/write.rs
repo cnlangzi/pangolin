@@ -982,11 +982,11 @@ pub async fn put_site_provider(ctx: &Ctx<'_>, site: &str) -> ApiResponse {
     // The API is a machine-facing surface: its JSON error bodies stay
     // in English.
     let parsed = admin::routes::provider::parse_site_provider(&params, admin::i18n::Lang::En);
-    if let Some(msg) = &parsed.error {
+    if let Some(e) = &parsed.error {
         return ApiResponse::error(&ApiError::unprocessable(
-            "provider_invalid",
-            msg.clone(),
-            Some("provider"),
+            e.code,
+            e.message.clone(),
+            Some(e.field),
         ));
     }
     {

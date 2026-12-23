@@ -130,6 +130,33 @@ pub fn total_guard_rejections(app: &Arc<App>) -> u64 {
     app.guard_rejections.snapshot().values().sum()
 }
 
+/// A rejected provider field: the operator's message, the API's
+/// error code and the field the failure is about.
+///
+/// The code is part of the **published** `/api/v1` contract (see
+/// `docs/apis/dash.md`): a dashboard branches on it, never on the
+/// message. It therefore travels with the message instead of being
+/// derived from the field the parser happened to look at — which is
+/// what lets the two write paths (`PUT /api/v1/site_providers/{site}`
+/// and `PUT /api/v1/site_origin_allow/{site}`) answer the **same**
+/// code for the same bad input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderFieldError {
+    /// The message the operator reads.
+    pub message: String,
+    /// The API's `error.code`.
+    pub code: &'static str,
+    /// The API's `error.field` — the offending input.
+    pub field: &'static str,
+}
+
+impl std::fmt::Display for ProviderFieldError {
+    /// The message — the code and the field are metadata, not prose.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// The outcome of parsing the provider fields of the site form.
 ///
 /// Cloneable because the write path hands it to the database task
@@ -142,7 +169,7 @@ pub struct ParsedProvider {
     /// The manual allow ranges, in their canonical text form.
     pub manual_ranges: Vec<String>,
     /// The first error, if any field was malformed.
-    pub error: Option<String>,
+    pub error: Option<ProviderFieldError>,
     /// False when the form carried no provider field at all — an API
     /// client that predates the feature must keep working, and an
     /// update must not silently reset the provider configuration the
@@ -211,13 +238,17 @@ pub fn parse_site_provider(params: &HashMap<String, String>, lang: Lang) -> Pars
                 return ParsedProvider {
                     over: None,
                     manual_ranges: Vec::new(),
-                    error: Some(lang.tf(
-                        "sites.error.invalid_provider",
-                        [
-                            ("provider", raw.to_string()),
-                            ("expected", expected_providers()),
-                        ],
-                    )),
+                    error: Some(ProviderFieldError {
+                        message: lang.tf(
+                            "sites.error.invalid_provider",
+                            [
+                                ("provider", raw.to_string()),
+                                ("expected", expected_providers()),
+                            ],
+                        ),
+                        code: "provider_invalid",
+                        field: "provider",
+                    }),
                     present,
                     origin_allow_present,
                     submitted: SubmittedProvider::default(),
@@ -234,10 +265,14 @@ pub fn parse_site_provider(params: &HashMap<String, String>, lang: Lang) -> Pars
             return ParsedProvider {
                 over: None,
                 manual_ranges: Vec::new(),
-                error: Some(lang.tf(
-                    "sites.error.invalid_origin_guard",
-                    [("value", other.to_string())],
-                )),
+                error: Some(ProviderFieldError {
+                    message: lang.tf(
+                        "sites.error.invalid_origin_guard",
+                        [("value", other.to_string())],
+                    ),
+                    code: "provider_invalid",
+                    field: "provider",
+                }),
                 present,
                 origin_allow_present,
                 submitted: SubmittedProvider::default(),
@@ -246,7 +281,7 @@ pub fn parse_site_provider(params: &HashMap<String, String>, lang: Lang) -> Pars
     };
 
     let mut manual_ranges = Vec::new();
-    let mut error: Option<String> = None;
+    let mut error: Option<ProviderFieldError> = None;
     if let Some(raw) = params.get("origin_allow") {
         for line in raw.lines() {
             let line = line.trim();
@@ -258,10 +293,14 @@ pub fn parse_site_provider(params: &HashMap<String, String>, lang: Lang) -> Pars
             // allowlist is the one place where that must be refused.
             if pangolin_core::cidr::is_default_route(line) {
                 if error.is_none() {
-                    error = Some(lang.tf(
-                        "sites.error.default_route_range",
-                        [("value", line.to_string())],
-                    ));
+                    error = Some(ProviderFieldError {
+                        message: lang.tf(
+                            "sites.error.default_route_range",
+                            [("value", line.to_string())],
+                        ),
+                        code: "cidr_default_route",
+                        field: "origin_allow",
+                    });
                 }
                 continue;
             }
@@ -269,10 +308,14 @@ pub fn parse_site_provider(params: &HashMap<String, String>, lang: Lang) -> Pars
                 Ok(normalized) => manual_ranges.push(normalized),
                 Err(e) => {
                     if error.is_none() {
-                        error = Some(lang.tf(
-                            "sites.error.invalid_source_range",
-                            [("error", e.to_string())],
-                        ));
+                        error = Some(ProviderFieldError {
+                            message: lang.tf(
+                                "sites.error.invalid_source_range",
+                                [("error", e.to_string())],
+                            ),
+                            code: "provider_invalid",
+                            field: "provider",
+                        });
                     }
                 }
             }

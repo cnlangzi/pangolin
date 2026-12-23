@@ -43,9 +43,12 @@ fn an_unknown_provider_is_reported_with_the_registry_list() {
     let params = form(&[("provider", "bogus")]);
     let parsed = parse_site_provider(&params, Lang::En);
     let err = parsed.error.expect("an error");
-    assert!(err.contains("bogus"), "{err}");
-    assert!(err.contains("direct"), "{err}");
-    assert!(err.contains("cloudflare"), "{err}");
+    assert!(err.message.contains("bogus"), "{err}");
+    assert!(err.message.contains("direct"), "{err}");
+    assert!(err.message.contains("cloudflare"), "{err}");
+    // The published code and field travel with the message.
+    assert_eq!(err.code, "provider_invalid");
+    assert_eq!(err.field, "provider");
 }
 
 /// A provider of the registry is accepted — the list the error
@@ -92,7 +95,7 @@ fn the_manual_ranges_are_normalised_and_a_malformed_one_is_reported() {
     let params = form(&[("origin_allow", "not-a-cidr")]);
     let parsed = parse_site_provider(&params, Lang::En);
     let err = parsed.error.expect("an error");
-    assert!(err.contains("not-a-cidr"), "{err}");
+    assert!(err.message.contains("not-a-cidr"), "{err}");
 }
 
 #[test]
@@ -109,12 +112,21 @@ fn the_guard_needs_an_allowlist() {
 /// site's manual ranges — the same rule as `custom_lb`.
 #[test]
 fn a_provider_without_published_ranges_needs_manual_ranges() {
-    for key in [
-        ProviderKey::Aliyun,
-        ProviderKey::AliyunEsa,
-        ProviderKey::TencentCdn,
-        ProviderKey::EdgeOne,
-    ] {
+    // The list comes from the registry, so a provider added without a
+    // range source is covered here without touching this test.
+    let without_ranges: Vec<ProviderKey> = ProviderKey::all()
+        .iter()
+        .copied()
+        .filter(|key| {
+            !matches!(key, ProviderKey::Direct | ProviderKey::CustomLb)
+                && pangolin_core::provider::spec(*key).ranges.is_none()
+        })
+        .collect();
+    assert!(
+        !without_ranges.is_empty(),
+        "the registry must hold providers without a range source"
+    );
+    for key in without_ranges {
         assert!(
             guard_can_be_enabled(key, &[]).is_err(),
             "{key} may not be guarded without an allowlist"
@@ -139,7 +151,11 @@ fn a_default_route_is_refused_as_a_manual_range() {
         let params = form(&[("origin_allow", value)]);
         let parsed = parse_site_provider(&params, Lang::En);
         let err = parsed.error.expect("the default route must be refused");
-        assert!(err.contains(value), "{err}");
+        assert!(err.message.contains(value), "{err}");
+        // The code is the one both write paths answer with; the field
+        // names the input of the request that carried it.
+        assert_eq!(err.code, "cidr_default_route");
+        assert_eq!(err.field, "origin_allow");
         assert!(
             parsed.manual_ranges.is_empty(),
             "the default route must not be stored: {:?}",

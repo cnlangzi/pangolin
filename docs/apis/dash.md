@@ -353,6 +353,7 @@ Every failure answers with the same shape:
 | `<resource>_not_found` | 404 | no such resource (e.g. `site_not_found`) |
 | `<resource>_exists` | 409 | the resource already exists (e.g. `site_exists`) |
 | `<field>_invalid` | 422 | a field failed validation (e.g. `backend_invalid`) |
+| `cidr_default_route` | 422 | a source range is a default route (`0.0.0.0/0`, `::/0`) — it matches every address, so it is refused |
 | `internal_error` | 500 | something the API did not expect |
 
 A successful response is the **resource itself** — a list is a JSON
@@ -688,6 +689,21 @@ global default".
 `origin_guard` is `inherit`, `off` or `on`. `origin_allow` is the
 list of manual source ranges.
 
+A **default route** in `origin_allow` — `0.0.0.0/0` or `::/0` — is
+refused with `422 cidr_default_route` and the field `origin_allow`:
+it matches every address, so it is not a range but "allow the whole
+internet", and the origin guard's allowlist must never hold one.
+`PUT /api/v1/site_origin_allow/{site}` refuses the same value with
+the **same code** and the field `cidrs` — the code is the branch key
+a dashboard acts on, the field names the input of the request that
+carried it.
+
+A range that is not a CIDR at all is refused too — `422
+provider_invalid` here, `422 cidr_invalid` on the
+`site_origin_allow` endpoint. That difference predates the default
+route rule and is kept as it is: both are a `422` on the same
+field's worth of input, and the message says which.
+
 ### `SiteOriginAllowView`
 
 ```json
@@ -696,6 +712,13 @@ list of manual source ranges.
 
 The write body is `{ "cidrs": ["…"] }` — the list is the site's list,
 so an entry the body omits is **removed**.
+
+A **default route** — `0.0.0.0/0` or `::/0` — is refused with `422
+cidr_default_route` and the field `cidrs`: it matches every address,
+so it is not a range but "allow the whole internet", and the origin
+guard's allowlist must never hold one. `PUT
+/api/v1/site_providers/{site}` refuses the same value with the same
+code and the field `origin_allow`.
 
 ### `SystemConfig`
 

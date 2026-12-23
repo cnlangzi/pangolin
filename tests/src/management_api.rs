@@ -421,6 +421,22 @@ async fn a_default_route_is_refused_as_a_manual_range() {
     assert_eq!(json["cidrs"], serde_json::json!([]));
 }
 
+/// The same bad input must answer the same way on both write paths:
+/// a dashboard branches on the code, never on the message.
+#[tokio::test]
+async fn a_default_route_is_refused_the_same_way_on_both_write_paths() {
+    let server = start_api().await;
+    create_site(&server, "example").await;
+    let body = serde_json::json!({ "origin_allow": ["0.0.0.0/0"] }).to_string();
+    let (status, json) = server
+        .call("PUT", "/api/v1/site_providers/example", body.as_bytes())
+        .await;
+    assert_eq!(status, 422, "{json}");
+    assert_eq!(error_code(&json), "cidr_default_route");
+    // The field names the input of **this** request's body.
+    assert_eq!(json["error"]["field"], "origin_allow");
+}
+
 #[tokio::test]
 async fn a_reputation_key_is_kept_and_can_be_cleared() {
     let server = start_api().await;
