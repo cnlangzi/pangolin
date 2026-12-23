@@ -113,6 +113,17 @@ The shared fragment carries, from top to bottom:
   `hidden` attribute, never with `disabled` on its inputs: a hidden
   panel's fields still take part in the submission, so the site form
   saves its policy and its bot list even when those panels are closed.
+- **A tabbed form carries `novalidate`.** The browser refuses to
+  submit a form whose `required` control it cannot show — and a control
+  in a hidden panel is one it cannot show. The browser would block the
+  submission with a message the operator never sees, so the tabbed
+  forms turn its validation off and the server validates every field.
+- **The tab travels with the submission in a hidden field.** The
+  `<input type="hidden" name="tab">` carries the open tab; the script
+  keeps it in sync when the operator switches panels, so a failed
+  submission comes back to the panel they were on. The field rides in
+  the body, which the server reads before the query string, so it wins
+  over the tab the form's action was rendered with.
 - **The grid is how a panel groups its fields**, not how the panels
   are laid out. A panel that has two groups of fields uses a
   `lg:grid-cols-12` container with a `lg:col-span-5` and a
@@ -131,11 +142,15 @@ a different `?tab=`, so a deep link, a refresh and the back button all
 work without any client-side JavaScript.
 
 `assets/app.js` takes over the *switch* only: it intercepts the click,
-flips the panels' `hidden` attribute, updates `aria-selected` and the
-roving `tabindex`, and writes the new URL with `history.pushState`.
-The page never reloads, so what the operator typed stays where it is.
-The left and right arrow keys move between the tabs, `Home` and `End`
-jump to the first and the last one.
+flips the panels' `hidden` attribute, moves the tab's accent classes
+onto the tab that is now open, updates `aria-selected` and the roving
+`tabindex`, writes the new URL with `history.pushState` and keeps the
+hidden `tab` field in sync. The page never reloads, so what the
+operator typed stays where it is. The left and right arrow keys move
+between the tabs, `Home` and `End` jump to the first and the last one;
+an arrow-key move replaces the history entry instead of adding one.
+A `popstate` listener follows the back button, so the URL and the open
+panel never disagree.
 
 Without JavaScript the page falls back to the scrolling form it used
 to be. The rules live in a `<noscript>` block in `layouts/base.html`:

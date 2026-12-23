@@ -6998,3 +6998,134 @@ async fn the_bot_table_lives_in_a_panel_of_its_own() {
         "the site form must not keep the sticky column"
     );
 }
+
+/// A failed submission opens the panel that holds the offending field.
+///
+/// The site form's fields live in five panels, and the error names the
+/// field it belongs to (issue #386): the rate-limit numbers live in the
+/// limiter panel, the provider and the origin guard in the CDN panel.
+/// The operator has to see the field they have to fix.
+#[tokio::test]
+async fn the_site_form_opens_the_panel_of_the_offending_field() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "panel-site").await;
+
+    let page = client
+        .get("/sites/edit?name=panel-site")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+
+    // A rate-limit number out of range → the limiter panel.
+    let body = client
+        .post_form(
+            "/sites/edit?name=panel-site",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("rate_limit_enabled", "on"),
+                ("rate_limit_req_limit", "999999999"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    assert!(
+        !is_hidden(&panel(&doc, "limiter").expect("the limiter panel")),
+        "the panel that holds the offending number must be the open one"
+    );
+    assert!(
+        is_hidden(&panel(&doc, "basic").expect("the basic panel")),
+        "the other panels must stay hidden"
+    );
+
+    // A source range that is not a CIDR → the CDN panel.
+    let body = client
+        .post_form(
+            "/sites/edit?name=panel-site",
+            &[
+                ("backend", "http://127.0.0.1:8080"),
+                ("origin_allow", "not-a-cidr"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    assert!(
+        !is_hidden(&panel(&doc, "cdn").expect("the cdn panel")),
+        "the panel that holds the offending range must be the open one"
+    );
+    assert!(
+        is_hidden(&panel(&doc, "basic").expect("the basic panel")),
+        "the other panels must stay hidden"
+    );
+}
+
+/// The tab travels with the submission in a hidden field.
+///
+/// The script keeps the field in sync with the open panel, so a failed
+/// submission comes back to the panel the operator was on — even when
+/// the switch happened in the browser and the form's action still
+/// carries the tab the page was rendered with.
+#[tokio::test]
+async fn the_form_pages_post_the_tab_they_are_on() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    for (path, tab) in [
+        ("/sites/new", "basic"),
+        ("/domains/new", "basic"),
+        ("/dns/new", "basic"),
+    ] {
+        let body = client.get(path).await.unwrap().text().await.unwrap();
+        let doc = Html::parse_document(&body);
+        let field = doc
+            .select(&Selector::parse(r#"input[name="tab"]"#).unwrap())
+            .next()
+            .unwrap_or_else(|| panic!("{path} must carry the tab in a hidden field"));
+        assert_eq!(
+            field.value().attr("value"),
+            Some(tab),
+            "the hidden field of {path} must carry the open tab"
+        );
+    }
+}
+
+/// The tabbed forms do not let the browser block the submission.
+///
+/// A control that the browser cannot see — a `required` field in a
+/// hidden panel — would make the browser refuse to submit the form,
+/// and it cannot show the operator why. The server validates every
+/// field of these forms instead.
+#[tokio::test]
+async fn the_tabbed_forms_do_not_let_the_browser_block_the_submission() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    for path in ["/sites/new", "/domains/new", "/dns/new"] {
+        let body = client.get(path).await.unwrap().text().await.unwrap();
+        let doc = Html::parse_document(&body);
+        let form = doc
+            .select(&Selector::parse("main form").expect("the selector parses"))
+            .next()
+            .unwrap_or_else(|| panic!("{path} must render a form"));
+        assert!(
+            form.value().attr("novalidate").is_some(),
+            "the form of {path} must not let the browser block the submission"
+        );
+    }
+}

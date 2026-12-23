@@ -16,6 +16,13 @@
    form pages" in docs/admin/template-guide.md.
 #}
 
+{# The tab travels with the submission in a hidden field: the script
+   keeps it in sync with the open panel, so a failed submission comes
+   back to the panel the operator was on.  The field rides in the body,
+   which the server reads before the query string, so it wins over the
+   tab the form's action was rendered with. #}
+<input type="hidden" name="tab" value="{{ active_tab }}">
+
 {# ── The tab strip ──────────────────────────────────────────────────────────── #}
 {# Every tab is a real link to the same page with a different `?tab=`, so
    a deep link, a refresh and the back button all work without any

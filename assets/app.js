@@ -482,6 +482,14 @@
   // the script fails to load: the click then falls through to a plain
   // GET. The panels all stay in the DOM either way.
 
+  // The two class sets a tab link wears. The templates render them the
+  // same way (see views/<resource>/_form_fields.html), so the selected
+  // tab keeps its accent underline when the script switches the panel.
+  var TAB_ACTIVE_CLASSES = ['border-accent-500', 'text-accent-600', 'dark:text-accent-400'];
+  var TAB_INACTIVE_CLASSES = ['border-transparent', 'text-slate-500', 'dark:text-slate-400'];
+  // Only an unselected tab changes its colour on hover.
+  var TAB_HOVER_CLASSES = ['hover:text-slate-700', 'dark:hover:text-slate-200'];
+
   // Show or hide `el`.
   function setHidden(el, hidden) {
     if (hidden) {
@@ -491,10 +499,31 @@
     }
   }
 
-  // Open the tab `id`: show its panel, hide the others, and mark the
-  // tab links as selected or not.
-  function activateTab(id, links) {
-    var panels = document.querySelectorAll('[data-tab-panel]');
+  // Put the tab link's classes in the state the given tab wears.
+  function setTabClasses(link, active) {
+    var i;
+    for (i = 0; i < TAB_ACTIVE_CLASSES.length; i++) {
+      if (active) link.classList.add(TAB_ACTIVE_CLASSES[i]);
+      else link.classList.remove(TAB_ACTIVE_CLASSES[i]);
+    }
+    for (i = 0; i < TAB_INACTIVE_CLASSES.length; i++) {
+      if (active) link.classList.remove(TAB_INACTIVE_CLASSES[i]);
+      else link.classList.add(TAB_INACTIVE_CLASSES[i]);
+    }
+    for (i = 0; i < TAB_HOVER_CLASSES.length; i++) {
+      if (active) link.classList.remove(TAB_HOVER_CLASSES[i]);
+      else link.classList.add(TAB_HOVER_CLASSES[i]);
+    }
+  }
+
+  // Open the tab `id`: show its panel, hide the others, mark the tab
+  // links as selected or not, and tell the form which tab it is on.
+  //
+  // `scope` is the form the strip belongs to: the panels and the hidden
+  // `tab` field are looked up inside it, so a panel of another form on
+  // the same page is left alone.
+  function activateTab(scope, id, links) {
+    var panels = scope.querySelectorAll('[data-tab-panel]');
     for (var i = 0; i < panels.length; i++) {
       setHidden(panels[i], panels[i].getAttribute('data-tab-panel') !== id);
     }
@@ -504,18 +533,37 @@
       // The roving tabindex: only the open tab is in the tab order,
       // the arrow keys move between them.
       links[l].setAttribute('tabindex', selected ? '0' : '-1');
+      setTabClasses(links[l], selected);
     }
+    // The form carries the tab in a hidden field, so a submission that
+    // fails comes back to the panel the operator was on. The field
+    // travels in the body, which the server reads before the query
+    // string, so it wins over the tab the action was rendered with.
+    var field = scope.querySelector('input[name="tab"]');
+    if (field) field.value = id;
   }
 
   // Write the tab into the address bar.
   //
   // The link's own `href` is the URL — it carries the query the page
-  // needs (the site's name, say) plus the tab.
-  function pushTabUrl(link, id) {
-    if (!window.history || !window.history.pushState) return;
+  // needs (the site's name, say) plus the tab. A click is a navigation
+  // and gets its own history entry; an arrow-key move only refines the
+  // current one, so it replaces it.
+  function pushTabUrl(link, id, replace) {
+    if (!window.history) return;
     var href = link.getAttribute('href');
     if (!href) return;
-    window.history.pushState({ tab: id }, '', href);
+    var method = replace ? 'replaceState' : 'pushState';
+    if (typeof window.history[method] !== 'function') return;
+    window.history[method]({ tab: id }, '', href);
+  }
+
+  // The tab the address bar names, or null.
+  function tabFromLocation() {
+    var loc = window.location || {};
+    var search = loc.search || '';
+    var match = /[?&]tab=([^&]*)/.exec(search);
+    return match ? decodeURIComponent(match[1]) : null;
   }
 
   // The index of `link` in `links`, or -1.
@@ -527,17 +575,17 @@
   }
 
   // Bind one tab link.
-  function bindTabLink(link, links) {
+  function bindTabLink(link, links, scope) {
     link.addEventListener('click', function (e) {
+      var id = link.getAttribute('data-tab-link');
+      if (!id) return;
       // The link is a real link: without JavaScript it is a plain GET
       // to the same page with the tab in the query string. With
       // JavaScript the switch happens here, and the page does not
       // reload — so the values the operator typed stay.
       e.preventDefault();
-      var id = link.getAttribute('data-tab-link');
-      if (!id) return;
-      activateTab(id, links);
-      pushTabUrl(link, id);
+      activateTab(scope, id, links);
+      pushTabUrl(link, id, false);
     });
 
     link.addEventListener('keydown', function (e) {
@@ -558,20 +606,37 @@
       e.preventDefault();
       var target = links[next];
       var id = target.getAttribute('data-tab-link');
-      activateTab(id, links);
-      pushTabUrl(target, id);
+      activateTab(scope, id, links);
+      pushTabUrl(target, id, true);
       if (target.focus) target.focus();
     });
   }
 
   function initTabs() {
     var strips = document.querySelectorAll('[data-tab-strip]');
+    var bound = [];
     for (var s = 0; s < strips.length; s++) {
+      // The strip and the panels live in the same form.
+      var scope = strips[s].closest ? strips[s].closest('form') : null;
+      if (!scope) scope = document;
       var links = strips[s].querySelectorAll('[data-tab-link]');
       if (!links.length) continue;
       for (var l = 0; l < links.length; l++) {
-        bindTabLink(links[l], links);
+        bindTabLink(links[l], links, scope);
       }
+      bound.push({ scope: scope, links: links });
+    }
+    if (!bound.length) return;
+    // The back button moves through the tabs: the URL names the panel,
+    // so the panel follows it.
+    if (window.addEventListener) {
+      window.addEventListener('popstate', function () {
+        var id = tabFromLocation();
+        if (!id) return;
+        for (var b = 0; b < bound.length; b++) {
+          activateTab(bound[b].scope, id, bound[b].links);
+        }
+      });
     }
   }
 

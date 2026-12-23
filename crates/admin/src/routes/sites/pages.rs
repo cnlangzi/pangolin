@@ -32,17 +32,25 @@ const SITE_TABS: &[&str] = &["basic", "limiter", "cdn", "bots", "pages"];
 /// The tab of the site's name and backend address.
 const TAB_BASIC: &str = "basic";
 
+/// The tab of the rate-limit policy.
+const TAB_LIMITER: &str = "limiter";
+
+/// The tab of the front CDN and the origin guard.
+const TAB_CDN: &str = "cdn";
+
 /// The tab a failed submission comes back to.
 ///
-/// The site form's only field-level errors are the name and the backend
-/// — both of them live in the first panel — so a failed submission opens
-/// that panel and the operator sees what to fix. A failure that belongs
-/// to no field (a database error) keeps the tab the operator was on.
+/// The panel that holds the offending field is the one the operator has
+/// to see: the name and the backend live in the first panel, the
+/// rate-limit numbers in the second, the provider and the origin guard
+/// in the third. A failure that belongs to no field (a database error)
+/// keeps the tab the operator was on.
 pub(super) fn error_tab(field_error: Option<&str>, submitted: Option<&str>) -> &'static str {
-    if field_error.is_some() {
-        TAB_BASIC
-    } else {
-        tab_of(submitted, SITE_TABS)
+    match field_error {
+        Some("name") | Some("backend") => TAB_BASIC,
+        Some("rate_limit") => TAB_LIMITER,
+        Some("provider") | Some("origin_allow") => TAB_CDN,
+        _ => tab_of(submitted, SITE_TABS),
     }
 }
 

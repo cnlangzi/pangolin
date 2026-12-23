@@ -170,6 +170,16 @@ impl<'a> SitesNewTemplate<'a> {
         pangolin_core::bot::checked_bot_count(&self.rate_limit_bots, &self.known_bots)
     }
 
+    /// The site's name, percent-encoded for a URL.
+    ///
+    /// A site name is whatever the operator typed — the form only
+    /// rejects an empty one — so it has to be encoded before it goes
+    /// into a query string (issue #386).
+    pub fn site_name_encoded(&self) -> String {
+        let name = self.site.as_ref().map(|s| s.name.as_str()).unwrap_or("");
+        urlencoding::encode(name).into_owned()
+    }
+
     /// The URL of one tab of the form (issue #386).
     ///
     /// Every tab is a real link, so the page works without JavaScript
@@ -177,8 +187,7 @@ impl<'a> SitesNewTemplate<'a> {
     /// page itself needs — the edit page has to name the site it edits.
     pub fn tab_url(&self, tab: &str) -> String {
         if self.action == "update" {
-            let name = self.site.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-            return format!("/sites/edit?name={name}&tab={tab}");
+            return format!("/sites/edit?name={}&tab={tab}", self.site_name_encoded());
         }
         format!("/sites/new?tab={tab}")
     }
@@ -279,6 +288,16 @@ impl<'a> SitesEditTemplate<'a> {
         pangolin_core::bot::checked_bot_count(&self.rate_limit_bots, &self.known_bots)
     }
 
+    /// The site's name, percent-encoded for a URL.
+    ///
+    /// A site name is whatever the operator typed — the form only
+    /// rejects an empty one — so it has to be encoded before it goes
+    /// into a query string (issue #386).
+    pub fn site_name_encoded(&self) -> String {
+        let name = self.site.as_ref().map(|s| s.name.as_str()).unwrap_or("");
+        urlencoding::encode(name).into_owned()
+    }
+
     /// The URL of one tab of the form (issue #386).
     ///
     /// Every tab is a real link, so the page works without JavaScript
@@ -286,8 +305,7 @@ impl<'a> SitesEditTemplate<'a> {
     /// page itself needs — the edit page has to name the site it edits.
     pub fn tab_url(&self, tab: &str) -> String {
         if self.action == "update" {
-            let name = self.site.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-            return format!("/sites/edit?name={name}&tab={tab}");
+            return format!("/sites/edit?name={}&tab={tab}", self.site_name_encoded());
         }
         format!("/sites/new?tab={tab}")
     }
@@ -399,6 +417,16 @@ impl<'a> SitesFormFieldsView<'a> {
         pangolin_core::bot::checked_bot_count(&self.rate_limit_bots, &self.known_bots)
     }
 
+    /// The site's name, percent-encoded for a URL.
+    ///
+    /// A site name is whatever the operator typed — the form only
+    /// rejects an empty one — so it has to be encoded before it goes
+    /// into a query string (issue #386).
+    pub fn site_name_encoded(&self) -> String {
+        let name = self.site.as_ref().map(|s| s.name.as_str()).unwrap_or("");
+        urlencoding::encode(name).into_owned()
+    }
+
     /// The URL of one tab of the form (issue #386).
     ///
     /// Every tab is a real link, so the page works without JavaScript
@@ -406,8 +434,7 @@ impl<'a> SitesFormFieldsView<'a> {
     /// page itself needs — the edit page has to name the site it edits.
     pub fn tab_url(&self, tab: &str) -> String {
         if self.action == "update" {
-            let name = self.site.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-            return format!("/sites/edit?name={name}&tab={tab}");
+            return format!("/sites/edit?name={}&tab={tab}", self.site_name_encoded());
         }
         format!("/sites/new?tab={tab}")
     }

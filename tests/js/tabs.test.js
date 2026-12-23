@@ -8,8 +8,9 @@
 // exercises the file that is served to the operator, not a copy of
 // its logic.
 //
-// The DOM stub models the shape that matters for this feature: the tab
-// strip, the tab links, the panels and the inputs inside them.
+// The DOM stub models the shape that matters for this feature: the
+// form, the tab strip, the tab links, the panels and the hidden field
+// that carries the tab.
 //
 // Run with: node --test tests/js/
 
@@ -23,14 +24,32 @@ const vm = require('node:vm');
 
 const APP_JS = path.join(__dirname, '..', '..', 'assets', 'app.js');
 
+/// A minimal class list.
+function classList(classes) {
+  const set = new Set(classes);
+  return {
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    contains: (c) => set.has(c),
+    toggle: (c, force) => {
+      const on = force === undefined ? !set.has(c) : !!force;
+      if (on) set.add(c);
+      else set.delete(c);
+      return on;
+    },
+  };
+}
+
 /// Whether `el` answers to `selector`.
 ///
-/// The stub understands the shapes the feature uses: `[attribute]` and
-/// `tag[attribute=value]`.
+/// The stub understands the shapes the feature uses: `[attribute]`,
+/// `tag[attribute=value]` and a tag on its own.
 function matchesSelector(el, selector) {
   const m = /^(?:([a-z]+))?(?:\[([^\]=]+)(?:=([^\]]*))?\])?$/.exec(selector);
   if (!m) return false;
-  const [, tag, attr, value] = m;
+  const [, tag, attr, raw] = m;
+  // The attribute value may be quoted — `input[name="tab"]`.
+  const value = raw === undefined ? undefined : raw.replace(/^["']|["']$/g, '');
   if (tag && el.tagName !== tag) return false;
   if (attr) {
     const v = el.getAttribute(attr);
@@ -40,11 +59,13 @@ function matchesSelector(el, selector) {
   return true;
 }
 
-/// A minimal element: attributes, a tree of children and its listeners.
-function makeEl({ tag = 'div', attrs = {}, value = '', text = '' } = {}) {
+/// A minimal element: attributes, a class list, a tree of children and
+/// its listeners.
+function makeEl({ tag = 'div', attrs = {}, classes = [], value = '', text = '' } = {}) {
   const el = {
     tagName: tag,
     attrs: Object.assign({}, attrs),
+    classList: classList(classes),
     children: [],
     parent: null,
     value,
@@ -99,23 +120,34 @@ function makeEl({ tag = 'div', attrs = {}, value = '', text = '' } = {}) {
   return el;
 }
 
-/// The markup the template renders: a strip of tab links and one panel
-/// per tab, the last one carrying an input.
+/// The classes a tab link wears — the same sets the templates render.
+const ACTIVE_CLASSES = ['border-accent-500', 'text-accent-600', 'dark:text-accent-400'];
+const INACTIVE_CLASSES = ['border-transparent', 'text-slate-500', 'dark:text-slate-400'];
+const HOVER_CLASSES = ['hover:text-slate-700', 'dark:hover:text-slate-200'];
+
+/// The markup the template renders: a form with the tab strip, the tab
+/// links, one panel per tab and the hidden field that carries the tab.
 function page(ids) {
+  const form = makeEl({ tag: 'form' });
+
   const strip = makeEl({ attrs: { 'data-tab-strip': '' } });
   const nav = makeEl({ tag: 'nav' });
   nav.parent = strip;
   strip.children.push(nav);
 
-  const links = ids.map((id) => {
+  const links = ids.map((id, index) => {
+    const active = index === 0;
     const link = makeEl({
       tag: 'a',
       attrs: {
         'data-tab-link': id,
         href: `/form?tab=${id}`,
-        'aria-selected': 'false',
-        tabindex: '-1',
+        'aria-selected': active ? 'true' : 'false',
+        tabindex: active ? '0' : '-1',
       },
+      classes: active
+        ? ACTIVE_CLASSES.slice()
+        : INACTIVE_CLASSES.concat(HOVER_CLASSES),
     });
     link.parent = nav;
     nav.children.push(link);
@@ -137,24 +169,38 @@ function page(ids) {
   input.parent = panels[0];
   panels[0].children.push(input);
 
-  return { strip, nav, links, panels, input };
+  // The hidden field the form posts the tab in.
+  const tabField = makeEl({
+    tag: 'input',
+    attrs: { name: 'tab', type: 'hidden' },
+    value: ids[0],
+  });
+
+  for (const child of [strip, ...panels, tabField]) {
+    child.parent = form;
+    form.children.push(child);
+  }
+
+  return { form, strip, nav, links, panels, input, tabField };
 }
 
 /// Load `assets/app.js` with a stubbed DOM.
 function loadApp(ids, { withStrip = true } = {}) {
   const ui = page(ids);
-  const history = { calls: [] };
+  const history = { calls: [], replaced: [] };
+  const listeners = {};
 
   const document = {
     readyState: 'complete',
-    addEventListener() {},
+    addEventListener(type, fn) {
+      (listeners[type] = listeners[type] || []).push(fn);
+    },
     querySelector(sel) {
       if (sel === '[data-tab-strip]') return withStrip ? ui.strip : null;
       return null;
     },
     querySelectorAll(sel) {
       if (sel === '[data-tab-strip]') return withStrip ? [ui.strip] : [];
-      if (sel === '[data-tab-panel]') return ui.panels;
       return [];
     },
     getElementById() {
@@ -181,10 +227,17 @@ function loadApp(ids, { withStrip = true } = {}) {
       setTimeout,
       clearTimeout,
       innerWidth: 1024,
+      location: { search: '?tab=' + ids[0], pathname: '/form' },
       history: {
         pushState(state, title, url) {
           history.calls.push({ state, title, url });
         },
+        replaceState(state, title, url) {
+          history.replaced.push({ state, title, url });
+        },
+      },
+      addEventListener(type, fn) {
+        (listeners[type] = listeners[type] || []).push(fn);
       },
       localStorage: {
         getItem: () => null,
@@ -196,7 +249,7 @@ function loadApp(ids, { withStrip = true } = {}) {
   vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync(APP_JS, 'utf8'), sandbox);
 
-  return { ...ui, history };
+  return { ...ui, history, listeners, window: sandbox.window };
 }
 
 /// Click a tab link.
@@ -231,6 +284,11 @@ function visible(panel) {
   return !panel.hasAttribute('hidden');
 }
 
+/// Whether the tab link wears the selected tab's classes.
+function isHighlighted(link) {
+  return ACTIVE_CLASSES.every((c) => link.classList.contains(c));
+}
+
 const IDS = ['basic', 'limiter', 'cdn'];
 
 test('a click opens the tab it names', () => {
@@ -251,6 +309,29 @@ test('a click opens the tab it names', () => {
     'false',
     'the other tabs are not'
   );
+});
+
+test('the selected tab keeps its accent underline', () => {
+  const app = loadApp(IDS);
+
+  assert.equal(isHighlighted(app.links[0]), true, 'the first tab is highlighted');
+
+  click(app, app.links[1]);
+
+  assert.equal(
+    isHighlighted(app.links[1]),
+    true,
+    'the clicked tab takes the accent underline'
+  );
+  assert.equal(
+    isHighlighted(app.links[0]),
+    false,
+    'the tab that lost its panel loses its underline'
+  );
+  // An unselected tab changes its colour on hover; the selected one
+  // does not.
+  assert.equal(app.links[1].classList.contains('hover:text-slate-700'), false);
+  assert.equal(app.links[0].classList.contains('hover:text-slate-700'), true);
 });
 
 test('a click does not navigate — the page stays put', () => {
@@ -277,11 +358,21 @@ test('the address bar follows the tab', () => {
   assert.equal(app.history.calls[1].url, '/form?tab=basic');
 });
 
+test('the form posts the tab it is on', () => {
+  const app = loadApp(IDS);
+
+  assert.equal(app.tabField.value, 'basic', 'the form starts on the first tab');
+
+  click(app, app.links[1]);
+  assert.equal(app.tabField.value, 'limiter', 'the hidden field follows the tab');
+});
+
 test('the tab order follows the arrow keys', () => {
   const app = loadApp(IDS);
 
   press(app, app.links[0], 'ArrowRight');
   assert.equal(visible(app.panels[1]), true, 'the next tab is opened');
+  assert.equal(app.tabField.value, 'limiter', 'the hidden field follows the tab');
 
   press(app, app.links[1], 'ArrowLeft');
   assert.equal(visible(app.panels[0]), true, 'the previous tab is opened');
@@ -289,6 +380,16 @@ test('the tab order follows the arrow keys', () => {
   // The arrow key wraps around.
   press(app, app.links[0], 'ArrowLeft');
   assert.equal(visible(app.panels[2]), true, 'the last tab is opened');
+});
+
+test('an arrow key refines the history entry instead of adding one', () => {
+  const app = loadApp(IDS);
+
+  press(app, app.links[0], 'ArrowRight');
+
+  assert.equal(app.history.calls.length, 0, 'no new entry for a key press');
+  assert.equal(app.history.replaced.length, 1, 'the entry is replaced');
+  assert.equal(app.history.replaced[0].url, '/form?tab=limiter');
 });
 
 test('Home and End jump to the first and the last tab', () => {
@@ -327,6 +428,19 @@ test('only the open tab is in the tab order', () => {
   assert.equal(app.links[1].getAttribute('tabindex'), '0');
   assert.equal(app.links[0].getAttribute('tabindex'), '-1');
   assert.equal(app.links[2].getAttribute('tabindex'), '-1');
+});
+
+test('the back button follows the URL', () => {
+  const app = loadApp(IDS);
+
+  // The browser moved back to the first tab.
+  app.window.location.search = '?tab=basic';
+  const handlers = app.listeners.popstate || [];
+  assert.ok(handlers.length > 0, 'the script listens for popstate');
+  for (const h of handlers) h({});
+
+  assert.equal(visible(app.panels[0]), true, 'the panel of the URL is open');
+  assert.equal(isHighlighted(app.links[0]), true, 'and it is highlighted');
 });
 
 test('a page without a tab strip breaks nothing', () => {

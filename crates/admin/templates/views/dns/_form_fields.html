@@ -13,6 +13,13 @@
    panel, so the operator sees the button on every tab.
 #}
 
+{# The tab travels with the submission in a hidden field: the script
+   keeps it in sync with the open panel, so a failed submission comes
+   back to the panel the operator was on.  The field rides in the body,
+   which the server reads before the query string, so it wins over the
+   tab the form's action was rendered with. #}
+<input type="hidden" name="tab" value="{{ active_tab }}">
+
 {# ── The tab strip ──────────────────────────────────────────────────────────── #}
 <div data-tab-strip class="mb-6 border-b border-slate-200 dark:border-slate-700">
   <nav role="tablist" aria-labelledby="dns-form-title" class="flex gap-6 -mb-px overflow-x-auto">
@@ -227,7 +234,6 @@
     </div>
   </div>
 
-  <div id="test-result" data-test-target></div>
 </section>
 
 {# ── The error summary: outside every panel, so it is on every tab ────────── #}
@@ -241,6 +247,11 @@
   </div>
 </div>
 {% endif %}
+
+{# The test result lives outside every panel: the "test connection" button
+   sits in the action bar, which is on every tab, so its verdict has to
+   be too. #}
+<div id="test-result" data-test-target class="mt-6"></div>
 
 {# ── The action bar: outside every panel, sticky to the bottom of the view ── #}
 {# The DNS form has no card around it, so the bar carries the page's own
