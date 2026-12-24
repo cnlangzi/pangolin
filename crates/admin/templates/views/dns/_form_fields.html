@@ -1,10 +1,9 @@
 {# views/dns/_form_fields.html — DNS provider form internal fields. #}
 {# Stateless fragment: included by pages/dns/new.html and pages/dns/edit.html. #}
-{# Requires parent context fields: provider, action, is_edit, error, #}
-{#   active_nav, cf_token_set, aliyun_ak_secret_set, tencent_secret_key_set, #}
-{#   lang #}
-{# plus helper methods: name_value, is_kind, enabled_checked, aliyun_ak_id_value, #}
-{#   aliyun_region_value, tencent_secret_id_value #}
+{# Requires parent context fields: provider, is_edit, error, cf_token_set, #}
+{#   aliyun_ak_secret_set, tencent_secret_key_set, lang #}
+{# plus helper methods: name_value, kind_value, is_kind, enabled_checked, #}
+{#   aliyun_ak_id_value, aliyun_region_value, tencent_secret_id_value #}
 {# The "kind" is selected from one of cloudflare / aliyun / tencent. #}
 {#
    The DNS form has **no tabs** (issue #396): the provider's identity and
@@ -35,19 +34,22 @@
 </div>
 
 {# ── The error summary: right below the header ────────────────────────────── #}
-{% if let Some(e) = error %}
-<div data-tab-error role="alert" class="flex items-start gap-3 p-3.5 mb-6 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-500/30 rounded-lg">
-  <svg class="w-5 h-5 flex-shrink-0 text-red-500 dark:text-red-400 mt-0.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-    <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/>
-  </svg>
-  <div class="flex-1 min-w-0">
-    <p class="text-sm font-medium text-red-800 dark:text-red-200">{{ e }}</p>
-  </div>
-</div>
-{% endif %}
+{# The markup lives in components/_error_summary.html — one component for
+   every form page (issue #396). #}
+{% include "components/_error_summary.html" %}
+
+{# The verdict of the "test connection" button sits directly under the
+   header, which carries the button: the answer lands where the
+   operator is looking, not below the fold at the bottom of the form.
+
+   The container generates no box of its own (`display: contents`), so
+   the header's margin and the body's meet — the page reads the same
+   whether the verdict is there or not, and the verdict itself is
+   separated from both when it appears. #}
+<div id="test-result" data-test-target class="contents"></div>
 
 {# ── The form body: the provider's identity and its credentials ──────────── #}
-<div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 space-y-6">
+<div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 mt-6 space-y-6">
 
   {# The identity: the name and the switch. #}
   <div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-6 items-start">
@@ -78,10 +80,12 @@
 
     {# The hidden kind of an existing provider (issue #396).
        The radio that carries the kind is `disabled` on the edit page —
-       the kind cannot be changed after the row exists — and a disabled
-       control is never submitted. The server reads the kind out of the
-       body, so without this field the save failed with "unknown dns
-       provider kind".
+       **this form** cannot change the kind — and a disabled control is
+       never submitted. The server reads the kind out of the body, so
+       without this field the save failed with "unknown dns provider
+       kind". The server takes the kind from the body as it does for
+       the dashboard's full-replace write (docs/apis/dash.md), so the
+       field carries the stored kind.
 
        The field sits **outside** the kind group and outside every
        `[data-kind-panel]`: `syncKindPanels()` disables every input it
@@ -251,7 +255,3 @@
   </div>
 </div>
 
-{# The verdict of the "test connection" button lives outside the form
-   body: the button is in the form header, so its answer belongs where
-   the operator reads the header. #}
-<div id="test-result" data-test-target class="mt-6"></div>
