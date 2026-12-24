@@ -11,7 +11,7 @@ sudo dnf install pangolin-ngx     # RHEL / Rocky / Alma
 
 不想用包管理器的话，还有两条路：[一键安装脚本](./getting-started.md#一键安装)（`curl … | sudo sh`，macOS 的唯一路径）和[手动装归档](./getting-started.md#手动安装)。三条路装出来的东西是一样的，区别只在谁替你管理升级。
 
-另外还有[容器镜像](./getting-started.md#用容器镜像安装) —— 另一种分发形态，跑的是和这个包一模一样的二进制和配置：`ghcr.io/cnlangzi/pangolin-ngx`（网关）、`ghcr.io/cnlangzi/pangolin-tun`（隧道节点），`docker pull ghcr.io/cnlangzi/pangolin-ngx:v0.3.0`。
+另外还有[容器镜像](./getting-started.md#用容器镜像安装) —— 另一种分发形态，跑的是和这个包一模一样的二进制和配置：`ghcr.io/kynocdn/pangolin-ngx`（网关）、`ghcr.io/kynocdn/pangolin-tun`（隧道节点），`docker pull ghcr.io/kynocdn/pangolin-ngx:v0.3.0`。
 
 ## 装之前
 
@@ -41,14 +41,14 @@ glibc 比下限低的机器上，`apt` / `dnf` 会直接拒绝安装并说明版
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.gpg \
+curl -fsSL https://kynocdn.github.io/pangolin/pangolin-archive-keyring.gpg \
   | sudo tee /etc/apt/keyrings/pangolin-archive-keyring.gpg > /dev/null
 ```
 
 ### 2. 加源
 
 ```bash
-echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://cnlangzi.github.io/pangolin stable main" \
+echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://kynocdn.github.io/pangolin stable main" \
   | sudo tee /etc/apt/sources.list.d/pangolin.list
 ```
 
@@ -81,11 +81,11 @@ sudo apt install pangolin-tun
 sudo tee /etc/yum.repos.d/pangolin.repo > /dev/null <<'EOF'
 [pangolin]
 name=Pangolin
-baseurl=https://cnlangzi.github.io/pangolin/rpm/
+baseurl=https://kynocdn.github.io/pangolin/rpm/
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
-gpgkey=https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.asc
+gpgkey=https://kynocdn.github.io/pangolin/pangolin-archive-keyring.asc
 EOF
 ```
 
@@ -177,6 +177,15 @@ uid                      Pangolin Archive Key <noreply@github.com>
 
 ## 升级
 
+> **源地址变了。** 本仓库 2026 年 12 月从 `cnlangzi` 迁到了 `kynocdn`，旧的源地址
+> `https://cnlangzi.github.io/pangolin` 已经不再提供这个包仓库。升级前先把源地址改成
+> `https://kynocdn.github.io/pangolin`：
+>
+> - Debian / Ubuntu：编辑 `/etc/apt/sources.list.d/pangolin.list`
+> - RHEL / Rocky / Alma：编辑 `/etc/yum.repos.d/pangolin.repo`
+>
+> 不改的话，`apt update` 会报 404，`dnf upgrade` 会找不到包。
+
 ```bash
 sudo apt update && sudo apt upgrade        # Debian / Ubuntu
 sudo dnf upgrade                           # RHEL / Rocky / Alma
@@ -257,7 +266,7 @@ sudo rm -rf /usr/local/pangolin
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.gpg \
+curl -fsSL https://kynocdn.github.io/pangolin/pangolin-archive-keyring.gpg \
   | sudo tee /etc/apt/keyrings/pangolin-archive-keyring.gpg > /dev/null
 sudo apt update
 ```

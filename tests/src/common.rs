@@ -20,6 +20,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+/// The owner the repository lives under.
+///
+/// The registry namespace, the Pages host and the download addresses
+/// all follow it, so it lives here: a move changes one constant, not
+/// one per module that mentions an owner.
+pub const OWNER: &str = "kynocdn";
+
 /// The repository root — the parent of the `tests/` crate.
 pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -39,7 +39,7 @@
 # the machine. The tun creates the directory if it does not exist.
 #
 # The full field reference is
-# https://github.com/cnlangzi/pangolin/blob/main/docs/configuration.md
+# https://github.com/kynocdn/pangolin/blob/main/docs/configuration.md
 
 gateways:
   - server: 127.0.0.1:9001
