@@ -232,10 +232,20 @@ once more to reach the second group of fields.
 ```
 
 The filter row sticks at **104 pixels** — the 60-pixel application bar
-plus the 44-pixel form header. On a narrow viewport the tab strip
-wraps, the header grows past 44 pixels, and the filter row overlaps
-its bottom edge; the row stays visible and usable, and the offset is
-the documented trade-off.
+plus the 44-pixel form header. The offset is a second hardcoded
+constant, and it assumes the header is exactly 44 pixels tall: on a
+narrow viewport the tab strip wraps, the header grows with it, and the
+header (opaque, `z-40`) paints over the **top** of the filter row
+(`z-30`). The row's controls are then half covered until the operator
+scrolls the page past the header.
+
+That is the trade-off the layout makes: the strip wraps (the tabs stay
+reachable) and the header grows (the buttons stay reachable), and the
+filter row is what pays. Deriving the offset from the header's
+measured height instead of a second constant would remove it — the
+header's height is known to the browser, and a small script could
+publish it as a custom property. Until then the offset has to move
+with the header.
 
 ### The site form's rate-limit groups
 
