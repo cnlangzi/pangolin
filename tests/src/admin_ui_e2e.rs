@@ -5685,6 +5685,50 @@ async fn admin_ui_access_and_bot_log_pages_render_chinese() {
         !body.contains("Waiting for events"),
         "the English empty state must be gone: {body}"
     );
+    // The sub-nav of the access log links the three views.
+    assert!(
+        body.contains(">历史</a>") && body.contains(">统计</a>"),
+        "the Chinese sub-nav labels must be rendered: {body}"
+    );
+
+    // ── the access-log history ──
+    let body = page_body(&client, "/logs/access/history").await;
+    for (needle, what) in [
+        ("访问日志 —— 历史", "the page title"),
+        ("可用日期", "the date sidebar"),
+        ("暂无匹配记录", "the empty result"),
+        ("数据来自", "the footnote"),
+    ] {
+        assert!(
+            body.contains(needle),
+            "the Chinese {what} must be rendered: {body}"
+        );
+    }
+    assert!(
+        !body.contains("Available dates"),
+        "the English date sidebar must be gone: {body}"
+    );
+
+    // ── the access-log stats ──
+    let body = page_body(&client, "/logs/access/stats").await;
+    for (needle, what) in [
+        ("访问日志 —— 统计", "the page title"),
+        ("请求总数", "the total-requests card"),
+        ("独立主机数", "the distinct-hosts card"),
+        ("独立访客数", "the distinct-visitors card"),
+        ("按主机", "the by-host table"),
+        ("按路径", "the by-path table"),
+        ("计数来自", "the footnote"),
+    ] {
+        assert!(
+            body.contains(needle),
+            "the Chinese {what} must be rendered: {body}"
+        );
+    }
+    assert!(
+        !body.contains("Distinct hosts"),
+        "the English card title must be gone: {body}"
+    );
 
     // ── the bot log ──
     let body = page_body(&client, "/logs/bots").await;

@@ -40,10 +40,8 @@ use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::events::AccessLogEntry;
-use crate::index::site_of_host;
 use crate::jsonl::JsonlWriter;
 use crate::referer::RefererHit;
-use crate::types::Site;
 
 /// JSONL row for a single external-referral navigation.
 ///
@@ -312,47 +310,12 @@ pub fn file_path_for(dir: &Path, today: NaiveDate) -> PathBuf {
 
 /// Scope a query to one site's configured domains.
 ///
-/// The scope carries a *restricted* copy of the router's domain
-/// index: only the selected site's own domain literals (exact FQDNs
-/// and wildcard literals), each pointing at that site. A row belongs
-/// to the site when its host resolves through that map — the same
-/// [`site_of_host`] rule the router uses, so the request-time
-/// decision and the query-time grouping can never drift.
-///
-/// The map is small (one entry per domain of one site) and the
-/// `Arc<Site>` clones are cheap, which is what makes it safe to hand
-/// across the `spawn_blocking` boundary.
-#[derive(Clone, Debug, Default)]
-pub struct RefererSiteFilter {
-    /// The site's name. Kept for display and for the admin URL.
-    pub site: String,
-    /// Domain index restricted to the site's own domains.
-    pub domains: HashMap<String, Arc<Site>>,
-}
-
-impl RefererSiteFilter {
-    /// Build the scope for `site` out of the router's domain index.
-    ///
-    /// A site with no configured domain yields an empty scope, which
-    /// matches no row — the honest answer for "this site has no
-    /// domains, so it received no traffic".
-    pub fn from_index(site: &str, domain: &HashMap<String, Arc<Site>>) -> Self {
-        let domains = domain
-            .iter()
-            .filter(|(_, s)| s.name == site)
-            .map(|(d, s)| (d.clone(), s.clone()))
-            .collect();
-        Self {
-            site: site.to_string(),
-            domains,
-        }
-    }
-
-    /// Does `host` belong to this site?
-    pub fn matches(&self, host: &str) -> bool {
-        site_of_host(&self.domains, host).is_some()
-    }
-}
+/// The type is an **alias** of [`crate::site_scope::SiteScope`] — the
+/// shared scope the access log's history reader uses as well. One
+/// implementation, one resolution rule: the referer reader and the
+/// access reader resolve a host the same way, so they cannot drift
+/// apart.
+pub type RefererSiteFilter = crate::site_scope::SiteScope;
 
 /// A single filtered, paginated query against one day's JSONL file.
 ///

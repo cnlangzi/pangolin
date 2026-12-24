@@ -215,6 +215,7 @@ const ALLOWED_ENGLISH_TEXT: &[&str] = &[
     "dns_providers.config",
     "domains.dns_provider",
     "log.access_log_capacity",
+    "log.access_log_dir",
     "log.access_log_recent",
     "log.bot.capacity",
     "log.bot.dir",
@@ -234,6 +235,8 @@ const ALLOWED_ENGLISH_TEXT: &[&str] = &[
     "X-Client-IP",
     "X-Client-Region",
     // The files and the binary the log pages name.
+    "access-.jsonl",
+    "access-YYYY-MM-DD.jsonl",
     "bot-.jsonl",
     "bot-YYYY-MM-DD.jsonl",
     "ngx.yml",

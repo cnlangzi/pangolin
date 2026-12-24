@@ -1098,3 +1098,159 @@ async fn access_log_jsonl_appends_to_an_existing_file() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+// ─────────────────────────────────────────────────────────────────
+// The per-day JSONL archive, read back by the admin UI (issue #403)
+// ─────────────────────────────────────────────────────────────────
+
+/// The two history pages show the rows of the day the gateway
+/// recorded.
+///
+/// The page reads the file the writer wrote — not the in-memory ring
+/// buffer — so this is the end-to-end proof that the wire format the
+/// writer produces is the format the reader understands.
+#[tokio::test]
+async fn access_admin_pages_render_the_rows_of_the_day() {
+    let backend = MockHttpBackend::start().await;
+    let backend_addr = backend.addr().to_string();
+    let ngx = NgxProcess::start({
+        let backend_addr = backend_addr.clone();
+        move |db_path| {
+            init_pangolin_db(db_path);
+            let conn = Connection::open(db_path).expect("open db");
+            seed_site(&conn, "history-site", &format!("http://{backend_addr}"));
+            seed_domain(&conn, "history.test", "history-site");
+        }
+    })
+    .await;
+
+    let (status, _) = raw_request(
+        &format!("127.0.0.1:{}", ngx.http_port),
+        "history.test",
+        "GET",
+        "/persisted-row",
+        b"",
+    )
+    .await;
+    assert_eq!(status, 200, "the proxied request must succeed");
+
+    // The row has to be on disk before the page can show it.
+    let row = wait_for_access_row(&ngx, "/persisted-row").await;
+    assert_eq!(row["host"], "history.test");
+
+    let client = crate::admin_harness::AdminClient::new(&ngx);
+    client.login("admin", "admin").await.expect("login");
+
+    let resp = client
+        .get("/logs/access/history")
+        .await
+        .expect("GET /logs/access/history");
+    assert_eq!(resp.status().as_u16(), 200, "the history page must render");
+    let body = resp.text().await.expect("body");
+    assert!(
+        body.contains("/persisted-row"),
+        "the history page must show the row of the day: {body}"
+    );
+    assert!(
+        body.contains("history.test"),
+        "the history page must show the host: {body}"
+    );
+
+    let resp = client
+        .get("/logs/access/stats")
+        .await
+        .expect("GET /logs/access/stats");
+    assert_eq!(resp.status().as_u16(), 200, "the stats page must render");
+    let body = resp.text().await.expect("body");
+    assert!(
+        body.contains("history.test"),
+        "the stats page must roll the host up: {body}"
+    );
+}
+
+/// The two history pages are admin-only: an anonymous request is
+/// redirected to `/login`, like every other admin page.
+#[tokio::test]
+async fn access_admin_pages_require_auth() {
+    let backend = MockHttpBackend::start().await;
+    let backend_addr = backend.addr().to_string();
+    let ngx = NgxProcess::start({
+        let backend_addr = backend_addr.clone();
+        move |db_path| {
+            init_pangolin_db(db_path);
+            let conn = Connection::open(db_path).expect("open db");
+            seed_site(&conn, "history-site", &format!("http://{backend_addr}"));
+            seed_domain(&conn, "history.test", "history-site");
+        }
+    })
+    .await;
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("reqwest client");
+
+    for path in ["/logs/access/history", "/logs/access/stats"] {
+        let resp = client
+            .get(format!("http://127.0.0.1:{}{}", ngx.admin_port, path))
+            .send()
+            .await
+            .expect("GET admin page");
+        assert_eq!(
+            resp.status().as_u16(),
+            302,
+            "an unauthenticated {path} must redirect to /login"
+        );
+        let location = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            location.starts_with("/login"),
+            "{path} must redirect to /login, got {location:?}"
+        );
+    }
+}
+
+/// The three access pages are linked by the sub-nav: the live page
+/// links the two new ones, and each page marks its own tab.
+#[tokio::test]
+async fn access_pages_are_linked_by_the_subnav() {
+    let backend = MockHttpBackend::start().await;
+    let backend_addr = backend.addr().to_string();
+    let ngx = NgxProcess::start({
+        let backend_addr = backend_addr.clone();
+        move |db_path| {
+            init_pangolin_db(db_path);
+            let conn = Connection::open(db_path).expect("open db");
+            seed_site(&conn, "history-site", &format!("http://{backend_addr}"));
+            seed_domain(&conn, "history.test", "history-site");
+        }
+    })
+    .await;
+
+    let client = crate::admin_harness::AdminClient::new(&ngx);
+    client.login("admin", "admin").await.expect("login");
+
+    let resp = client.get("/logs").await.expect("GET /logs");
+    let body = resp.text().await.expect("body");
+    assert!(
+        body.contains("/logs/access/history"),
+        "the live page must link the history page: {body}"
+    );
+    assert!(
+        body.contains("/logs/access/stats"),
+        "the live page must link the stats page: {body}"
+    );
+
+    for path in ["/logs/access/history", "/logs/access/stats"] {
+        let resp = client.get(path).await.expect("GET admin page");
+        let body = resp.text().await.expect("body");
+        assert!(
+            body.contains("/logs/access/history") && body.contains("/logs/access/stats"),
+            "{path} must link both siblings: {body}"
+        );
+    }
+}

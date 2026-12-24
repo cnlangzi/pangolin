@@ -48,6 +48,7 @@ pub mod referer;
 pub mod referer_log;
 pub mod referer_stats;
 pub mod reputation;
+pub mod site_scope;
 pub mod static_asset;
 pub mod supervisor;
 // The bounded top-N collector the two stats modules share. Private:
@@ -60,7 +61,11 @@ pub mod tunnel_session;
 pub mod types;
 pub mod warnings;
 
-pub use access_log::{AccessLogWriter, MAX_ACCESS_LOG_QUEUE};
+pub use access_log::{
+    AccessLogWriter, MAX_ACCESS_LOG_QUEUE, MAX_STATS_CLIENT_IPS, MAX_STATS_CLIENT_IPS_PER_HOST,
+    MAX_STATS_CLIENT_IPS_PER_PATH, MAX_STATS_DISTINCT_HOSTS, MAX_STATS_HOSTS,
+    MAX_STATS_PATHS_PER_HOST, MAX_STATS_PATHS_TOTAL,
+};
 pub use app::{
     App, CertManager, CertRetrier, DnsIndex, IssuancePlan, TunnelMessage, plan_issuance,
 };
@@ -115,6 +120,7 @@ pub use referer_log::{
 };
 pub use referer_stats::{RefererStats, RefererStatsRow, RefererStatsSummary};
 pub use reputation::{BadbotVerdict, build_library, library_config};
+pub use site_scope::SiteScope;
 pub use supervisor::{SupervisedTask, SupervisorConfig, WriterHealth, supervise};
 pub use traffic::{
     TrafficHub, TrafficKind, TrafficMethod, TrafficRoute, TrafficSample, TrafficSnapshot,

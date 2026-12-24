@@ -90,7 +90,7 @@ Every full page is:
 | **List** | `/sites`, `/domains`, `/dns`, `/tun`, `/certs` | a table (desktop) and a card list (mobile), a header with the "add" action |
 | **Form** | `/sites/new`, `/domains/new`, `/dns/new`, `/tun/new`, `/certs/new` | the form header, the error summary, the form body (§4) |
 | **Dashboard** | `/`, `/traffic`, `/ratelimit` | a grid of widgets, each polled or static |
-| **Log** | `/logs`, `/logs/bots`, `/logs/referers`, `/logs/tun` | live counters plus a table or a stream |
+| **Log** | `/logs`, `/logs/access/history`, `/logs/access/stats`, `/logs/bots`, `/logs/referers`, `/logs/tun` | live counters plus a table or a stream |
 
 This document describes the **form** pages in full. The other types
 follow the same skeleton; their widgets are described where the

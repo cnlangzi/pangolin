@@ -707,6 +707,7 @@ fn logs_template_renders_minimal_shell() {
     let tmpl = LogsTemplate {
         csrf_token: "csrf".into(),
         active_nav: "logs",
+        active_subnav: subnav::LIVE,
         lang: Lang::En,
         writer: WriterHealth {
             available: true,
@@ -735,6 +736,7 @@ fn logs_page_shows_the_jsonl_writer_status() {
     let tmpl = LogsTemplate {
         csrf_token: "csrf".into(),
         active_nav: "logs",
+        active_subnav: subnav::LIVE,
         lang: Lang::En,
         writer: WriterHealth {
             available: true,
@@ -759,6 +761,7 @@ fn logs_page_shows_a_stopped_jsonl_writer() {
     let tmpl = LogsTemplate {
         csrf_token: "csrf".into(),
         active_nav: "logs",
+        active_subnav: subnav::LIVE,
         lang: Lang::En,
         writer: WriterHealth {
             available: true,
@@ -3109,5 +3112,644 @@ async fn referers_poll_url_encodes_the_site_scope() {
     assert!(
         fragment.contains("news.example.org"),
         "the encoded site scope must resolve to the same site: {fragment}"
+    );
+}
+
+// ── The access log's history + stats pages (issue #403) ─────────────
+
+/// Build an `App` whose `log.access_log_dir` points at
+/// `access_dir`. The writer creates the directory lazily, so
+/// swapping the config field is enough for the history reader to see
+/// the seeded files.
+fn make_test_app_with_access_dir(access_dir: std::path::PathBuf) -> (TempDir, Arc<App>) {
+    let cfg = Config {
+        log: LogConfig {
+            access_log_dir: access_dir,
+            ..LogConfig::default()
+        },
+        ..Config::default()
+    };
+    make_test_app_with_config(cfg)
+}
+
+/// The day the access-page tests read.
+fn access_day() -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(2026, 10, 1).expect("a valid date")
+}
+
+/// Build an access-log row for the tests.
+fn access_entry(
+    host: &str,
+    path: &str,
+    status: u16,
+    ip: &str,
+    ts: chrono::DateTime<chrono::Utc>,
+) -> pangolin_core::AccessLogEntry {
+    pangolin_core::AccessLogEntry {
+        timestamp: ts,
+        method: "GET".into(),
+        path: path.into(),
+        host: host.into(),
+        status,
+        duration_ms: 12,
+        backend: "direct:127.0.0.1:8080".into(),
+        client_ip: ip.into(),
+        user_agent: Some("curl/8.0".into()),
+        referer: None,
+        cache_hit: None,
+    }
+}
+
+/// Write the rows into the day's JSONL file.
+fn seed_access_file(
+    access_dir: &std::path::Path,
+    date: chrono::NaiveDate,
+    entries: &[pangolin_core::AccessLogEntry],
+) {
+    std::fs::create_dir_all(access_dir).unwrap();
+    let path = pangolin_core::access_log::file_path_for(access_dir, date);
+    let mut body = String::new();
+    for e in entries {
+        body.push_str(&serde_json::to_string(e).unwrap());
+        body.push('\n');
+    }
+    std::fs::write(&path, body).unwrap();
+}
+
+/// The history page lists the rows of the selected day.
+#[tokio::test]
+async fn access_history_page_renders_the_rows_of_the_day() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[
+            access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts),
+            access_entry("b.example.com", "/beta", 404, "2.2.2.2", ts),
+        ],
+    );
+
+    let resp = render_access_history(&app, "csrf-token", b"", Lang::En)
+        .await
+        .expect("history render");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    let html = response_html(resp).await;
+    assert!(html.contains("/alpha"), "row missing: {html}");
+    assert!(html.contains("/beta"), "row missing: {html}");
+    assert!(html.contains("a.example.com"), "host missing: {html}");
+    assert!(
+        html.contains("2</span>"),
+        "the summary must count both rows: {html}"
+    );
+}
+
+/// Every filter narrows the rows the page shows.
+#[tokio::test]
+async fn access_history_page_filters_the_rows() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[
+            access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts),
+            access_entry("b.example.com", "/beta", 404, "2.2.2.2", ts),
+        ],
+    );
+
+    let resp = render_access_history(&app, "csrf-token", b"host=b.example.com", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(html.contains("/beta"), "the matching row must show: {html}");
+    assert!(
+        !html.contains("/alpha"),
+        "the unmatched row must not show: {html}"
+    );
+}
+
+/// A missing day file is an empty page, not an error banner.
+#[tokio::test]
+async fn access_history_page_without_a_file_shows_the_empty_state() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir);
+    let resp = render_access_history(&app, "csrf-token", b"", Lang::En)
+        .await
+        .expect("history render");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("No JSONL files yet"),
+        "the empty date sidebar must show: {html}"
+    );
+    assert!(
+        html.contains("No entries match the current filter"),
+        "the empty result must show: {html}"
+    );
+    assert!(
+        !html.contains("Query failed"),
+        "a missing file is not an error: {html}"
+    );
+}
+
+/// The site scope keeps the rows of another site out.
+#[tokio::test]
+async fn access_pages_scope_to_one_site() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    seed_site_with_domains(&app, "web", &["a.example.com", "*.a.example.com"]).await;
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[
+            access_entry("a.example.com", "/in", 200, "1.1.1.1", ts),
+            access_entry("x.a.example.com", "/wildcard", 200, "1.1.1.1", ts),
+            access_entry("b.example.com", "/out", 200, "1.1.1.1", ts),
+        ],
+    );
+
+    let resp = render_access_history(&app, "csrf-token", b"site=web", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("/wildcard"),
+        "the site's row must show: {html}"
+    );
+    assert!(
+        !html.contains("/out"),
+        "another site's row must not show: {html}"
+    );
+
+    // Without a scope every row shows.
+    let resp = render_access_history(&app, "csrf-token", b"", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(html.contains("/out"), "every site's row must show: {html}");
+}
+
+/// The pages are linked by the `Live | History | Stats` strip, and
+/// each page marks its own tab.
+#[tokio::test]
+async fn access_pages_carry_the_subnav() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir);
+
+    // The live page links to the two new pages.
+    let resp = render(&app, "csrf-token", Lang::En)
+        .await
+        .expect("live render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("/logs/access/history"),
+        "the live page must link the history page: {html}"
+    );
+    assert!(
+        html.contains("/logs/access/stats"),
+        "the live page must link the stats page: {html}"
+    );
+
+    // The history page marks its own tab.
+    let resp = render_access_history(&app, "csrf-token", b"", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("/logs/access/stats"),
+        "the history page must link the stats page: {html}"
+    );
+    assert!(
+        html.contains("border-accent-500"),
+        "the active tab must be marked: {html}"
+    );
+
+    // The stats page marks its own tab.
+    let resp = render_access_stats(&app, "csrf-token", b"", Lang::En)
+        .await
+        .expect("stats render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("/logs/access/history"),
+        "the stats page must link the history page: {html}"
+    );
+}
+
+/// The stats page rolls the day up per host and per path.
+#[tokio::test]
+async fn access_stats_page_rolls_up_the_day() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[
+            access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts),
+            access_entry("a.example.com", "/alpha", 404, "1.1.1.2", ts),
+            access_entry("b.example.com", "/beta", 500, "2.2.2.2", ts),
+        ],
+    );
+
+    let resp = render_access_stats(&app, "csrf-token", b"", Lang::En)
+        .await
+        .expect("stats render");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    let html = response_html(resp).await;
+    assert!(html.contains("a.example.com"), "host row missing: {html}");
+    assert!(html.contains("b.example.com"), "host row missing: {html}");
+    assert!(html.contains("/alpha"), "path row missing: {html}");
+    assert!(html.contains("/beta"), "path row missing: {html}");
+    // The status classes: /alpha was hit twice (200 + 404).
+    assert!(
+        html.contains(">1</td>") && html.contains(">2</td>"),
+        "the status-class counts must show: {html}"
+    );
+}
+
+/// A stats row opens the raw rows of that host and path.
+#[tokio::test]
+async fn access_stats_page_links_to_the_raw_rows() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts)],
+    );
+
+    let resp = render_access_stats(&app, "csrf-token", b"", Lang::En)
+        .await
+        .expect("stats render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("exact=1"),
+        "the drill-down must ask for an exact match: {html}"
+    );
+    assert!(
+        html.contains("/logs/access/history?date="),
+        "the drill-down must open the history page: {html}"
+    );
+}
+
+/// The two pages cross-link with every filter preserved.
+#[tokio::test]
+async fn access_pages_cross_link_with_the_filters_intact() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts)],
+    );
+
+    let resp = render_access_history(&app, "csrf-token", b"site=web&host=a.example.com", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("/logs/access/stats?date="),
+        "the history page must link the stats page: {html}"
+    );
+    assert!(
+        html.contains("site=web"),
+        "the site scope must survive the cross-link: {html}"
+    );
+    assert!(
+        html.contains("host=a.example.com"),
+        "the host filter must survive the cross-link: {html}"
+    );
+}
+
+/// The date sidebar lists the days that have a file and keeps the
+/// filters.
+#[tokio::test]
+async fn access_date_sidebar_lists_the_days_with_the_filters() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    let older = access_day() - chrono::Duration::days(1);
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts)],
+    );
+    seed_access_file(
+        &access_dir,
+        older,
+        &[access_entry("a.example.com", "/beta", 200, "1.1.1.1", ts)],
+    );
+
+    let resp = render_access_history(&app, "csrf-token", b"host=a.example.com", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("2026-09-30"),
+        "the older day must show: {html}"
+    );
+    assert!(
+        html.contains("2026-10-01"),
+        "the newer day must show: {html}"
+    );
+    // The newest day comes first.
+    let newer_at = html.find("2026-10-01").expect("the newer day");
+    let older_at = html.find("2026-09-30").expect("the older day");
+    assert!(
+        newer_at < older_at,
+        "the newest day must come first: {html}"
+    );
+    // The filter survives the date click.
+    assert!(
+        html.contains("host=a.example.com"),
+        "the filter must survive the date click: {html}"
+    );
+}
+
+/// The parameter parser reads every filter of the access pages.
+#[test]
+fn parse_access_params_reads_every_filter() {
+    let p = parse_access_params(
+        b"date=2026-10-01&site=web&host=a.example.com&path=%2Falpha&status=404&method=GET&client_ip=1.1.1.1&user_agent=curl&page=3",
+    );
+    assert_eq!(p.filter.date, "2026-10-01");
+    assert_eq!(p.filter.site, "web");
+    assert_eq!(p.filter.host, "a.example.com");
+    assert_eq!(p.filter.path, "/alpha");
+    assert_eq!(p.filter.status, "404");
+    assert_eq!(p.filter.method, "GET");
+    assert_eq!(p.filter.client_ip, "1.1.1.1");
+    assert_eq!(p.filter.user_agent, "curl");
+    assert_eq!(p.page, 3);
+}
+
+/// `exact=1` is the private channel between the stats page and the
+/// history page; nothing else sets it.
+#[test]
+fn parse_access_params_reads_the_exact_marker() {
+    assert!(parse_access_params(b"exact=1").exact);
+    assert!(parse_access_params(b"exact=true").exact);
+    for value in ["0", "false", "yes", "on", ""] {
+        let raw = format!("exact={value}");
+        assert!(
+            !parse_access_params(raw.as_bytes()).exact,
+            "exact={value} must not switch the exact match on"
+        );
+    }
+}
+
+/// An oversized page number is clamped.
+#[test]
+fn parse_access_params_clamps_an_oversized_page() {
+    let p = parse_access_params(b"page=99999999");
+    assert_eq!(p.page, ACCESS_HISTORY_MAX_PAGE);
+    let p = parse_access_params(b"page=0");
+    assert_eq!(p.page, 1);
+}
+
+/// A status that is not a number matches no row — the page must not
+/// 400, and it must not silently widen the view to the whole day.
+#[tokio::test]
+async fn access_history_page_shows_no_results_for_an_invalid_status() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts)],
+    );
+
+    let resp = render_access_history(&app, "csrf-token", b"status=2xx", Lang::En)
+        .await
+        .expect("history render");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("No entries match the current filter"),
+        "an invalid status must match no row: {html}"
+    );
+    assert!(
+        !html.contains("/alpha"),
+        "an invalid status must not widen the view: {html}"
+    );
+    assert!(
+        !html.contains("Query failed"),
+        "an invalid status is not an error: {html}"
+    );
+}
+
+/// A GET form encodes a space as `+`. The parser must decode it as a
+/// space, or a user agent like `curl/8.0 (x86_64)` never matches a
+/// row — the filter would silently find nothing.
+#[test]
+fn access_filters_decode_a_plus_as_a_space() {
+    let params = parse_access_params(b"user_agent=curl%2F8.0+%28x86_64%29");
+    assert_eq!(
+        params.filter.user_agent, "curl/8.0 (x86_64)",
+        "the form's `+` is a space"
+    );
+
+    // A `+` the operator really meant stays a `+`: the browser sends
+    // it as `%2B`, and the percent-decoder keeps it.
+    let params = parse_access_params(b"path=%2Fa%2Bb");
+    assert_eq!(params.filter.path, "/a+b");
+}
+
+/// The stats page's drill-down keeps the filters that were active, so
+/// the rows it lists add up to the number the operator clicked.
+#[test]
+fn access_stats_drill_down_keeps_the_active_filters() {
+    let filter = AccessHistoryFilter {
+        date: "2026-10-01".into(),
+        site: "web".into(),
+        host: "a.example.com".into(),
+        path: String::new(),
+        status: "404".into(),
+        method: "POST".into(),
+        client_ip: "1.1.1.1".into(),
+        user_agent: "curl/8.0 (x86_64)".into(),
+        exact: false,
+    };
+    let url = access_entries_url(&filter, "b.example.com", "/alpha");
+    let query = url.split_once('?').map(|(_, q)| q).expect("a query string");
+
+    // The link must survive a round trip through the parser.
+    let parsed = parse_access_params(query.as_bytes());
+    assert_eq!(parsed.filter.date, "2026-10-01");
+    assert_eq!(parsed.filter.site, "web");
+    assert_eq!(
+        parsed.filter.host, "b.example.com",
+        "the row's own host wins"
+    );
+    assert_eq!(parsed.filter.path, "/alpha");
+    assert_eq!(parsed.filter.status, "404");
+    assert_eq!(parsed.filter.method, "POST");
+    assert_eq!(parsed.filter.client_ip, "1.1.1.1");
+    assert_eq!(parsed.filter.user_agent, "curl/8.0 (x86_64)");
+    assert!(
+        parsed.exact,
+        "the drill-down must match by equality, not by substring"
+    );
+
+    // The day-wide path rows have no host of their own, so they fall
+    // back to the page's host filter and stay in its scope.
+    let url = access_entries_url(&filter, "", "/alpha");
+    let query = url.split_once('?').map(|(_, q)| q).expect("a query string");
+    let parsed = parse_access_params(query.as_bytes());
+    assert_eq!(
+        parsed.filter.host, "a.example.com",
+        "the day-wide row must stay in the page's host scope"
+    );
+}
+
+/// The history page's link to the stats page keeps the exact-match
+/// flag: a page that matched by equality must not cross over to a
+/// wider substring rollup.
+#[tokio::test]
+async fn access_pages_cross_link_with_the_exact_match_intact() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts)],
+    );
+
+    let resp = render_access_history(&app, "csrf-token", b"path=%2Falpha&exact=1", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("/logs/access/stats?") && html.contains("exact=1"),
+        "the stats link must keep the exact match: {html}"
+    );
+}
+
+/// The filter form round-trips the exact-match flag: editing one
+/// field of a drill-down must not silently widen the others.
+#[tokio::test]
+async fn access_history_page_round_trips_the_exact_match() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts)],
+    );
+
+    let resp = render_access_history(&app, "csrf-token", b"host=a.example.com&exact=1", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("<input type=\"hidden\" name=\"exact\" value=\"1\">"),
+        "the form must carry the exact flag: {html}"
+    );
+
+    // Without it, the form is a plain substring search.
+    let resp = render_access_history(&app, "csrf-token", b"host=a.example.com", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(
+        !html.contains("<input type=\"hidden\" name=\"exact\" value=\"1\">"),
+        "a substring search must not claim to be exact: {html}"
+    );
+}
+
+/// The stats page lists a bounded number of paths under each host, so
+/// a scanned day cannot make the response megabytes large.
+#[tokio::test]
+async fn access_stats_page_caps_the_paths_it_lists_under_a_host() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    let paths: Vec<pangolin_core::AccessLogEntry> = (0..12)
+        .map(|i| {
+            access_entry(
+                "a.example.com",
+                &format!("/scan-{i:02}"),
+                404,
+                "1.1.1.1",
+                ts,
+            )
+        })
+        .collect();
+    seed_access_file(&access_dir, access_day(), &paths);
+
+    let resp = render_access_stats(&app, "csrf-token", b"", Lang::En)
+        .await
+        .expect("stats render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("and 2 more"),
+        "the page must say how many paths it left out: {html}"
+    );
+
+    // The host's own list is capped; the day-wide table below keeps
+    // every distinct path, because that table is the day's rollup.
+    let (host_section, path_section) = html.split_once("By path").expect("the by-path section");
+    assert!(
+        host_section.contains("/scan-00") && host_section.contains("/scan-09"),
+        "the top paths must still be listed: {host_section}"
+    );
+    assert!(
+        !host_section.contains("/scan-10"),
+        "the host's path list must be capped: {host_section}"
+    );
+    assert!(
+        path_section.contains("/scan-11"),
+        "the by-path table keeps the day's paths: {path_section}"
+    );
+}
+
+/// A site that is not in the index stays the visible selection: the
+/// scope is still on, and the operator must see which one they asked
+/// for instead of the browser falling back to "All sites".
+#[tokio::test]
+async fn access_pages_keep_an_unknown_site_selected() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts)],
+    );
+
+    let resp = render_access_history(&app, "csrf-token", b"site=ghost", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("<option value=\"ghost\" selected>ghost</option>"),
+        "the unknown site must stay selected: {html}"
+    );
+    assert!(
+        !html.contains("/alpha"),
+        "an unknown site owns no domain, so it matches no row: {html}"
     );
 }

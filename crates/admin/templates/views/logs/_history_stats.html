@@ -1,0 +1,194 @@
+{# Stats for one UTC access-log file.
+
+   One row per host: hit count, distinct visitor IPs, the paths it
+   served with their hits, the status-code families and the last time
+   it was seen. The path table below aggregates the paths across
+   every host. #}
+<div id="access-stats-panel">
+  {% if stats.has_error() %}
+    <div class="mb-4 px-4 py-3 rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 text-sm text-red-800 dark:text-red-200">
+      <strong class="font-semibold">{{ lang.t("logs.query_failed") }}</strong>
+      {% if let Some(detail) = stats.error_detail.as_deref() %}
+        {{ detail }}
+      {% else %}
+        {{ lang.t("logs.query_failed_internal") }}
+      {% endif %}
+    </div>
+  {% endif %}
+
+  {# ── Summary cards ────────────────────────────────────────────── #}
+  <div id="access-stats-summary" class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
+    <div class="card px-4 py-3">
+      <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("logs.total_hits") }}</p>
+      <p id="stats-total-hits" class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
+        {% if stats.has_error() %}—{% else %}{{ stats.total_hits }}{% endif %}
+      </p>
+    </div>
+    <div class="card px-4 py-3">
+      <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("logs.distinct_hosts") }}</p>
+      <p id="stats-distinct-hosts" class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
+        {% if stats.has_error() %}—{% else %}{{ stats.distinct_hosts }}{% endif %}
+      </p>
+      {% if stats.hosts_capped %}
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ lang.t("logs.hosts_capped") }}</p>
+      {% endif %}
+    </div>
+    <div class="card px-4 py-3">
+      <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("logs.distinct_visitors") }}</p>
+      <p id="stats-distinct-visitors" class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
+        {% if stats.has_error() %}—{% else %}{{ stats.distinct_client_ips }}{% endif %}
+      </p>
+      {% if stats.clients_capped %}
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ lang.t("logs.clients_capped") }}</p>
+      {% endif %}
+    </div>
+  </div>
+
+  {# ── By host ─────────────────────────────────────────────────── #}
+  <div class="card overflow-hidden mb-6">
+    <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+      <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("logs.by_host") }}</h2>
+      <p class="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+        <span class="font-mono">{{ filter.date }}</span>
+        {% if stats.file_bytes > 0 %}
+          · {{ stats.file_size_human() }}
+        {% endif %}
+        {% if stats.paths_capped %}
+          {{ lang.t("logs.paths_capped") }}
+        {% endif %}
+      </p>
+    </div>
+    <div class="overflow-x-auto scrollbar-thin">
+      <table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700">
+        <thead class="bg-slate-50 dark:bg-slate-800/50">
+          <tr>
+            <th scope="col" class="px-4 py-2 text-left text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider">{{ lang.t("common.host") }}</th>
+            <th scope="col" class="px-4 py-2 text-right text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-20">{{ lang.t("common.hits") }}</th>
+            <th scope="col" class="px-4 py-2 text-right text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-24">{{ lang.t("logs.visitors") }}</th>
+            <th scope="col" class="px-4 py-2 text-left text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider">{{ lang.t("logs.paths") }}</th>
+            <th scope="col" class="px-4 py-2 text-right text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-16">2xx</th>
+            <th scope="col" class="px-4 py-2 text-right text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-16">3xx</th>
+            <th scope="col" class="px-4 py-2 text-right text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-16">4xx</th>
+            <th scope="col" class="px-4 py-2 text-right text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-16">5xx</th>
+            <th scope="col" class="px-4 py-2 text-left text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-20">{{ lang.t("logs.last_status") }}</th>
+            <th scope="col" class="px-4 py-2 text-left text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-44">{{ lang.t("common.last_seen") }}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100 dark:divide-slate-700 text-sm">
+          {% if stats.has_error() %}
+            {# A failed read is not "this day had no traffic". The
+               banner above says what went wrong. #}
+            <tr>
+              <td colspan="10" class="px-4 py-6 text-center text-slate-500 dark:text-slate-400"></td>
+            </tr>
+          {% elif stats.hosts.is_empty() %}
+            <tr>
+              <td colspan="10" class="px-4 py-6 text-center text-slate-500 dark:text-slate-400">{{ lang.t("logs.no_hosts") }}</td>
+            </tr>
+          {% else %}
+            {% for h in stats.hosts %}
+            <tr class="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+              <td class="px-4 py-2 font-medium text-slate-900 dark:text-slate-100 break-all">{{ h.host }}</td>
+              <td class="px-4 py-2 text-right tabular-nums font-mono text-slate-700 dark:text-slate-200">{{ h.hits }}</td>
+              <td class="px-4 py-2 text-right tabular-nums text-slate-600 dark:text-slate-300">{{ h.distinct_client_ips }}</td>
+              <td class="px-4 py-2">
+                {% if h.paths.is_empty() %}
+                  <span class="text-slate-500 dark:text-slate-400">—</span>
+                {% else %}
+                  <ul class="space-y-0.5">
+                    {% for p in h.paths %}
+                    <li class="font-mono text-xs break-all text-slate-700 dark:text-slate-200">
+                      <a href="{{ p.entries_url }}" class="underline hover:text-accent-600" title="{{ p.path }}">{{ p.path }}</a>
+                      <span class="text-slate-500 dark:text-slate-400">({{ p.hits }})</span>
+                    </li>
+                    {% endfor %}
+                    {% if h.paths_hidden() > 0 %}
+                    <li class="text-xs text-slate-500 dark:text-slate-400">
+                      {{ lang.tf("logs.paths_more", [("n", h.paths_hidden())]) }}
+                    </li>
+                    {% endif %}
+                  </ul>
+                {% endif %}
+              </td>
+              <td class="px-4 py-2 text-right tabular-nums font-mono text-green-700 dark:text-green-400">{{ h.status_counts.s2xx }}</td>
+              <td class="px-4 py-2 text-right tabular-nums font-mono text-blue-700 dark:text-blue-400">{{ h.status_counts.s3xx }}</td>
+              <td class="px-4 py-2 text-right tabular-nums font-mono text-yellow-700 dark:text-yellow-300">{{ h.status_counts.s4xx }}</td>
+              <td class="px-4 py-2 text-right tabular-nums font-mono text-red-700 dark:text-red-400">{{ h.status_counts.s5xx }}</td>
+              <td class="px-4 py-2 tabular-nums font-mono text-slate-700 dark:text-slate-200">{{ h.last_status }}</td>
+              <td class="px-4 py-2 whitespace-nowrap text-slate-500 dark:text-slate-400 font-mono text-xs">{{ h.last_seen }}</td>
+            </tr>
+            {% endfor %}
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  {# ── By path ─────────────────────────────────────────────────── #}
+  <div class="card overflow-hidden">
+    <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+      <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("logs.by_path") }}</h2>
+      <p class="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+        {% if stats.has_error() %}
+          {# The banner carries the message. #}
+        {% elif stats.paths.is_empty() %}
+          {{ lang.t("logs.no_paths") }}
+        {% elif stats.paths.len() < stats.path_total %}
+          {{ lang.tf("logs.paths_showing", [("n", stats.paths.len()), ("total", stats.path_total)]) }}
+        {% else %}
+          {{ lang.tf("logs.paths_total", [("n", stats.path_total)]) }}
+        {% endif %}
+        {% if stats.paths_capped %}
+          {{ lang.t("logs.paths_capped") }}
+        {% endif %}
+        {% if stats.clients_capped %}
+          {{ lang.t("logs.clients_capped") }}
+        {% endif %}
+      </p>
+    </div>
+    <div class="overflow-x-auto scrollbar-thin">
+      <table class="min-w-full divide-y divide-slate-200 dark:divide-slate-700">
+        <thead class="bg-slate-50 dark:bg-slate-800/50">
+          <tr>
+            <th scope="col" class="px-4 py-2 text-left text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider">{{ lang.t("common.path") }}</th>
+            <th scope="col" class="px-4 py-2 text-right text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-20">{{ lang.t("common.hits") }}</th>
+            <th scope="col" class="px-4 py-2 text-right text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-24">{{ lang.t("logs.visitors") }}</th>
+            <th scope="col" class="px-4 py-2 text-right text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-16">2xx</th>
+            <th scope="col" class="px-4 py-2 text-right text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-16">3xx</th>
+            <th scope="col" class="px-4 py-2 text-right text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-16">4xx</th>
+            <th scope="col" class="px-4 py-2 text-right text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-16">5xx</th>
+            <th scope="col" class="px-4 py-2 text-left text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-20">{{ lang.t("logs.last_status") }}</th>
+            <th scope="col" class="px-4 py-2 text-left text-xs font-semibold text-slate-600 dark:text-slate-300 uppercase tracking-wider w-44">{{ lang.t("common.last_seen") }}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100 dark:divide-slate-700 text-sm">
+          {% if stats.has_error() %}
+            <tr>
+              <td colspan="9" class="px-4 py-6 text-center text-slate-500 dark:text-slate-400"></td>
+            </tr>
+          {% elif stats.paths.is_empty() %}
+            <tr>
+              <td colspan="9" class="px-4 py-6 text-center text-slate-500 dark:text-slate-400">{{ lang.t("logs.no_paths") }}</td>
+            </tr>
+          {% else %}
+            {% for p in stats.paths %}
+            <tr class="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+              <td class="px-4 py-2 font-mono text-xs break-all text-slate-800 dark:text-slate-100">
+                <a href="{{ p.entries_url }}" class="underline hover:text-accent-600">{{ p.path }}</a>
+              </td>
+              <td class="px-4 py-2 text-right tabular-nums font-mono text-slate-700 dark:text-slate-200">{{ p.hits }}</td>
+              <td class="px-4 py-2 text-right tabular-nums text-slate-600 dark:text-slate-300">{{ p.distinct_client_ips }}</td>
+              <td class="px-4 py-2 text-right tabular-nums font-mono text-green-700 dark:text-green-400">{{ p.status_counts.s2xx }}</td>
+              <td class="px-4 py-2 text-right tabular-nums font-mono text-blue-700 dark:text-blue-400">{{ p.status_counts.s3xx }}</td>
+              <td class="px-4 py-2 text-right tabular-nums font-mono text-yellow-700 dark:text-yellow-300">{{ p.status_counts.s4xx }}</td>
+              <td class="px-4 py-2 text-right tabular-nums font-mono text-red-700 dark:text-red-400">{{ p.status_counts.s5xx }}</td>
+              <td class="px-4 py-2 tabular-nums font-mono text-slate-700 dark:text-slate-200">{{ p.last_status }}</td>
+              <td class="px-4 py-2 whitespace-nowrap text-slate-500 dark:text-slate-400 font-mono text-xs">{{ p.last_seen }}</td>
+            </tr>
+            {% endfor %}
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
