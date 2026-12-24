@@ -31,7 +31,9 @@ use tokio::time::{Duration, timeout};
 // we must select explicitly. Registration is per-process, first wins.
 // Delegated to `pangolin_core::install_crypto_provider` so the binary
 // + every test harness routes through one helper.
-#[ctor::ctor]
+// ctor 1.0 requires the `unsafe` marker because the constructor runs
+// before `main`, outside the runtime's normal setup.
+#[ctor::ctor(unsafe)]
 fn init_crypto() {
     pangolin_core::install_crypto_provider();
 }

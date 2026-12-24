@@ -153,7 +153,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `ngx` binary, and the `tun` binary may all call this on the same
 /// process boundary in some test layouts.
 ///
-/// Must be called from `main()` (or a `#[ctor]` for tests) BEFORE any
+/// Must be called from `main()` (or a `#[ctor(unsafe)]` for tests) BEFORE any
 /// code that touches rustls. Calling it from a library constructor
 /// of `pangolin-core` itself would be a hidden global side effect at
 /// link time — explicitly worse than asking each binary to call it.
