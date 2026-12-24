@@ -142,9 +142,17 @@ breaks a contract an operator already depends on.
     directory or be named `tests.rs`: it would leave the scan without a word.
     ([codeql](.github/workflows/codeql.yml))
 
+20. **The admin UI's shape comes from one document.**
+    [docs/admin/ui-ux.md](docs/admin/ui-ux.md) is the single source of truth for
+    what an admin page looks like and what a click does: the page skeleton, the
+    form pages, the feedback, the class recipes, the colours and the
+    typography. A change to the admin UI's layout follows it; a `docs/design/*`
+    document describes the behaviour and points there for the shape.
+    ([ui-ux](docs/admin/ui-ux.md))
+
 ### Compatibility
 
-20. **No compatibility work nobody asked for.** A change drops the old code
+21. **No compatibility work nobody asked for.** A change drops the old code
     path, the old data and the old wording instead of carrying them along; the
     user asks for compatibility, and rules 6, 8 and 9 ask for it themselves.
 
@@ -206,7 +214,7 @@ breaks a contract an operator already depends on.
 | --- | --- |
 | understanding a subsystem | [docs/design/*.md](docs/design/) |
 | changing the schema | [docs/migrations.md](docs/migrations.md) |
-| changing the admin UI | [docs/admin/template-guide.md](docs/admin/template-guide.md), [docs/admin/i18n.md](docs/admin/i18n.md), [docs/vi/README.md](docs/vi/README.md) |
+| changing the admin UI | [docs/admin/ui-ux.md](docs/admin/ui-ux.md) — the page shapes, the interaction and the class recipes; [docs/admin/template-guide.md](docs/admin/template-guide.md) — the Askama mechanisms; [docs/admin/i18n.md](docs/admin/i18n.md) — the strings and the catalog; [docs/admin/reload-api.md](docs/admin/reload-api.md) — the endpoint behind the "reload configuration" action |
 | building, running and testing | [docs/development.md](docs/development.md) |
 | changing `install.sh`, the packaging or the release | [docs/release.md](docs/release.md) |
 | changing the pingora dependency | [docs/design/pingora-dependency.md](docs/design/pingora-dependency.md) |

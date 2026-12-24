@@ -78,15 +78,12 @@ pub async fn handle_create(
     lang: Lang,
 ) -> http::Result<Resp> {
     let params = parse_form(body);
-    // The tab the form was submitted from (issue #386): a failed
-    // submission comes back to the panel the operator was on.
-    let submitted_tab = params.get("tab").cloned();
     let name = params.get("name").cloned().unwrap_or_default();
 
     let parsed = match parse_dns_provider_form(&params, &name, None, lang) {
         Ok(p) => p,
         Err(e) => {
-            return render_create_page_with_error(app, &e, csrf, lang, submitted_tab.as_deref());
+            return render_create_page_with_error(app, &e, csrf, lang);
         }
     };
 
@@ -108,13 +105,7 @@ pub async fn handle_create(
             app.reload_indexes().await;
             Ok(redirect_response("/dns"))
         }
-        Err(e) => render_create_page_with_error(
-            app,
-            &format!("Database error: {e}"),
-            csrf,
-            lang,
-            submitted_tab.as_deref(),
-        ),
+        Err(e) => render_create_page_with_error(app, &format!("Database error: {e}"), csrf, lang),
     }
 }
 
@@ -308,9 +299,8 @@ fn render_create_page_with_error(
     err: &str,
     _csrf: &str,
     lang: Lang,
-    tab: Option<&str>,
 ) -> http::Result<Resp> {
-    let html = build_new_form(Some(err), lang, tab).render().unwrap();
+    let html = build_new_form(Some(err), lang).render().unwrap();
     Ok(Response::builder()
         .status(200)
         .header("Content-Type", "text/html; charset=utf-8")

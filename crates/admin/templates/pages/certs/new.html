@@ -15,13 +15,40 @@
     </p>
   </div>
 
-  <form method="POST" action="/certs/new" class="card p-6">
+  <form method="POST" action="/certs/new">
     {% include "components/_csrf.html" %}
 
-    {# ── Panel: the domain and the certificate files ──────────────────── #}
+    {# ── The form header: the form's own buttons, at the top ──────── #}
+    {# The certificate form is short, but the buttons sit in the page's
+       form header like every other form page (issue #396) — one place
+       to look for the save button, whatever the page. #}
+    <div data-form-header
+      class="min-h-11 mb-6 flex items-center justify-between gap-4 px-3
+             rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800">
+      <div data-form-header-nav class="min-w-0 flex-1"></div>
+      <div data-form-header-actions class="flex items-center gap-2 shrink-0">
+        <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition">{{ lang.t("common.create") }}</button>
+        <a href="/certs" class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition-colors">{{ lang.t("common.cancel") }}</a>
+      </div>
+    </div>
+
+    {# ── The error summary: right below the header ─────────────────── #}
+    {% if let Some(e) = error %}
+    <div data-tab-error role="alert" class="flex items-start gap-3 p-3.5 mb-6 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-500/30 rounded-lg">
+      <svg class="w-5 h-5 flex-shrink-0 text-red-500 dark:text-red-400 mt-0.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/>
+      </svg>
+      <div class="flex-1 min-w-0">
+        <p class="text-sm font-medium text-red-800 dark:text-red-200">{{ e }}</p>
+      </div>
+    </div>
+    {% endif %}
+
+    {# ── Panel: the domain and the certificate files ─────────────────── #}
     {# The certificate form has one panel and no tab strip: there is    #}
     {# nothing to switch between (issue #386).                          #}
-    <section id="certs-panel-fields" data-tab-panel="fields" role="tabpanel" class="space-y-6">
+    <section id="certs-panel-fields" data-tab-panel="fields" role="tabpanel"
+      class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 space-y-6">
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-6 items-start">
 
         {# ── The left group: the domain the certificate belongs to ─── #}
@@ -56,24 +83,6 @@
         </div>
       </div>
     </section>
-
-    {# ── The error summary: outside the panel, so it is always visible ── #}
-    {% if let Some(e) = error %}
-    <div data-tab-error role="alert" class="flex items-start gap-3 p-3.5 mt-6 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-500/30 rounded-lg">
-      <svg class="w-5 h-5 flex-shrink-0 text-red-500 dark:text-red-400 mt-0.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/>
-      </svg>
-      <div class="flex-1 min-w-0">
-        <p class="text-sm font-medium text-red-800 dark:text-red-200">{{ e }}</p>
-      </div>
-    </div>
-    {% endif %}
-
-    {# ── The action bar: outside the panel, sticky to the bottom of the view ── #}
-    <div data-tab-action-bar class="sticky bottom-0 z-10 -mx-6 mt-6 px-6 py-3 flex gap-2 bg-white dark:bg-slate-800 border-t border-slate-200 dark:border-slate-700">
-      <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition">{{ lang.t("common.create") }}</button>
-      <a href="/certs" class="px-4 py-2 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-100 text-sm font-medium rounded-lg">{{ lang.t("common.cancel") }}</a>
-    </div>
   </form>
 </main>
 {% endblock %}

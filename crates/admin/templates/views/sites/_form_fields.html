@@ -5,15 +5,15 @@
 {#   providers, active_tab, lang. #}
 {# The `action` field discriminates: "create" for new, "update" for edit. #}
 {#
-   The form is a **tabbed** form (issue #386): the tab strip, then one
-   panel per group of fields, then the error summary, then the action
-   bar.  The action bar lives outside every panel, so the operator sees
-   the button on every tab; the error summary lives there too, because
-   the error may belong to a field of another tab.
+   The site form is a **tabbed** form (issue #386) that sits on the
+   **form header** skeleton (issue #396): a page-level header whose
+   left slot carries the tab strip and whose right slot carries the
+   form's buttons, then one panel per group of fields, then the error
+   summary right below the header.
 
    Every panel stays in the DOM and only its `hidden` attribute changes,
-   so switching tabs never loses what the operator typed.  See "Wide
-   form pages" in docs/admin/template-guide.md.
+   so switching tabs never loses what the operator typed.  The skeleton
+   is described in docs/admin/ui-ux.md.
 #}
 
 {# The tab travels with the submission in a hidden field: the script
@@ -23,68 +23,103 @@
    tab the form's action was rendered with. #}
 <input type="hidden" name="tab" value="{{ active_tab }}">
 
-{# ── The tab strip ──────────────────────────────────────────────────────────── #}
-{# Every tab is a real link to the same page with a different `?tab=`, so
-   a deep link, a refresh and the back button all work without any
-   client-side JavaScript.  The script only takes over the *switch*. #}
-<div data-tab-strip class="mb-6 border-b border-slate-200 dark:border-slate-700">
-  <nav role="tablist" aria-labelledby="site-form-title" class="flex gap-6 -mb-px overflow-x-auto">
-    <a href="{{ self.tab_url("basic") }}" data-tab-link="basic" role="tab" id="site-tab-basic"
-      aria-controls="site-panel-basic"
-      aria-selected="{% if active_tab == "basic" %}true{% else %}false{% endif %}"
-      tabindex="{% if active_tab == "basic" %}0{% else %}-1{% endif %}"
-      class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
-        {% if active_tab == "basic" %}
-        border-accent-500 text-accent-600 dark:text-accent-400
-        {% else %}
-        border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
-        {% endif %}">{{ lang.t("sites.tabs.basic") }}</a>
-    <a href="{{ self.tab_url("limiter") }}" data-tab-link="limiter" role="tab" id="site-tab-limiter"
-      aria-controls="site-panel-limiter"
-      aria-selected="{% if active_tab == "limiter" %}true{% else %}false{% endif %}"
-      tabindex="{% if active_tab == "limiter" %}0{% else %}-1{% endif %}"
-      class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
-        {% if active_tab == "limiter" %}
-        border-accent-500 text-accent-600 dark:text-accent-400
-        {% else %}
-        border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
-        {% endif %}">{{ lang.t("sites.tabs.limiter") }}</a>
-    <a href="{{ self.tab_url("cdn") }}" data-tab-link="cdn" role="tab" id="site-tab-cdn"
-      aria-controls="site-panel-cdn"
-      aria-selected="{% if active_tab == "cdn" %}true{% else %}false{% endif %}"
-      tabindex="{% if active_tab == "cdn" %}0{% else %}-1{% endif %}"
-      class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
-        {% if active_tab == "cdn" %}
-        border-accent-500 text-accent-600 dark:text-accent-400
-        {% else %}
-        border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
-        {% endif %}">{{ lang.t("sites.tabs.cdn") }}</a>
-    <a href="{{ self.tab_url("bots") }}" data-tab-link="bots" role="tab" id="site-tab-bots"
-      aria-controls="site-panel-bots"
-      aria-selected="{% if active_tab == "bots" %}true{% else %}false{% endif %}"
-      tabindex="{% if active_tab == "bots" %}0{% else %}-1{% endif %}"
-      class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
-        {% if active_tab == "bots" %}
-        border-accent-500 text-accent-600 dark:text-accent-400
-        {% else %}
-        border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
-        {% endif %}">{{ lang.t("sites.tabs.bots") }}</a>
-    <a href="{{ self.tab_url("pages") }}" data-tab-link="pages" role="tab" id="site-tab-pages"
-      aria-controls="site-panel-pages"
-      aria-selected="{% if active_tab == "pages" %}true{% else %}false{% endif %}"
-      tabindex="{% if active_tab == "pages" %}0{% else %}-1{% endif %}"
-      class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
-        {% if active_tab == "pages" %}
-        border-accent-500 text-accent-600 dark:text-accent-400
-        {% else %}
-        border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
-        {% endif %}">{{ lang.t("sites.tabs.pages") }}</a>
-</nav>
+{# ── The form header ──────────────────────────────────────────────────────── #}
+{# The header is the page's own bar: the tab strip on the left, the
+   form's buttons on the right.  It sticks below the application bar
+   (60px tall), so the operator always sees where the save button is
+   and which panel is open. #}
+<div data-form-header
+  class="sticky top-[60px] z-40 min-h-11 mb-6 flex items-center justify-between gap-4 px-3
+         rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800">
+  <div data-form-header-nav class="min-w-0 flex-1">
+    {# ── The tab strip ────────────────────────────────────────────────────── #}
+    {# Every tab is a real link to the same page with a different `?tab=`, so
+       a deep link, a refresh and the back button all work without any
+       client-side JavaScript.  The script only takes over the *switch*.
+       The strip wraps instead of scrolling sideways: a narrow viewport
+       must not hide the tabs behind a horizontal scrollbar. #}
+    <div data-tab-strip class="border-b border-slate-200 dark:border-slate-700">
+      <nav role="tablist" aria-labelledby="site-form-title" class="flex flex-wrap gap-6 -mb-px">
+        <a href="{{ self.tab_url("basic") }}" data-tab-link="basic" role="tab" id="site-tab-basic"
+          aria-controls="site-panel-basic"
+          aria-selected="{% if active_tab == "basic" %}true{% else %}false{% endif %}"
+          tabindex="{% if active_tab == "basic" %}0{% else %}-1{% endif %}"
+          class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
+            {% if active_tab == "basic" %}
+            border-accent-500 text-accent-600 dark:text-accent-400
+            {% else %}
+            border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
+            {% endif %}">{{ lang.t("sites.tabs.basic") }}</a>
+        <a href="{{ self.tab_url("limiter") }}" data-tab-link="limiter" role="tab" id="site-tab-limiter"
+          aria-controls="site-panel-limiter"
+          aria-selected="{% if active_tab == "limiter" %}true{% else %}false{% endif %}"
+          tabindex="{% if active_tab == "limiter" %}0{% else %}-1{% endif %}"
+          class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
+            {% if active_tab == "limiter" %}
+            border-accent-500 text-accent-600 dark:text-accent-400
+            {% else %}
+            border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
+            {% endif %}">{{ lang.t("sites.tabs.limiter") }}</a>
+        <a href="{{ self.tab_url("cdn") }}" data-tab-link="cdn" role="tab" id="site-tab-cdn"
+          aria-controls="site-panel-cdn"
+          aria-selected="{% if active_tab == "cdn" %}true{% else %}false{% endif %}"
+          tabindex="{% if active_tab == "cdn" %}0{% else %}-1{% endif %}"
+          class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
+            {% if active_tab == "cdn" %}
+            border-accent-500 text-accent-600 dark:text-accent-400
+            {% else %}
+            border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
+            {% endif %}">{{ lang.t("sites.tabs.cdn") }}</a>
+        <a href="{{ self.tab_url("bots") }}" data-tab-link="bots" role="tab" id="site-tab-bots"
+          aria-controls="site-panel-bots"
+          aria-selected="{% if active_tab == "bots" %}true{% else %}false{% endif %}"
+          tabindex="{% if active_tab == "bots" %}0{% else %}-1{% endif %}"
+          class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
+            {% if active_tab == "bots" %}
+            border-accent-500 text-accent-600 dark:text-accent-400
+            {% else %}
+            border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
+            {% endif %}">{{ lang.t("sites.tabs.bots") }}</a>
+        <a href="{{ self.tab_url("pages") }}" data-tab-link="pages" role="tab" id="site-tab-pages"
+          aria-controls="site-panel-pages"
+          aria-selected="{% if active_tab == "pages" %}true{% else %}false{% endif %}"
+          tabindex="{% if active_tab == "pages" %}0{% else %}-1{% endif %}"
+          class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
+            {% if active_tab == "pages" %}
+            border-accent-500 text-accent-600 dark:text-accent-400
+            {% else %}
+            border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
+            {% endif %}">{{ lang.t("sites.tabs.pages") }}</a>
+      </nav>
+    </div>
+  </div>
+
+  {# The form's own buttons: the operator sees them on every panel. #}
+  <div data-form-header-actions class="flex items-center gap-2 shrink-0">
+    <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition">{% if action == "update" %}{{ lang.t("common.update") }}{% else %}{{ lang.t("common.create") }}{% endif %}</button>
+    <a href="/sites" class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition-colors">{{ lang.t("common.cancel") }}</a>
+  </div>
 </div>
+
+{# ── The error summary: right below the header, outside every panel ──────── #}
+{# A field-level error is rendered next to the field too; the summary
+   stays for context, and it has to be readable no matter which panel
+   the operator is on — the error may belong to a field of another one. #}
+{% if let Some(e) = error %}
+<div id="form-error-summary" data-tab-error role="alert" class="flex items-start gap-3 p-3.5 mb-6 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-500/30 rounded-lg">
+  <svg class="w-5 h-5 flex-shrink-0 text-red-500 dark:text-red-400 mt-0.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/>
+  </svg>
+  <div class="flex-1 min-w-0">
+    <p class="text-sm font-medium text-red-800 dark:text-red-200">{{ e }}</p>
+  </div>
+</div>
+{% endif %}
 
 {# ── Panel: the name and the backend address ──────────────────────────────── #}
 <section id="site-panel-basic" data-tab-panel="basic" role="tabpanel"
-  {% if active_tab != "basic" %}hidden{% endif %} class="space-y-6">
+  {% if active_tab != "basic" %}hidden{% endif %}
+  class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 space-y-6">
   {# The panel splits into two groups: the site's identity on the left,
      the backend address on the right.  The 12-column grid is the way a
      panel groups its fields — the panels themselves are stacked. #}
@@ -304,7 +339,8 @@
 
 {# ── Panel: the rate limit policy (issue #117) ───────────────────────────── #}
 <section id="site-panel-limiter" data-tab-panel="limiter" role="tabpanel"
-  {% if active_tab != "limiter" %}hidden{% endif %} class="space-y-6">
+  {% if active_tab != "limiter" %}hidden{% endif %}
+  class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 space-y-6">
   <div>
     <label class="flex items-center gap-2 text-sm font-medium text-slate-700 dark:text-slate-200 mb-3">
       <input type="checkbox" name="rate_limit_enabled" id="rate-limit-enabled"
@@ -316,66 +352,85 @@
       {{ lang.t("sites.form.rate_limit_hint_1") }} <code>0</code> {{ lang.t("sites.form.rate_limit_hint_2") }}
     </p>
 
-    {# The seven numbers stay in two columns: each one carries a hint
-       line below it, and three columns would wrap every hint into
-       several lines. #}
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-req-limit">{{ lang.t("sites.form.rate_limit_req_limit") }}</label>
-        <input type="number" name="rate_limit_req_limit" id="rate-limit-req-limit" min="0" max="1000000"
-          value="{{ rate_limit.req_limit }}"
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_req_limit_hint") }}</p>
-      </div>
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-req-window">{{ lang.t("sites.form.rate_limit_req_window") }}</label>
-        <input type="number" name="rate_limit_req_window_secs" id="rate-limit-req-window" min="1" max="86400"
-          value="{{ rate_limit.req_window_secs }}"
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_req_window_hint") }}</p>
-      </div>
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-page-limit">{{ lang.t("sites.form.rate_limit_page_limit") }}</label>
-        <input type="number" name="rate_limit_page_limit" id="rate-limit-page-limit" min="0" max="1000000"
-          value="{{ rate_limit.page_limit }}"
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_page_limit_hint") }}</p>
-      </div>
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-page-window">{{ lang.t("sites.form.rate_limit_page_window") }}</label>
-        <input type="number" name="rate_limit_page_window_secs" id="rate-limit-page-window" min="1" max="86400"
-          value="{{ rate_limit.page_window_secs }}"
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_page_window_hint") }}</p>
-      </div>
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-ip-capacity">{{ lang.t("sites.form.rate_limit_ip_capacity") }}</label>
-        <input type="number" name="rate_limit_ip_capacity" id="rate-limit-ip-capacity" min="1" max="262144"
-          value="{{ rate_limit.ip_capacity }}"
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_ip_capacity_hint") }}</p>
-      </div>
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-throttle-capacity">{{ lang.t("sites.form.rate_limit_throttle_capacity") }}</label>
-        <input type="number" name="rate_limit_throttle_capacity" id="rate-limit-throttle-capacity" min="1" max="262144"
-          value="{{ rate_limit.throttle_capacity }}"
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_throttle_capacity_hint") }}</p>
-      </div>
-      <div>
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-throttle-secs">{{ lang.t("sites.form.rate_limit_throttle_secs") }}</label>
-        <input type="number" name="rate_limit_throttle_secs" id="rate-limit-throttle-secs" min="1" max="86400"
-          value="{{ rate_limit.throttle_secs }}"
-          class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
-        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_throttle_secs_hint") }}</p>
-      </div>
+    {# The seven numbers fall into three groups (issue #396): the request
+       limit, the page limit and the tracking bookkeeping.  Each group
+       carries a title and a rule above it — a rule is lighter than a
+       filled box, and the title says which numbers belong together. #}
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+      <fieldset class="min-w-0 border-t border-slate-200 dark:border-slate-700 pt-3">
+        <legend class="text-sm font-semibold text-slate-700 dark:text-slate-200 px-1">{{ lang.t("sites.form.rate_limit_group_request") }}</legend>
+        <div class="space-y-4">
+          <div>
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-req-limit">{{ lang.t("sites.form.rate_limit_req_limit") }}</label>
+            <input type="number" name="rate_limit_req_limit" id="rate-limit-req-limit" min="0" max="1000000"
+              value="{{ rate_limit.req_limit }}"
+              class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_req_limit_hint") }}</p>
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-req-window">{{ lang.t("sites.form.rate_limit_req_window") }}</label>
+            <input type="number" name="rate_limit_req_window_secs" id="rate-limit-req-window" min="1" max="86400"
+              value="{{ rate_limit.req_window_secs }}"
+              class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_req_window_hint") }}</p>
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset class="min-w-0 border-t border-slate-200 dark:border-slate-700 pt-3">
+        <legend class="text-sm font-semibold text-slate-700 dark:text-slate-200 px-1">{{ lang.t("sites.form.rate_limit_group_page") }}</legend>
+        <div class="space-y-4">
+          <div>
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-page-limit">{{ lang.t("sites.form.rate_limit_page_limit") }}</label>
+            <input type="number" name="rate_limit_page_limit" id="rate-limit-page-limit" min="0" max="1000000"
+              value="{{ rate_limit.page_limit }}"
+              class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_page_limit_hint") }}</p>
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-page-window">{{ lang.t("sites.form.rate_limit_page_window") }}</label>
+            <input type="number" name="rate_limit_page_window_secs" id="rate-limit-page-window" min="1" max="86400"
+              value="{{ rate_limit.page_window_secs }}"
+              class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_page_window_hint") }}</p>
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset class="min-w-0 border-t border-slate-200 dark:border-slate-700 pt-3">
+        <legend class="text-sm font-semibold text-slate-700 dark:text-slate-200 px-1">{{ lang.t("sites.form.rate_limit_group_tracking") }}</legend>
+        <div class="space-y-4">
+          <div>
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-ip-capacity">{{ lang.t("sites.form.rate_limit_ip_capacity") }}</label>
+            <input type="number" name="rate_limit_ip_capacity" id="rate-limit-ip-capacity" min="1" max="262144"
+              value="{{ rate_limit.ip_capacity }}"
+              class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_ip_capacity_hint") }}</p>
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-throttle-capacity">{{ lang.t("sites.form.rate_limit_throttle_capacity") }}</label>
+            <input type="number" name="rate_limit_throttle_capacity" id="rate-limit-throttle-capacity" min="1" max="262144"
+              value="{{ rate_limit.throttle_capacity }}"
+              class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_throttle_capacity_hint") }}</p>
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-throttle-secs">{{ lang.t("sites.form.rate_limit_throttle_secs") }}</label>
+            <input type="number" name="rate_limit_throttle_secs" id="rate-limit-throttle-secs" min="1" max="86400"
+              value="{{ rate_limit.throttle_secs }}"
+              class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("sites.form.rate_limit_throttle_secs_hint") }}</p>
+          </div>
+        </div>
+      </fieldset>
     </div>
   </div>
 </section>
 
 {# ── Panel: the front CDN / origin guard (issue #122) ────────────────────── #}
 <section id="site-panel-cdn" data-tab-panel="cdn" role="tabpanel"
-  {% if active_tab != "cdn" %}hidden{% endif %} class="space-y-6">
+  {% if active_tab != "cdn" %}hidden{% endif %}
+  class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 space-y-6">
   <div>
     <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">
       {{ lang.t("sites.form.front_cdn") }}
@@ -466,7 +521,8 @@
 
 {# ── Panel: the bot-limited list (issue #131, reworked by issue #383) ────── #}
 <section id="site-panel-bots" data-tab-panel="bots" role="tabpanel"
-  {% if active_tab != "bots" %}hidden{% endif %} class="space-y-6">
+  {% if active_tab != "bots" %}hidden{% endif %}
+  class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 space-y-6">
   <div>
     <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">
       {{ lang.t("sites.form.rate_limit_bots") }}
@@ -480,7 +536,11 @@
        mistaken for "the submission said nothing". #}
     <input type="hidden" name="rate_limit_bots_applied" value="1">
     <div data-bot-list>
-      <div class="flex flex-wrap items-center gap-3 mb-3">
+      {# The filter row sticks right below the form header (60px + 44px),
+         so it stays reachable while the operator scrolls the table.
+         The table itself is not a scroll container: the page scrolls,
+         and a table inside a box would need a second scroll of its own. #}
+      <div class="sticky top-[104px] z-30 -mx-6 px-6 mb-3 flex flex-wrap items-center gap-3 bg-white dark:bg-slate-800 py-2">
         <input type="search" data-bot-filter
           placeholder="{{ lang.t("sites.form.rate_limit_bots_filter") }}"
           aria-label="{{ lang.t("sites.form.rate_limit_bots_filter") }}"
@@ -500,9 +560,12 @@
           class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors">{{ lang.t("sites.form.rate_limit_bots_clear") }}</button>
       </div>
 
-      <div class="max-h-[28rem] overflow-y-auto border border-slate-200 dark:border-slate-700 rounded-lg">
+      <div class="border border-slate-200 dark:border-slate-700 rounded-lg">
         <table class="min-w-full text-sm">
-          <thead class="sticky top-0 bg-slate-50 dark:bg-slate-800 text-xs uppercase tracking-wide text-slate-500 dark:text-slate-400">
+          {# The table is not a scroll container any more, so the column
+             headers scroll away with the rows instead of sticking to a
+             box that no longer exists. #}
+          <thead class="bg-slate-50 dark:bg-slate-800 text-xs uppercase tracking-wide text-slate-500 dark:text-slate-400">
             <tr>
               <th scope="col" class="px-3 py-2 text-left font-medium">{{ lang.t("common.bot") }}</th>
               <th scope="col" class="px-3 py-2 text-left font-medium">{{ lang.t("bots.col.vendor") }}</th>
@@ -543,7 +606,8 @@
 
 {# ── Panel: the custom 429 and 403 pages ─────────────────────────────────── #}
 <section id="site-panel-pages" data-tab-panel="pages" role="tabpanel"
-  {% if active_tab != "pages" %}hidden{% endif %} class="space-y-6">
+  {% if active_tab != "pages" %}hidden{% endif %}
+  class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 space-y-6">
   <div>
     <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="rate-limit-custom-429">{{ lang.t("sites.form.custom_429") }}</label>
     <textarea name="rate_limit_custom_429_body" id="rate-limit-custom-429" rows="10"
@@ -564,27 +628,3 @@
     </p>
   </div>
 </section>
-
-{# ── The error summary: outside every panel, so it is on every tab ────────── #}
-{# A field-level error is rendered next to the field too; the summary
-   stays for context, and it has to be readable no matter which tab the
-   operator is on — the error may belong to a field of another tab. #}
-{% if let Some(e) = error %}
-<div id="form-error-summary" data-tab-error role="alert" class="flex items-start gap-3 p-3.5 mt-6 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-500/30 rounded-lg">
-  <svg class="w-5 h-5 flex-shrink-0 text-red-500 dark:text-red-400 mt-0.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-    <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/>
-  </svg>
-  <div class="flex-1 min-w-0">
-    <p class="text-sm font-medium text-red-800 dark:text-red-200">{{ e }}</p>
-  </div>
-</div>
-{% endif %}
-
-{# ── The action bar: outside every panel, sticky to the bottom of the view ── #}
-{# The operator sees the button on every tab: the form is longer than
-   the viewport, and a button at the bottom of it is a scroll away from
-   the field the operator is editing. #}
-<div data-tab-action-bar class="sticky bottom-0 z-10 -mx-6 mt-6 px-6 py-3 flex gap-2 bg-white dark:bg-slate-800 border-t border-slate-200 dark:border-slate-700">
-  <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition">{% if action == "update" %}{{ lang.t("common.update") }}{% else %}{{ lang.t("common.create") }}{% endif %}</button>
-  <a href="/sites" class="px-4 py-2 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-100 text-sm font-medium rounded-lg">{{ lang.t("common.cancel") }}</a>
-</div>

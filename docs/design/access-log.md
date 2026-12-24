@@ -239,17 +239,18 @@ channels share it.
 
 ### The panel
 
-`/logs` carries the shared writer-status card
+`/logs` carries the shared writer-status widget
 (`components/_writer_status.html`), the same one `/logs/bots` and
-`/logs/referers` use and the same `common.writer_*` catalog keys. It
+`/logs/referers` use and the same `common.writer_*` catalog keys; its
+shape is described in [docs/admin/ui-ux.md](../admin/ui-ux.md). It
 is the only place that can tell "no traffic today" apart from "the
 writer is dead": the ring buffer, the SSE tail and the counters all
 keep working when the writer task is dead, and the JSONL file simply
 stops growing.
 
-The card reports the writer **task**, not the disk — the same
+The widget reports the writer **task**, not the disk — the same
 contract the bot and referer panels have. A writer whose `open` or
-`write_all` keeps failing is "Running" on the card, and the failure
+`write_all` keeps failing is "Running" on it, and the failure
 is in the gateway's log (`access_log: ensure_open failed`, …). A
 counter for the rows lost that way would be a panel change, not a
 writer change, and it belongs with the history reader.

@@ -7,13 +7,14 @@
 {#   preselected_site_name, edit_domain, enabled_checked, lang.          #}
 {#
    The certificate settings live in the sibling fragment
-   `views/domains/_cert_fields.html`: the wide shell puts them in their
-   own tab, the narrow shell stacks them under these.
+   `views/domains/_cert_fields.html`: the wide shell puts them beside
+   these, the narrow shell stacks them under these.
+
+   The fragment carries no width of its own: the shell decides how wide
+   the column is (issue #396).
 #}
 
-    {# The fields are short, so they stack in one column instead of
-       stretching across the whole wide page. #}
-    <div class="max-w-xl space-y-4">
+    <div class="space-y-4">
       {# Optional redirect target after a successful submit. Used to land the
          user back on the site_domains page when the form was opened from
          there. `handle_create` validates this against /* before use. #}

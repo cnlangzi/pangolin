@@ -53,8 +53,6 @@ pub struct DnsProvidersNewTemplate<'a> {
     pub tencent_secret_id: Option<String>,
     pub tencent_secret_key: Option<String>,
     pub tencent_secret_key_set: bool,
-    /// The tab that is open (issue #386): `basic` or `credentials`.
-    pub active_tab: &'a str,
     /// The interface language this page is rendered in.
     pub lang: Lang,
 }
@@ -89,14 +87,15 @@ impl<'a> DnsProvidersNewTemplate<'a> {
     pub fn tencent_secret_id_value(&self) -> &str {
         self.tencent_secret_id.as_deref().unwrap_or("")
     }
-    /// The URL of one tab of the form (issue #386).
+    /// The URL the form posts to.
     ///
-    /// Every tab is a real link, so the page works without JavaScript
-    /// and a deep link survives a refresh.
-    pub fn tab_url(&self, tab: &str) -> String {
+    /// The edit form posts to the route that edits **this** provider
+    /// (issue #396): the page it was rendered from. The form has no
+    /// tabs, so the action carries no panel.
+    pub fn form_action(&self) -> String {
         match self.provider.as_ref() {
-            Some(p) => format!("/dns/{}/edit?tab={}", urlencoding::encode(&p.name), tab),
-            None => format!("/dns/new?tab={tab}"),
+            Some(p) => format!("/dns/{}/edit", urlencoding::encode(&p.name)),
+            None => "/dns/new".to_string(),
         }
     }
 }
@@ -120,8 +119,6 @@ pub struct DnsProvidersEditTemplate<'a> {
     pub tencent_secret_id: Option<String>,
     pub tencent_secret_key: Option<String>,
     pub tencent_secret_key_set: bool,
-    /// The tab that is open (issue #386): `basic` or `credentials`.
-    pub active_tab: &'a str,
     /// The interface language this page is rendered in.
     pub lang: Lang,
 }
@@ -156,14 +153,15 @@ impl<'a> DnsProvidersEditTemplate<'a> {
     pub fn tencent_secret_id_value(&self) -> &str {
         self.tencent_secret_id.as_deref().unwrap_or("")
     }
-    /// The URL of one tab of the form (issue #386).
+    /// The URL the form posts to.
     ///
-    /// Every tab is a real link, so the page works without JavaScript
-    /// and a deep link survives a refresh.
-    pub fn tab_url(&self, tab: &str) -> String {
+    /// The edit form posts to the route that edits **this** provider
+    /// (issue #396): the page it was rendered from. The form has no
+    /// tabs, so the action carries no panel.
+    pub fn form_action(&self) -> String {
         match self.provider.as_ref() {
-            Some(p) => format!("/dns/{}/edit?tab={}", urlencoding::encode(&p.name), tab),
-            None => format!("/dns/new?tab={tab}"),
+            Some(p) => format!("/dns/{}/edit", urlencoding::encode(&p.name)),
+            None => "/dns/new".to_string(),
         }
     }
 }
@@ -187,8 +185,6 @@ pub struct DnsProvidersFormFieldsView<'a> {
     pub tencent_secret_id: Option<String>,
     pub tencent_secret_key: Option<String>,
     pub tencent_secret_key_set: bool,
-    /// The tab that is open (issue #386): `basic` or `credentials`.
-    pub active_tab: &'a str,
     /// The interface language this page is rendered in.
     pub lang: Lang,
 }
@@ -223,14 +219,15 @@ impl<'a> DnsProvidersFormFieldsView<'a> {
     pub fn tencent_secret_id_value(&self) -> &str {
         self.tencent_secret_id.as_deref().unwrap_or("")
     }
-    /// The URL of one tab of the form (issue #386).
+    /// The URL the form posts to.
     ///
-    /// Every tab is a real link, so the page works without JavaScript
-    /// and a deep link survives a refresh.
-    pub fn tab_url(&self, tab: &str) -> String {
+    /// The edit form posts to the route that edits **this** provider
+    /// (issue #396): the page it was rendered from. The form has no
+    /// tabs, so the action carries no panel.
+    pub fn form_action(&self) -> String {
         match self.provider.as_ref() {
-            Some(p) => format!("/dns/{}/edit?tab={}", urlencoding::encode(&p.name), tab),
-            None => format!("/dns/new?tab={tab}"),
+            Some(p) => format!("/dns/{}/edit", urlencoding::encode(&p.name)),
+            None => "/dns/new".to_string(),
         }
     }
 }

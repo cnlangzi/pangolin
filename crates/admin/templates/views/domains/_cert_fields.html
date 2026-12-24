@@ -13,9 +13,9 @@
    after both elements exist.
 #}
 
-    {# The fields are short, so they stack in one column instead of
-       stretching across the whole wide page. #}
-    <div class="max-w-xl space-y-4">
+    {# The fragment carries no width of its own: the shell decides how
+       wide the column is (issue #396). #}
+    <div class="space-y-4">
       <div>
         <label class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2" for="domain-auto-issue">{{ lang.t("domains.form.cert_management") }}</label>
         <label class="inline-flex items-center gap-2">

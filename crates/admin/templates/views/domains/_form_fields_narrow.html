@@ -27,8 +27,13 @@
   </div>
   {% endif %}
 
-  {% include "views/domains/_fields.html" %}
-  {% include "views/domains/_cert_fields.html" %}
+  {# The modal is a small form: it keeps the narrow column the page used
+     to have, and the width lives here rather than in the field fragments
+     (issue #396). #}
+  <div class="max-w-xl space-y-5">
+    {% include "views/domains/_fields.html" %}
+    {% include "views/domains/_cert_fields.html" %}
+  </div>
 
   <div class="flex gap-2 pt-2">
     <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition">{{ self.submit_label() }}</button>
