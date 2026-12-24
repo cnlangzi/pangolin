@@ -50,7 +50,7 @@ openssl = "0.10"
 http-body-util = "0.1"
 bytes = "1"
 httpdate = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 scraper = "0.29"
 # The tunnel's QUIC endpoint type, named by the dependency test that
 # pins the constructor's signature.  `quinn.workspace = true` adds a
