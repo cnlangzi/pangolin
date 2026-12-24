@@ -5,9 +5,14 @@
    it was seen. The path table below aggregates the paths across
    every host. #}
 <div id="access-stats-panel">
-  {% if let Some(msg) = stats.error %}
+  {% if stats.has_error() %}
     <div class="mb-4 px-4 py-3 rounded-lg border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 text-sm text-red-800 dark:text-red-200">
-      <strong class="font-semibold">{{ lang.t("logs.query_failed") }}</strong> {{ msg }}
+      <strong class="font-semibold">{{ lang.t("logs.query_failed") }}</strong>
+      {% if let Some(detail) = stats.error_detail.as_deref() %}
+        {{ detail }}
+      {% else %}
+        {{ lang.t("logs.query_failed_internal") }}
+      {% endif %}
     </div>
   {% endif %}
 
@@ -16,20 +21,26 @@
     <div class="card px-4 py-3">
       <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("logs.total_hits") }}</p>
       <p id="stats-total-hits" class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
-        {{ stats.total_hits }}
+        {% if stats.has_error() %}—{% else %}{{ stats.total_hits }}{% endif %}
       </p>
     </div>
     <div class="card px-4 py-3">
       <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("logs.distinct_hosts") }}</p>
       <p id="stats-distinct-hosts" class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
-        {{ stats.distinct_hosts }}
+        {% if stats.has_error() %}—{% else %}{{ stats.distinct_hosts }}{% endif %}
       </p>
+      {% if stats.hosts_capped %}
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ lang.t("logs.hosts_capped") }}</p>
+      {% endif %}
     </div>
     <div class="card px-4 py-3">
       <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("logs.distinct_visitors") }}</p>
       <p id="stats-distinct-visitors" class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
-        {{ stats.distinct_client_ips }}
+        {% if stats.has_error() %}—{% else %}{{ stats.distinct_client_ips }}{% endif %}
       </p>
+      {% if stats.clients_capped %}
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ lang.t("logs.clients_capped") }}</p>
+      {% endif %}
     </div>
   </div>
 
@@ -42,8 +53,8 @@
         {% if stats.file_bytes > 0 %}
           · {{ stats.file_size_human() }}
         {% endif %}
-        {% if stats.hosts_capped %}
-          {{ lang.t("logs.hosts_capped") }}
+        {% if stats.paths_capped %}
+          {{ lang.t("logs.paths_capped") }}
         {% endif %}
       </p>
     </div>
@@ -64,7 +75,13 @@
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-100 dark:divide-slate-700 text-sm">
-          {% if stats.hosts.is_empty() %}
+          {% if stats.has_error() %}
+            {# A failed read is not "this day had no traffic". The
+               banner above says what went wrong. #}
+            <tr>
+              <td colspan="10" class="px-4 py-6 text-center text-slate-500 dark:text-slate-400"></td>
+            </tr>
+          {% elif stats.hosts.is_empty() %}
             <tr>
               <td colspan="10" class="px-4 py-6 text-center text-slate-500 dark:text-slate-400">{{ lang.t("logs.no_hosts") }}</td>
             </tr>
@@ -85,6 +102,11 @@
                       <span class="text-slate-500 dark:text-slate-400">({{ p.hits }})</span>
                     </li>
                     {% endfor %}
+                    {% if h.paths_hidden() > 0 %}
+                    <li class="text-xs text-slate-500 dark:text-slate-400">
+                      {{ lang.tf("logs.paths_more", [("n", h.paths_hidden())]) }}
+                    </li>
+                    {% endif %}
                   </ul>
                 {% endif %}
               </td>
@@ -107,9 +129,11 @@
     <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
       <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("logs.by_path") }}</h2>
       <p class="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-        {% if stats.paths.is_empty() %}
+        {% if stats.has_error() %}
+          {# The banner carries the message. #}
+        {% elif stats.paths.is_empty() %}
           {{ lang.t("logs.no_paths") }}
-        {% else if stats.paths.len() < stats.path_total %}
+        {% elif stats.paths.len() < stats.path_total %}
           {{ lang.tf("logs.paths_showing", [("n", stats.paths.len()), ("total", stats.path_total)]) }}
         {% else %}
           {{ lang.tf("logs.paths_total", [("n", stats.path_total)]) }}
@@ -138,7 +162,11 @@
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-100 dark:divide-slate-700 text-sm">
-          {% if stats.paths.is_empty() %}
+          {% if stats.has_error() %}
+            <tr>
+              <td colspan="9" class="px-4 py-6 text-center text-slate-500 dark:text-slate-400"></td>
+            </tr>
+          {% elif stats.paths.is_empty() %}
             <tr>
               <td colspan="9" class="px-4 py-6 text-center text-slate-500 dark:text-slate-400">{{ lang.t("logs.no_paths") }}</td>
             </tr>

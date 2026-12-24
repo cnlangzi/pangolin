@@ -334,6 +334,19 @@ The user-agent match scans bytes instead of lower-casing the haystack: a
 `to_ascii_lowercase()` per row would allocate once per row, which on a
 million-row day file is a million allocations.
 
+The query string is decoded as `application/x-www-form-urlencoded`: a
+`+` is a space. A browser's GET form encodes the space of a typed user
+agent as `+`, so a percent-decoder that left the `+` alone would search
+for `Mozilla/5.0+(X11;+Linux+x86_64)` and match nothing. The value
+the operator typed is the value the reader filters on.
+
+A `site=` naming a site that does not exist resolves to an empty
+domain list: the scope stays *on* and the page shows no rows. That is
+the same rule the referer live scope uses — "this site owns no
+domains, so it received no traffic". The selector still shows that
+site as the selection, so the operator can see which scope they asked
+for instead of the browser falling back to "All sites".
+
 ### The site scope
 
 `SiteScope` (`crates/pangolin-core/src/site_scope.rs`) carries a
@@ -365,17 +378,23 @@ from the crate root:
 | Constant | Value | What it caps |
 | -------- | ----- | ------------ |
 | `MAX_STATS_HOSTS` | 1 000 | host rows kept in the summary table |
+| `MAX_STATS_DISTINCT_HOSTS` | 10 000 | distinct host names the summary counts |
 | `MAX_STATS_PATHS_PER_HOST` | 5 000 | path rows kept per host |
+| `MAX_STATS_PATHS_TOTAL` | 50 000 | path rows kept in the day-wide table |
 | `MAX_STATS_CLIENT_IPS_PER_HOST` | 20 000 | distinct client IPs counted per host |
 | `MAX_STATS_CLIENT_IPS_PER_PATH` | 2 000 | distinct client IPs counted per path |
 | `MAX_STATS_CLIENT_IPS` | 100 000 | distinct client IPs counted across the day |
 
-The per-host path list is capped **while** the day is read — hosts ×
-paths is the term that can explode on a busy gateway. The day-wide
-path table is accumulated whole and truncated after the sort, so the
-"top paths by hits" the page shows are the day's real top paths; it
-is bounded by the number of *distinct* paths, not by the number of
-rows.
+Every path table is capped **while** the day is read. A row's path is
+client-controlled — a scanner that sprays random URLs creates a new
+distinct path per request — so an uncapped table would grow with the
+file instead of with the caps, and one admin page view would allocate
+an accumulator per sprayed path inside the gateway process.
+
+The "distinct hosts" card counts the distinct host names separately
+from the host table, so it stays exact past `MAX_STATS_HOSTS` (up to
+`MAX_STATS_DISTINCT_HOSTS`). Past that the count stops and
+`hosts_capped` says so.
 
 Hit counts stay exact past every cap; what a cap drops is reported
 through `paths_capped`, `clients_capped` and `hosts_capped`, and the
@@ -387,13 +406,38 @@ descending then path ascending — the same total order the bot and
 referer stats pages use, so two renders of the same day cannot
 reshuffle.
 
+### The pages
+
+The two pages share one filter form
+(`crates/admin/templates/views/logs/_access_filter_form.html`), so a
+filter that works on one of them cannot be missing on the other. The
+form round-trips the `exact` flag as a hidden field: a drill-down
+from the stats page matched by equality, and editing one of the other
+fields must not silently widen the match. The rollup honours the same
+`exact` flag as the detail reader, so the cross-link between the two
+pages cannot widen the view either.
+
+A host row's path opens the detail page for that day, scoped to that
+host and path. The link carries **every** filter that was active on
+the stats page — the row the operator clicked was counted under those
+filters, so the detail page must apply the same ones for the rows to
+add up to the number that was clicked.
+
+The stats page lists at most `ACCESS_STATS_HOST_PATHS_LIMIT` (10)
+paths under each host and the day-wide path table at most
+`ACCESS_STATS_PATH_LIMIT` (50) paths. The core keeps far more (see
+the caps above); the page only shows a bounded number, and it says
+how many it left out. A day with a URL scanner would otherwise make
+the response megabytes large — on the page an operator opens *because*
+something is scanning.
+
 ### The failure modes
 
 | Scenario | Behaviour |
 | -------- | --------- |
 | The day file does not exist | Empty page, `total_after_filter == 0`, "no entries match" — never an error |
 | The day file is empty | Same as above |
-| The file cannot be read (permissions, I/O error) | The page renders its shell with the red "Query failed:" banner; the gateway logs `access_history: query failed: ...`; the live view is unaffected |
+| The file cannot be read (permissions, I/O error) | The page renders its shell with the red "Query failed:" banner; the gateway logs `access_history: query failed: ...`; the live view is unaffected. The summary line and the empty state stay quiet — a failed read never reads as "this day had no traffic" |
 | The blocking task panics | Same red banner, generic message; the gateway logs the panic |
 | A line is corrupt, or the last line is a half-written row | The line is skipped silently; it is neither counted nor an error |
 | The file is being written while it is read | The pages show the rows flushed so far; no file lock is taken, because the writer is append-only and a lock would reach the request path |
@@ -404,6 +448,8 @@ reshuffle.
 | `status=` is not a number | The filter matches no row: the page shows "no results" rather than a 400. Dropping the filter would silently widen the view to the whole day |
 | An unknown query parameter | Ignored |
 | The writer task is dead | The history and stats pages still work — they read the file, not the writer; the writer-status panel on `/logs` remains the place that reports a dead writer |
+| A day with more distinct paths than `MAX_STATS_PATHS_TOTAL` | The day-wide path table stops at the cap; `paths_capped` is set and the page says so; the hit counts stay exact |
+| A host with more paths than the page lists | The host's list shows the top paths and says how many it left out; the host's own hit count stays exact |
 
 The blocking file read runs on `tokio::task::spawn_blocking`, the same
 reason as the bot log's history reader: the runtime is never stalled by
@@ -535,7 +581,14 @@ misconfigured key must not take the gateway down.
 | The stats rollup groups by host and by path | `crates/pangolin-core/src/access_log/tests.rs::query_history_stats_groups_by_host_and_by_path` |
 | The stats rollup caps the per-host path list and says so | `crates/pangolin-core/src/access_log/tests.rs::query_history_stats_caps_the_paths_per_host` |
 | The stats rollup honours the filters and the site scope | `crates/pangolin-core/src/access_log/tests.rs::query_history_stats_honours_the_filters_and_the_site_scope` |
+| The stats rollup caps the day-wide path table | `crates/pangolin-core/src/access_log/tests.rs::query_history_stats_caps_the_day_wide_path_table` |
+| The distinct-host count survives the host table's cap | `crates/pangolin-core/src/access_log/tests.rs::query_history_stats_counts_the_distinct_hosts_past_the_table_cap` |
 | The site scope resolves an exact and a wildcard host | `crates/pangolin-core/src/site_scope/tests.rs::site_scope_matches_an_exact_and_a_wildcard_domain` |
+| A form's `+` is decoded as a space | `crates/admin/src/routes/logs/tests.rs::access_filters_decode_a_plus_as_a_space` |
+| The stats drill-down keeps the active filters | `crates/admin/src/routes/logs/tests.rs::access_stats_drill_down_keeps_the_active_filters` |
+| The filter form round-trips the exact match | `crates/admin/src/routes/logs/tests.rs::access_history_page_round_trips_the_exact_match` |
+| The stats page bounds the paths it lists under a host | `crates/admin/src/routes/logs/tests.rs::access_stats_page_caps_the_paths_it_lists_under_a_host` |
+| An unknown site stays the visible selection | `crates/admin/src/routes/logs/tests.rs::access_pages_keep_an_unknown_site_selected` |
 | The two new pages are admin-only | `tests/src/access_log_e2e.rs::access_admin_pages_require_auth` |
 | The two new pages render the rows of the day | `tests/src/access_log_e2e.rs::access_admin_pages_render_the_rows_of_the_day` |
 

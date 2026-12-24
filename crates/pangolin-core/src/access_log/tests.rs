@@ -777,3 +777,107 @@ fn the_display_helpers_match_the_live_page_formatters() {
         );
     }
 }
+
+/// The day-wide path table is capped **while** the day is read.
+///
+/// A row's path is client-controlled: a scanner that sprays random
+/// URLs creates a new distinct path per request. Without the cap the
+/// table would grow with the file, not with the caps, and one admin
+/// page view would allocate an accumulator per sprayed path in the
+/// gateway process.
+#[test]
+fn query_history_stats_caps_the_day_wide_path_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let date = day();
+    // Spread the paths over several hosts so the *per-host* cap stays
+    // out of the way and the day-wide cap is what binds.
+    let hosts = 20;
+    let rows: Vec<AccessLogEntry> = (0..=MAX_STATS_PATHS_TOTAL)
+        .map(|i| {
+            row(
+                &format!("h{}.example.com", i % hosts),
+                &format!("/scan-{i}"),
+                404,
+                "GET",
+                "1.1.1.1",
+                "curl/8.0",
+                i as i64,
+            )
+        })
+        .collect();
+    seed(dir.path(), date, &rows);
+
+    let q = AccessStatsQuery {
+        date,
+        path_limit: 50,
+        ..Default::default()
+    };
+    let stats = query_history_stats(dir.path(), &q).unwrap();
+
+    assert!(
+        stats.paths_capped,
+        "the day-wide path table must report its cap"
+    );
+    assert_eq!(
+        stats.path_total, MAX_STATS_PATHS_TOTAL,
+        "the table must hold exactly the capped number of distinct paths"
+    );
+    assert_eq!(
+        stats.total_hits,
+        (MAX_STATS_PATHS_TOTAL + 1) as u64,
+        "the dropped path's row still counts towards the day"
+    );
+    assert!(
+        stats.paths.len() <= 50,
+        "the display limit still applies: {}",
+        stats.paths.len()
+    );
+}
+
+/// The "distinct hosts" count is independent of the host table.
+///
+/// The table keeps the first `MAX_STATS_HOSTS` hosts, but the summary
+/// card reports how many distinct hosts the day had — a card that
+/// reads "1000" for a day with 1005 hosts would be a lie.
+#[test]
+fn query_history_stats_counts_the_distinct_hosts_past_the_table_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let date = day();
+    let hosts = MAX_STATS_HOSTS + 5;
+    let rows: Vec<AccessLogEntry> = (0..hosts)
+        .map(|i| {
+            row(
+                &format!("h{i}.example.com"),
+                "/alpha",
+                200,
+                "GET",
+                "1.1.1.1",
+                "curl/8.0",
+                i as i64,
+            )
+        })
+        .collect();
+    seed(dir.path(), date, &rows);
+
+    let q = AccessStatsQuery {
+        date,
+        path_limit: 50,
+        ..Default::default()
+    };
+    let stats = query_history_stats(dir.path(), &q).unwrap();
+
+    assert_eq!(
+        stats.hosts.len(),
+        MAX_STATS_HOSTS,
+        "the host table must stop at its cap"
+    );
+    assert_eq!(
+        stats.distinct_hosts, hosts,
+        "the distinct-host count must survive the table's cap"
+    );
+    assert!(
+        stats.hosts_capped,
+        "the capped host table must report itself"
+    );
+    assert_eq!(stats.total_hits, hosts as u64);
+}

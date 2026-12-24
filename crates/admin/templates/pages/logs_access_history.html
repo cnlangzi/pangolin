@@ -20,57 +20,9 @@
 
     <div>
       {# Filter form. GET reloads the whole page, so the date
-         sidebar is rendered against the submitted query. #}
-      <form method="get" action="/logs/access/history"
-            id="access-history-form"
-            class="card p-4 mb-6 grid grid-cols-2 md:grid-cols-4 gap-3 items-end">
-        <label class="flex flex-col gap-1 col-span-2 md:col-span-1">
-          <span class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("common.date_utc") }}</span>
-          <input type="date" name="date" value="{{ filter.date }}"
-                 class="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100">
-        </label>
-        {% include "views/logs/_site_selector.html" %}
-        <label class="flex flex-col gap-1">
-          <span class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("common.host") }}</span>
-          <input type="text" name="host" value="{{ filter.host }}" placeholder="{{ lang.t("logs.filter.substring") }}"
-                 class="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100">
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("common.path") }}</span>
-          <input type="text" name="path" value="{{ filter.path }}" placeholder="{{ lang.t("logs.filter.substring") }}"
-                 class="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100">
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("common.status") }}</span>
-          <input type="number" name="status" value="{{ filter.status }}" placeholder="{{ lang.t("logs.filter.status_placeholder") }}" min="100" max="599"
-                 class="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 font-mono">
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("common.method") }}</span>
-          <input type="text" name="method" value="{{ filter.method }}" placeholder="{{ lang.t("logs.filter.method_placeholder") }}" maxlength="8"
-                 class="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 font-mono">
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("common.client_ip") }}</span>
-          <input type="text" name="client_ip" value="{{ filter.client_ip }}" placeholder="{{ lang.t("logs.filter.substring") }}"
-                 class="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 font-mono">
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("common.user_agent") }}</span>
-          <input type="text" name="user_agent" value="{{ filter.user_agent }}" placeholder="{{ lang.t("logs.filter.substring") }}"
-                 class="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100">
-        </label>
-        <div class="flex gap-2 col-span-2 md:col-span-1">
-          <button type="submit"
-                  class="inline-flex items-center px-3 py-1.5 rounded-lg bg-accent-500 hover:bg-accent-600 text-white text-sm font-medium transition-colors">
-            {{ lang.t("common.apply") }}
-          </button>
-          <a href="/logs/access/history"
-             class="inline-flex items-center px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-sm font-medium transition-colors">
-            {{ lang.t("common.reset") }}
-          </a>
-        </div>
-      </form>
+         sidebar is rendered against the submitted query. The form
+         itself is shared with the stats page. #}
+      {% include "views/logs/_access_filter_form.html" %}
 
       {% include "views/logs/_history_result.html" %}
 

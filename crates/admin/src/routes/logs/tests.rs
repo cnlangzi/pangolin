@@ -3554,3 +3554,202 @@ async fn access_history_page_shows_no_results_for_an_invalid_status() {
         "an invalid status is not an error: {html}"
     );
 }
+
+/// A GET form encodes a space as `+`. The parser must decode it as a
+/// space, or a user agent like `curl/8.0 (x86_64)` never matches a
+/// row — the filter would silently find nothing.
+#[test]
+fn access_filters_decode_a_plus_as_a_space() {
+    let params = parse_access_params(b"user_agent=curl%2F8.0+%28x86_64%29");
+    assert_eq!(
+        params.filter.user_agent, "curl/8.0 (x86_64)",
+        "the form's `+` is a space"
+    );
+
+    // A `+` the operator really meant stays a `+`: the browser sends
+    // it as `%2B`, and the percent-decoder keeps it.
+    let params = parse_access_params(b"path=%2Fa%2Bb");
+    assert_eq!(params.filter.path, "/a+b");
+}
+
+/// The stats page's drill-down keeps the filters that were active, so
+/// the rows it lists add up to the number the operator clicked.
+#[test]
+fn access_stats_drill_down_keeps_the_active_filters() {
+    let filter = AccessHistoryFilter {
+        date: "2026-10-01".into(),
+        site: "web".into(),
+        host: "a.example.com".into(),
+        path: String::new(),
+        status: "404".into(),
+        method: "POST".into(),
+        client_ip: "1.1.1.1".into(),
+        user_agent: "curl/8.0 (x86_64)".into(),
+        exact: false,
+    };
+    let url = access_entries_url(&filter, "b.example.com", "/alpha");
+    let query = url.split_once('?').map(|(_, q)| q).expect("a query string");
+
+    // The link must survive a round trip through the parser.
+    let parsed = parse_access_params(query.as_bytes());
+    assert_eq!(parsed.filter.date, "2026-10-01");
+    assert_eq!(parsed.filter.site, "web");
+    assert_eq!(
+        parsed.filter.host, "b.example.com",
+        "the row's own host wins"
+    );
+    assert_eq!(parsed.filter.path, "/alpha");
+    assert_eq!(parsed.filter.status, "404");
+    assert_eq!(parsed.filter.method, "POST");
+    assert_eq!(parsed.filter.client_ip, "1.1.1.1");
+    assert_eq!(parsed.filter.user_agent, "curl/8.0 (x86_64)");
+    assert!(
+        parsed.exact,
+        "the drill-down must match by equality, not by substring"
+    );
+
+    // The day-wide path rows have no host of their own, so they fall
+    // back to the page's host filter and stay in its scope.
+    let url = access_entries_url(&filter, "", "/alpha");
+    let query = url.split_once('?').map(|(_, q)| q).expect("a query string");
+    let parsed = parse_access_params(query.as_bytes());
+    assert_eq!(
+        parsed.filter.host, "a.example.com",
+        "the day-wide row must stay in the page's host scope"
+    );
+}
+
+/// The history page's link to the stats page keeps the exact-match
+/// flag: a page that matched by equality must not cross over to a
+/// wider substring rollup.
+#[tokio::test]
+async fn access_pages_cross_link_with_the_exact_match_intact() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts)],
+    );
+
+    let resp = render_access_history(&app, "csrf-token", b"path=%2Falpha&exact=1", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("/logs/access/stats?") && html.contains("exact=1"),
+        "the stats link must keep the exact match: {html}"
+    );
+}
+
+/// The filter form round-trips the exact-match flag: editing one
+/// field of a drill-down must not silently widen the others.
+#[tokio::test]
+async fn access_history_page_round_trips_the_exact_match() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts)],
+    );
+
+    let resp = render_access_history(&app, "csrf-token", b"host=a.example.com&exact=1", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("<input type=\"hidden\" name=\"exact\" value=\"1\">"),
+        "the form must carry the exact flag: {html}"
+    );
+
+    // Without it, the form is a plain substring search.
+    let resp = render_access_history(&app, "csrf-token", b"host=a.example.com", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(
+        !html.contains("<input type=\"hidden\" name=\"exact\" value=\"1\">"),
+        "a substring search must not claim to be exact: {html}"
+    );
+}
+
+/// The stats page lists a bounded number of paths under each host, so
+/// a scanned day cannot make the response megabytes large.
+#[tokio::test]
+async fn access_stats_page_caps_the_paths_it_lists_under_a_host() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    let paths: Vec<pangolin_core::AccessLogEntry> = (0..12)
+        .map(|i| {
+            access_entry(
+                "a.example.com",
+                &format!("/scan-{i:02}"),
+                404,
+                "1.1.1.1",
+                ts,
+            )
+        })
+        .collect();
+    seed_access_file(&access_dir, access_day(), &paths);
+
+    let resp = render_access_stats(&app, "csrf-token", b"", Lang::En)
+        .await
+        .expect("stats render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("and 2 more"),
+        "the page must say how many paths it left out: {html}"
+    );
+
+    // The host's own list is capped; the day-wide table below keeps
+    // every distinct path, because that table is the day's rollup.
+    let (host_section, path_section) = html.split_once("By path").expect("the by-path section");
+    assert!(
+        host_section.contains("/scan-00") && host_section.contains("/scan-09"),
+        "the top paths must still be listed: {host_section}"
+    );
+    assert!(
+        !host_section.contains("/scan-10"),
+        "the host's path list must be capped: {host_section}"
+    );
+    assert!(
+        path_section.contains("/scan-11"),
+        "the by-path table keeps the day's paths: {path_section}"
+    );
+}
+
+/// A site that is not in the index stays the visible selection: the
+/// scope is still on, and the operator must see which one they asked
+/// for instead of the browser falling back to "All sites".
+#[tokio::test]
+async fn access_pages_keep_an_unknown_site_selected() {
+    let dir = TempDir::new().expect("tempdir");
+    let access_dir = dir.path().join("access");
+    let (_keep, app) = make_test_app_with_access_dir(access_dir.clone());
+    let ts = chrono::Utc::now();
+    seed_access_file(
+        &access_dir,
+        access_day(),
+        &[access_entry("a.example.com", "/alpha", 200, "1.1.1.1", ts)],
+    );
+
+    let resp = render_access_history(&app, "csrf-token", b"site=ghost", Lang::En)
+        .await
+        .expect("history render");
+    let html = response_html(resp).await;
+    assert!(
+        html.contains("<option value=\"ghost\" selected>ghost</option>"),
+        "the unknown site must stay selected: {html}"
+    );
+    assert!(
+        !html.contains("/alpha"),
+        "an unknown site owns no domain, so it matches no row: {html}"
+    );
+}

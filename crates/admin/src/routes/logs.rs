@@ -59,7 +59,7 @@ use crate::templates::logs::{
     AccessHistoryDateLink, AccessHistoryFilter, AccessHistoryStatsPage, AccessHistorySummary,
     AccessStatsHostRow, AccessStatsPathRow, BotHistoryDateLink, BotHistoryStatsPage,
     RefererHistoryDateLink, RefererHistoryFilter, RefererHistoryStatsPage, RefererHistorySummary,
-    RefererSiteOption, RefererStatsHostRow, RefererStatsPathRow, SiteOption,
+    RefererStatsHostRow, RefererStatsPathRow, SiteOption,
 };
 use crate::templates::{
     AccessLogsHistoryTemplate, AccessLogsStatsTemplate, BotLogsHistoryTemplate,
@@ -1111,7 +1111,7 @@ const REFERRER_STATS_PATH_LIMIT: usize = 50;
 /// and never through a second copy of the filtering rules.
 struct RefererLiveScope {
     /// The site selector's options.
-    sites: Vec<RefererSiteOption>,
+    sites: Vec<SiteOption>,
     /// `true` when a site is selected (see [`referer_live_scope`]).
     site_scoped: bool,
     /// The selected site's domain literals.
@@ -1403,7 +1403,7 @@ fn parse_referer_params(merged_params: &[u8]) -> RefererHistoryParams {
 /// The index maps a domain literal (exact FQDN or `*.wildcard`) to
 /// its owning site; grouping the keys by site name yields the
 /// site → domains mapping the selector needs.
-fn site_options(app: &Arc<App>, selected: &str) -> Vec<RefererSiteOption> {
+fn site_options(app: &Arc<App>, selected: &str) -> Vec<SiteOption> {
     // The published routing revision is taken by handle before the
     // (synchronous) grouping and sort below.
     let by_site: std::collections::HashMap<String, Vec<String>> = {
@@ -1417,11 +1417,11 @@ fn site_options(app: &Arc<App>, selected: &str) -> Vec<RefererSiteOption> {
         }
         by_site
     };
-    let mut out: Vec<RefererSiteOption> = by_site
+    let mut out: Vec<SiteOption> = by_site
         .into_iter()
         .map(|(name, mut domains)| {
             domains.sort();
-            RefererSiteOption {
+            SiteOption {
                 selected: name == selected,
                 name,
                 domains,
@@ -1431,6 +1431,18 @@ fn site_options(app: &Arc<App>, selected: &str) -> Vec<RefererSiteOption> {
     // Stable, alphabetical order — the selector must not reshuffle
     // between renders.
     out.sort_by(|a, b| a.name.cmp(&b.name));
+    // A site that is not in the index — deleted, or named by a
+    // hand-edited URL — still has to show up as the selection: the
+    // scope stays *on*, and the operator must see which scope they
+    // asked for instead of the browser falling back to "All sites".
+    if !selected.is_empty() && !out.iter().any(|o| o.selected) {
+        out.push(SiteOption {
+            selected: true,
+            name: selected.to_string(),
+            domains: Vec::new(),
+        });
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+    }
     out
 }
 
@@ -1484,7 +1496,7 @@ struct RefererHistoryPageView {
     summary: RefererHistorySummary,
     entries: Vec<pangolin_core::RefererLogEntry>,
     date_links: Vec<RefererHistoryDateLink>,
-    sites: Vec<RefererSiteOption>,
+    sites: Vec<SiteOption>,
 }
 
 /// Shared query logic for [`render_referers_history`].
@@ -1607,7 +1619,7 @@ struct RefererStatsPageView {
     filter: RefererHistoryFilter,
     stats: RefererHistoryStatsPage,
     date_links: Vec<RefererHistoryDateLink>,
-    sites: Vec<RefererSiteOption>,
+    sites: Vec<SiteOption>,
 }
 
 /// Read one UTC file and roll it up per referrer host.
@@ -1858,6 +1870,15 @@ const ACCESS_HISTORY_MAX_PAGE: usize = 10_000;
 /// Path rows kept on the access stats panel.
 const ACCESS_STATS_PATH_LIMIT: usize = 50;
 
+/// Paths listed under one host on the access stats panel.
+///
+/// The core keeps up to `MAX_STATS_PATHS_PER_HOST` paths per host;
+/// listing all of them for every host would make the response
+/// megabytes large on a scanned day. The host's own hit count stays
+/// exact — only the list is shortened, and the page says how many
+/// paths it left out.
+const ACCESS_STATS_HOST_PATHS_LIMIT: usize = 10;
+
 /// Build the `/logs/access/history` HTML page.
 ///
 /// The page reads one UTC day's JSONL file, applies the filters,
@@ -1875,12 +1896,14 @@ pub async fn render_access_history(
     // The cross-link to the stats page keeps every current filter —
     // the site scope above all, so clicking it does not silently
     // widen the view to "All sites".
-    let stats_url = build_access_stats_url(&page.filter);
+    let stats_url = build_access_stats_url(&page.filter, page.filter.exact);
 
     let tmpl = AccessLogsHistoryTemplate {
         csrf_token: csrf.to_string(),
         active_nav: "logs",
         active_subnav: subnav::HISTORY,
+        filter_action: "/logs/access/history",
+        filter_reset: "/logs/access/history",
         date_links: page.date_links,
         sites: page.sites,
         filter: page.filter,
@@ -1920,6 +1943,8 @@ pub async fn render_access_stats(
         csrf_token: csrf.to_string(),
         active_nav: "logs",
         active_subnav: subnav::STATS,
+        filter_action: "/logs/access/stats",
+        filter_reset: "/logs/access/stats",
         date_links: page.date_links,
         sites: page.sites,
         filter: page.filter,
@@ -1964,7 +1989,14 @@ fn parse_access_params(merged_params: &[u8]) -> AccessHistoryParams {
         let Some((k, v)) = pair.split_once('=') else {
             continue;
         };
-        let val = match urlencoding::decode(v) {
+        // The query string of a GET form is
+        // `application/x-www-form-urlencoded`: a space arrives as
+        // `+`, and `urlencoding::decode` deliberately leaves a `+`
+        // alone. Decoding the `+` as a space first is what makes a
+        // user agent like "Mozilla/5.0 (X11; Linux x86_64)" find
+        // its rows — the value a browser submits is the value the
+        // operator typed.
+        let val = match urlencoding::decode(&v.replace('+', " ")) {
             Ok(c) => c.into_owned(),
             Err(_) => continue,
         };
@@ -1994,59 +2026,6 @@ fn parse_access_params(merged_params: &[u8]) -> AccessHistoryParams {
     }
     p.page = p.page.clamp(1, ACCESS_HISTORY_MAX_PAGE);
     p
-}
-
-/// The site selector's options, derived from the live index.
-///
-/// The index maps a domain literal (exact FQDN or `*.wildcard`) to
-/// its owning site; grouping the keys by site name yields the
-/// site → domains mapping the selector needs.
-fn access_site_options(app: &Arc<App>, selected: &str) -> Vec<SiteOption> {
-    // The published routing revision is taken by handle before the
-    // (synchronous) grouping and sort below.
-    let by_site: std::collections::HashMap<String, Vec<String>> = {
-        let indexes = app.indexes.load_full();
-        let mut by_site: std::collections::HashMap<String, Vec<String>> = Default::default();
-        for (domain, site) in indexes.domain.iter() {
-            by_site
-                .entry(site.name.clone())
-                .or_default()
-                .push(domain.clone());
-        }
-        by_site
-    };
-    let mut out: Vec<SiteOption> = by_site
-        .into_iter()
-        .map(|(name, mut domains)| {
-            domains.sort();
-            SiteOption {
-                selected: name == selected,
-                name,
-                domains,
-            }
-        })
-        .collect();
-    // Stable, alphabetical order — the selector must not reshuffle
-    // between renders.
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
-}
-
-/// Build the scoped domain index for the selected site.
-///
-/// The scope is a *restricted* copy of the router's domain map: only
-/// the selected site's own domains, each pointing at that site. The
-/// core reader then resolves a row's host through the same
-/// `site_of_host` rule the router uses — one resolution rule for
-/// detection and for grouping, so the two cannot drift.
-fn access_site_scope(
-    domain: &std::collections::HashMap<String, Arc<pangolin_core::Site>>,
-    site: &str,
-) -> Option<pangolin_core::SiteScope> {
-    if site.is_empty() {
-        return None;
-    }
-    Some(pangolin_core::SiteScope::from_index(site, domain))
 }
 
 /// Internal result of [`build_access_history_page`].
@@ -2087,7 +2066,7 @@ async fn build_access_history_page(
     merged_params: &[u8],
 ) -> AccessHistoryPageView {
     let p = parse_access_params(merged_params);
-    let sites = access_site_options(app, &p.filter.site);
+    let sites = site_options(app, &p.filter.site);
 
     let available = access_list_dates(dir);
     let date = resolve_access_date(&p.filter.date, &available);
@@ -2099,6 +2078,10 @@ async fn build_access_history_page(
 
     let page_unsafe = p.page;
     let exact = p.exact;
+    // The form round-trips the exact flag: an operator who edits one
+    // field of a drill-down link keeps the equality match on the
+    // others instead of silently widening them.
+    filter.exact = exact;
     let page_size = ACCESS_HISTORY_PAGE_SIZE;
 
     // The scope travels into the blocking read: only the selected
@@ -2107,7 +2090,7 @@ async fn build_access_history_page(
     // handle, so the *whole* index is not copied for it.
     let scope = {
         let indexes = app.indexes.load_full();
-        access_site_scope(&indexes.domain, &filter.site)
+        site_scope(&indexes.domain, &filter.site)
     };
 
     let query = pangolin_core::access_log::AccessHistoryQuery {
@@ -2140,26 +2123,27 @@ async fn build_access_history_page(
         }))
     };
 
-    let (entries, total_after_filter, file_bytes, error) = match result {
-        Ok(Ok(page)) => (page.entries, page.total_after_filter, page.file_bytes, None),
+    let (entries, total_after_filter, file_bytes, error_detail, error_internal) = match result {
+        Ok(Ok(page)) => (
+            page.entries,
+            page.total_after_filter,
+            page.file_bytes,
+            None,
+            false,
+        ),
         Ok(Err(e)) => {
             log::warn!("access_history: query failed: {e}");
-            (Vec::new(), 0, 0, Some(format!("Failed to read JSONL: {e}")))
+            (Vec::new(), 0, 0, Some(e.to_string()), false)
         }
         Err(e) => {
             log::warn!("access_history: blocking task panicked: {e}");
-            (
-                Vec::new(),
-                0,
-                0,
-                Some("Internal error while reading JSONL (see server log).".into()),
-            )
+            (Vec::new(), 0, 0, None, true)
         }
     };
 
-    let total_pages = total_after_filter
-        .div_ceil(page_size)
-        .max(if total_after_filter == 0 { 0 } else { 1 });
+    // `div_ceil` is already 1 for any non-empty total, so the clamp
+    // below needs no second guard.
+    let total_pages = total_after_filter.div_ceil(page_size);
     let page = if total_pages == 0 {
         1
     } else {
@@ -2184,7 +2168,8 @@ async fn build_access_history_page(
         file_bytes,
         prev_url,
         next_url,
-        error,
+        error_detail,
+        error_internal,
     };
 
     let date_links = access_date_links(&available, &filter, exact, AccessPage::History);
@@ -2213,17 +2198,18 @@ async fn build_access_stats_page(
     merged_params: &[u8],
 ) -> AccessStatsPageView {
     let p = parse_access_params(merged_params);
-    let sites = access_site_options(app, &p.filter.site);
+    let sites = site_options(app, &p.filter.site);
 
     let available = access_list_dates(dir);
     let date = resolve_access_date(&p.filter.date, &available);
 
     let mut filter = p.filter;
     filter.date = date.to_string();
+    filter.exact = p.exact;
 
     let scope = {
         let indexes = app.indexes.load_full();
-        access_site_scope(&indexes.domain, &filter.site)
+        site_scope(&indexes.domain, &filter.site)
     };
 
     let query = pangolin_core::access_log::AccessStatsQuery {
@@ -2235,6 +2221,7 @@ async fn build_access_stats_page(
         method: (!filter.method.is_empty()).then(|| filter.method.clone()),
         client_ip: (!filter.client_ip.is_empty()).then(|| filter.client_ip.clone()),
         user_agent: (!filter.user_agent.is_empty()).then(|| filter.user_agent.clone()),
+        exact: p.exact,
         path_limit: ACCESS_STATS_PATH_LIMIT,
     };
 
@@ -2250,25 +2237,27 @@ async fn build_access_stats_page(
         Ok(Ok(pangolin_core::access_log::AccessHistoryStats::default()))
     };
 
-    let (raw, error) = match result {
-        Ok(Ok(stats)) => (stats, None),
+    let (raw, error_detail, error_internal) = match result {
+        Ok(Ok(stats)) => (stats, None, false),
         Ok(Err(e)) => {
             log::warn!("access_history stats: query failed: {e}");
             (
-                empty_access_history_stats(),
-                Some(format!("Failed to read JSONL: {e}")),
+                pangolin_core::access_log::AccessHistoryStats::default(),
+                Some(e.to_string()),
+                false,
             )
         }
         Err(e) => {
             log::warn!("access_history stats: blocking task panicked: {e}");
             (
-                empty_access_history_stats(),
-                Some("Internal error while reading JSONL (see server log).".into()),
+                pangolin_core::access_log::AccessHistoryStats::default(),
+                None,
+                true,
             )
         }
     };
 
-    let stats = present_access_stats(raw, &filter, error);
+    let stats = present_access_stats(raw, &filter, error_detail, error_internal);
     let date_links = access_date_links(&available, &filter, false, AccessPage::Stats);
 
     AccessStatsPageView {
@@ -2279,28 +2268,28 @@ async fn build_access_stats_page(
     }
 }
 
-/// An empty stats rollup — used when the query failed, so the page
-/// still renders its shell with an error banner.
-fn empty_access_history_stats() -> pangolin_core::access_log::AccessHistoryStats {
-    pangolin_core::access_log::AccessHistoryStats::default()
-}
-
 /// Convert the core rollup into the template's row structs.
 fn present_access_stats(
     raw: pangolin_core::access_log::AccessHistoryStats,
     filter: &AccessHistoryFilter,
-    error: Option<String>,
+    error_detail: Option<String>,
+    error_internal: bool,
 ) -> AccessHistoryStatsPage {
     let hosts = raw
         .hosts
         .iter()
-        .map(|h| AccessStatsHostRow {
-            host: h.host.clone(),
-            hits: h.hits,
-            distinct_client_ips: h.distinct_client_ips,
-            paths: h
+        .map(|h| {
+            // The per-host path list is capped for display: the core
+            // keeps up to `MAX_STATS_PATHS_PER_HOST` paths per host,
+            // and rendering all of them for every host would make the
+            // response megabytes large on a scanned day. The host's
+            // own hit count stays exact — the list only shows the
+            // paths, and the page says how many it left out.
+            let paths_total = h.paths.len();
+            let paths: Vec<AccessStatsPathRow> = h
                 .paths
                 .iter()
+                .take(ACCESS_STATS_HOST_PATHS_LIMIT)
                 .map(|p| AccessStatsPathRow {
                     path: p.path.clone(),
                     hits: p.hits,
@@ -2308,12 +2297,19 @@ fn present_access_stats(
                     status_counts: p.status_counts,
                     last_seen: p.last_seen_local(),
                     last_status: p.last_status,
-                    entries_url: access_entries_url(&filter.date, &filter.site, &h.host, &p.path),
+                    entries_url: access_entries_url(filter, &h.host, &p.path),
                 })
-                .collect(),
-            status_counts: h.status_counts,
-            last_seen: h.last_seen_local(),
-            last_status: h.last_status,
+                .collect();
+            AccessStatsHostRow {
+                host: h.host.clone(),
+                hits: h.hits,
+                distinct_client_ips: h.distinct_client_ips,
+                paths,
+                paths_total,
+                status_counts: h.status_counts,
+                last_seen: h.last_seen_local(),
+                last_status: h.last_status,
+            }
         })
         .collect();
     let paths = raw
@@ -2326,7 +2322,7 @@ fn present_access_stats(
             status_counts: p.status_counts,
             last_seen: p.last_seen_local(),
             last_status: p.last_status,
-            entries_url: access_entries_url(&filter.date, &filter.site, "", &p.path),
+            entries_url: access_entries_url(filter, "", &p.path),
         })
         .collect();
     AccessHistoryStatsPage {
@@ -2340,7 +2336,8 @@ fn present_access_stats(
         clients_capped: raw.clients_capped,
         hosts_capped: raw.hosts_capped,
         file_bytes: raw.file_bytes,
-        error,
+        error_detail,
+        error_internal,
     }
 }
 
@@ -2376,7 +2373,7 @@ fn access_date_links(
             day.date = date.to_string();
             let href = match page {
                 AccessPage::History => build_access_history_url(&day, 1, exact),
-                AccessPage::Stats => build_access_stats_url(&day),
+                AccessPage::Stats => build_access_stats_url(&day, exact),
             };
             AccessHistoryDateLink {
                 active: day.date == filter.date,
@@ -2399,8 +2396,12 @@ fn build_access_history_url(filter: &AccessHistoryFilter, page: usize, exact: bo
 /// Build a `/logs/access/stats?<query>` URL with all filter values
 /// preserved. The stats page has no pagination — it rolls up a whole
 /// day.
-fn build_access_stats_url(filter: &AccessHistoryFilter) -> String {
-    format!("/logs/access/stats?{}", access_query(filter, None, false))
+///
+/// The `exact` flag travels with the link: a history page that
+/// matched by equality must not cross over to a wider substring
+/// rollup, or the two pages would disagree about the same day.
+fn build_access_stats_url(filter: &AccessHistoryFilter, exact: bool) -> String {
+    format!("/logs/access/stats?{}", access_query(filter, None, exact))
 }
 
 /// The query string both access pages share: every filter value,
@@ -2446,21 +2447,53 @@ fn access_query(filter: &AccessHistoryFilter, page: Option<usize>, exact: bool) 
 
 /// The detail URL of one host+path group of the stats page.
 ///
+/// Every filter that is active on the stats page travels with the
+/// link: the row the operator clicked was counted under those
+/// filters, so the detail page must apply the same ones — otherwise
+/// the rows it lists would not add up to the number the operator just
+/// clicked.
+///
 /// `exact=1` is appended unconditionally: the stats rows are exact
 /// (host, path) groups, and a substring match would also list `/xyz`
 /// under `/x` and inflate the row count past what the operator just
 /// clicked. The filter form keeps substring matching because
 /// `parse_access_params` only sets `exact` when the URL carries
 /// `exact=1`; nothing else in the route or template emits it.
-fn access_entries_url(date: &str, site: &str, host: &str, path: &str) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(5);
-    parts.push(format!("date={}", urlencoding::encode(date)));
+fn access_entries_url(filter: &AccessHistoryFilter, host: &str, path: &str) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(9);
+    parts.push(format!("date={}", urlencoding::encode(&filter.date)));
+    // The row's own host wins — the host rows are exact groups. The
+    // day-wide path rows have no host of their own, so they fall
+    // back to the page's host filter and stay in its scope.
+    let host = if host.is_empty() {
+        filter.host.as_str()
+    } else {
+        host
+    };
     if !host.is_empty() {
         parts.push(format!("host={}", urlencoding::encode(host)));
     }
     parts.push(format!("path={}", urlencoding::encode(path)));
-    if !site.is_empty() {
-        parts.push(format!("site={}", urlencoding::encode(site)));
+    if !filter.site.is_empty() {
+        parts.push(format!("site={}", urlencoding::encode(&filter.site)));
+    }
+    if !filter.status.is_empty() {
+        parts.push(format!("status={}", urlencoding::encode(&filter.status)));
+    }
+    if !filter.method.is_empty() {
+        parts.push(format!("method={}", urlencoding::encode(&filter.method)));
+    }
+    if !filter.client_ip.is_empty() {
+        parts.push(format!(
+            "client_ip={}",
+            urlencoding::encode(&filter.client_ip)
+        ));
+    }
+    if !filter.user_agent.is_empty() {
+        parts.push(format!(
+            "user_agent={}",
+            urlencoding::encode(&filter.user_agent)
+        ));
     }
     parts.push("exact=1".to_string());
     format!("/logs/access/history?{}", parts.join("&"))

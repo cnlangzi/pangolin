@@ -564,12 +564,6 @@ pub struct SiteOption {
     pub domains: Vec<String>,
 }
 
-/// The referer pages' name of [`SiteOption`].
-///
-/// The site selector is shared: the referer pages and the access
-/// pages scope their rows the same way.
-pub type RefererSiteOption = SiteOption;
-
 /// Echo of the current referer filter form values.
 #[derive(Clone, Debug, Default)]
 pub struct RefererHistoryFilter {
@@ -708,7 +702,7 @@ pub struct RefererLogsTemplate<'a> {
     /// Top-N rows by hit count, already scoped to the selected site.
     pub top_rows: Vec<RefererStatsRow>,
     /// The site selector.
-    pub sites: Vec<RefererSiteOption>,
+    pub sites: Vec<SiteOption>,
     /// Current filter values — the live page only uses `site`, but
     /// the shared site-selector partial reads `filter.site`, so the
     /// struct is the same one the history / stats pages use.
@@ -816,7 +810,7 @@ pub struct RefererLogsHistoryTemplate<'a> {
     /// One link per JSONL file, newest first.
     pub date_links: Vec<RefererHistoryDateLink>,
     /// The site selector.
-    pub sites: Vec<RefererSiteOption>,
+    pub sites: Vec<SiteOption>,
     /// Current filter values (echoed back into the form inputs).
     pub filter: RefererHistoryFilter,
     /// Pagination summary.
@@ -845,7 +839,7 @@ pub struct RefererLogsStatsTemplate<'a> {
     /// One link per JSONL file.
     pub date_links: Vec<RefererHistoryDateLink>,
     /// The site selector.
-    pub sites: Vec<RefererSiteOption>,
+    pub sites: Vec<SiteOption>,
     pub filter: RefererHistoryFilter,
     pub stats: RefererHistoryStatsPage,
     /// Link to the same day's raw rows on the history page, with every
@@ -894,6 +888,11 @@ pub struct AccessHistoryFilter {
     pub method: String,
     pub client_ip: String,
     pub user_agent: String,
+    /// `true` when `host` / `path` match by equality instead of by
+    /// substring. The stats page's drill-down links set it; the
+    /// filter form round-trips it, so an operator who edits one
+    /// field does not silently widen the other.
+    pub exact: bool,
 }
 
 /// Pagination metadata for the access history page — same shape as
@@ -908,7 +907,21 @@ pub struct AccessHistorySummary {
     pub file_bytes: u64,
     pub prev_url: Option<String>,
     pub next_url: Option<String>,
-    pub error: Option<String>,
+    /// The technical detail of a failed read (the OS error text).
+    /// `None` on success.
+    pub error_detail: Option<String>,
+    /// `true` when the blocking read panicked. The message is
+    /// catalog-backed; the panic itself goes to the server log.
+    pub error_internal: bool,
+}
+
+impl AccessHistorySummary {
+    /// Did the query fail? The banner says so; the summary line and
+    /// the empty state stay quiet, so a failed read never reads as
+    /// "this day had no traffic".
+    pub fn has_error(&self) -> bool {
+        self.error_detail.is_some() || self.error_internal
+    }
 }
 
 impl AccessHistorySummary {
@@ -955,14 +968,25 @@ pub struct AccessStatsHostRow {
     pub hits: u64,
     /// Number of distinct visitor IPs behind this host.
     pub distinct_client_ips: usize,
-    /// The paths this host served, hits descending.
+    /// The paths this host served, hits descending. Capped for
+    /// display — see [`Self::paths_total`].
     pub paths: Vec<AccessStatsPathRow>,
+    /// How many distinct paths the host served. Larger than
+    /// `paths.len()` when the list was truncated for display.
+    pub paths_total: usize,
     /// The status-code families of this host's rows.
     pub status_counts: AccessStatusCounts,
     /// Most-recent request for this host.
     pub last_seen: String,
     /// The status of the most-recent request.
     pub last_status: u16,
+}
+
+impl AccessStatsHostRow {
+    /// How many of the host's paths the list does not show.
+    pub fn paths_hidden(&self) -> usize {
+        self.paths_total.saturating_sub(self.paths.len())
+    }
 }
 
 /// One path in the selected day.
@@ -1007,13 +1031,22 @@ pub struct AccessHistoryStatsPage {
     /// `true` when new hosts were dropped past the internal cap.
     pub hosts_capped: bool,
     pub file_bytes: u64,
-    pub error: Option<String>,
+    /// The technical detail of a failed read (the OS error text).
+    /// `None` on success.
+    pub error_detail: Option<String>,
+    /// `true` when the blocking read panicked.
+    pub error_internal: bool,
 }
 
 impl AccessHistoryStatsPage {
     /// Same byte buckets as [`AccessHistorySummary::file_size_human`].
     pub fn file_size_human(&self) -> String {
         format_bytes(self.file_bytes)
+    }
+
+    /// Did the query fail? See [`AccessHistorySummary::has_error`].
+    pub fn has_error(&self) -> bool {
+        self.error_detail.is_some() || self.error_internal
     }
 }
 
@@ -1031,6 +1064,10 @@ pub struct AccessLogsHistoryTemplate<'a> {
     pub active_nav: &'a str,
     /// Sub-nav token. [`subnav::HISTORY`].
     pub active_subnav: &'a str,
+    /// Where the shared filter form submits to.
+    pub filter_action: &'a str,
+    /// Where the shared filter form's "reset" link goes.
+    pub filter_reset: &'a str,
     /// One link per JSONL file, newest first.
     pub date_links: Vec<AccessHistoryDateLink>,
     /// The site selector.
@@ -1060,6 +1097,10 @@ pub struct AccessLogsStatsTemplate<'a> {
     pub active_nav: &'a str,
     /// Sub-nav token. [`subnav::STATS`].
     pub active_subnav: &'a str,
+    /// Where the shared filter form submits to.
+    pub filter_action: &'a str,
+    /// Where the shared filter form's "reset" link goes.
+    pub filter_reset: &'a str,
     /// One link per JSONL file.
     pub date_links: Vec<AccessHistoryDateLink>,
     /// The site selector.

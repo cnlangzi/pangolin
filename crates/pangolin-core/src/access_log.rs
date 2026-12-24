@@ -140,15 +140,18 @@ pub fn file_path_for(dir: &Path, today: NaiveDate) -> PathBuf {
 // an operator comparing them sees a difference that is not there.
 
 impl AccessLogEntry {
-    /// Render the timestamp as the operator's local-time string,
-    /// e.g. `"2026-09-20 12:34:56.789"`. Mirrors the JS
-    /// `formatTime()` used by the live-tail page.
+    /// Render the timestamp in the gateway's local timezone, e.g.
+    /// `"2026-09-20 12:34:56.789"`. Same shape as the JS
+    /// `formatTime()` used by the live-tail page, so the two views
+    /// read the same.
     ///
     /// Stored as UTC (the JSONL wire format is UTC ISO-8601); the
-    /// conversion to local happens in the renderer. We don't pin to
-    /// a specific timezone — the browser already knows the operator's
-    /// locale, so this method is a placeholder for a future per-user
-    /// preference.
+    /// conversion to local happens here. The server-rendered pages
+    /// therefore show the *gateway's* local time, while the live
+    /// tail — which renders in the browser — shows the *operator's*
+    /// local time. The two agree only when both are in the same
+    /// zone; the day the row belongs to is the UTC day either way,
+    /// and the pages label it as such.
     pub fn timestamp_local(&self) -> String {
         format_timestamp_local(self.timestamp)
     }
@@ -247,6 +250,25 @@ pub const MAX_STATS_CLIENT_IPS: usize = 100_000;
 /// a smaller cap buys the same bound for less memory.
 pub const MAX_STATS_CLIENT_IPS_PER_PATH: usize = 2_000;
 
+/// Maximum number of distinct paths the day-wide path table keeps.
+///
+/// A row's path is client-controlled — a scanner that sprays random
+/// URLs creates a new distinct path per request — so this table is
+/// capped **while** the day is read, not after the sort. Past the cap
+/// the extra paths are dropped from the table; the flag
+/// [`AccessHistoryStats::paths_capped`] says so, the day-wide hit
+/// total stays exact, and the hit counts of the rows that *are* shown
+/// stay exact.
+pub const MAX_STATS_PATHS_TOTAL: usize = 50_000;
+
+/// Maximum number of distinct host names the rollup counts.
+///
+/// The host *table* keeps [`MAX_STATS_HOSTS`] rows, but the "distinct
+/// hosts" summary counts every distinct host name the day had, up to
+/// this ceiling. Past it the count stops and the flag
+/// [`AccessHistoryStats::hosts_capped`] says so.
+pub const MAX_STATS_DISTINCT_HOSTS: usize = 10_000;
+
 /// A filtered, paginated query against one day's access-log file.
 ///
 /// All filter fields are `Option<String>` so the query owns its
@@ -339,8 +361,9 @@ impl<'a> AccessFilter<'a> {
 
     /// Build the filter of a rollup query.
     ///
-    /// The rollup has no exact mode: its rows are groups, not
-    /// free-text searches.
+    /// The rollup honours the same exact mode as the detail reader: a
+    /// history page that matched by equality must cross over to a
+    /// rollup of the same rows, not a wider substring rollup.
     fn from_stats(q: &'a AccessStatsQuery) -> Self {
         Self {
             site: q.site.as_ref(),
@@ -350,7 +373,7 @@ impl<'a> AccessFilter<'a> {
             method: q.method.as_deref().filter(|s| !s.is_empty()),
             client_ip: q.client_ip.as_deref().filter(|s| !s.is_empty()),
             user_agent: q.user_agent.as_deref().filter(|s| !s.is_empty()),
-            exact: false,
+            exact: q.exact,
         }
     }
 
@@ -637,6 +660,10 @@ pub struct AccessStatsQuery {
     pub client_ip: Option<String>,
     /// Case-insensitive substring match on the user agent.
     pub user_agent: Option<String>,
+    /// Match `host` and `path` by equality instead of by substring.
+    /// The stats page's rows are groups, but the *filter* the
+    /// operator set must mean the same thing on both pages.
+    pub exact: bool,
     /// Max path rows returned in the day-wide path table, after
     /// sorting by hits descending.
     pub path_limit: usize,
@@ -725,19 +752,25 @@ pub struct AccessHistoryStats {
     /// to the query's `path_limit`.
     pub paths: Vec<AccessPathRow>,
     /// Distinct paths matching the filters, **before** the display
-    /// limit. The UI shows "showing X of Y paths".
+    /// limit. The UI shows "showing X of Y paths". Capped at
+    /// [`MAX_STATS_PATHS_TOTAL`].
     pub path_total: usize,
     /// Total requests matching the filters.
     pub total_hits: u64,
-    /// Distinct hosts matching the filters.
+    /// Distinct hosts matching the filters. Counted independently of
+    /// the host table, so it stays exact past [`MAX_STATS_HOSTS`]
+    /// until [`MAX_STATS_DISTINCT_HOSTS`] is reached.
     pub distinct_hosts: usize,
-    /// Distinct visitor IPs matching the filters.
+    /// Distinct visitor IPs matching the filters. Capped at
+    /// [`MAX_STATS_CLIENT_IPS`].
     pub distinct_client_ips: usize,
     /// `true` when new paths were dropped past a cap.
     pub paths_capped: bool,
     /// `true` when a client-IP count stopped at its cap.
     pub clients_capped: bool,
-    /// `true` when new hosts were dropped past [`MAX_STATS_HOSTS`].
+    /// `true` when new hosts were dropped past [`MAX_STATS_HOSTS`],
+    /// or when the distinct-host count stopped at
+    /// [`MAX_STATS_DISTINCT_HOSTS`].
     pub hosts_capped: bool,
     /// Byte size of the selected file. `0` when the file is missing.
     pub file_bytes: u64,
@@ -860,6 +893,7 @@ pub fn query_history_stats(
     let filter = AccessFilter::from_stats(q);
 
     let mut hosts: HashMap<String, HostAcc> = HashMap::new();
+    let mut distinct_hosts: HashSet<String> = HashSet::new();
     let mut all_paths: HashMap<String, PathAcc> = HashMap::new();
     let mut all_client_ips: HashSet<String> = HashSet::new();
     let mut total_hits = 0u64;
@@ -873,6 +907,17 @@ pub fn query_history_stats(
         }
         total_hits += 1;
 
+        // The distinct-host counter is independent of the host table:
+        // the table keeps the first `MAX_STATS_HOSTS` hosts, but the
+        // summary card reports how many distinct hosts the day had.
+        if !distinct_hosts.contains(&entry.host) {
+            if distinct_hosts.len() < MAX_STATS_DISTINCT_HOSTS {
+                distinct_hosts.insert(entry.host.clone());
+            } else {
+                hosts_capped = true;
+            }
+        }
+
         // The global visitor set.
         if !all_client_ips.contains(&entry.client_ip) {
             if all_client_ips.len() < MAX_STATS_CLIENT_IPS {
@@ -882,11 +927,19 @@ pub fn query_history_stats(
             }
         }
 
-        // The day-wide path accumulator.
-        let path_acc = all_paths
-            .entry(entry.path.clone())
-            .or_insert_with(|| PathAcc::new(entry));
-        path_acc.note(entry, &mut clients_capped);
+        // The day-wide path accumulator. The cap is enforced *while*
+        // the day is read: a scanner spraying random URLs would
+        // otherwise leave one accumulator per distinct path, and the
+        // table would grow with the file instead of with the caps.
+        if let Some(path_acc) = all_paths.get_mut(&entry.path) {
+            path_acc.note(entry, &mut clients_capped);
+        } else if all_paths.len() < MAX_STATS_PATHS_TOTAL {
+            let mut path_acc = PathAcc::new(entry);
+            path_acc.note(entry, &mut clients_capped);
+            all_paths.insert(entry.path.clone(), path_acc);
+        } else {
+            paths_capped = true;
+        }
 
         // The host accumulator. A host past the cap is dropped from
         // the table, but its rows still count towards the day.
@@ -895,10 +948,13 @@ pub fn query_history_stats(
             hosts_capped = true;
             return;
         }
-        let host_acc = hosts
-            .entry(entry.host.clone())
-            .or_insert_with(|| HostAcc::new(entry));
-        host_acc.note(entry, &mut paths_capped, &mut clients_capped);
+        if let Some(host_acc) = hosts.get_mut(&entry.host) {
+            host_acc.note(entry, &mut paths_capped, &mut clients_capped);
+        } else {
+            let mut host_acc = HostAcc::new(entry);
+            host_acc.note(entry, &mut paths_capped, &mut clients_capped);
+            hosts.insert(entry.host.clone(), host_acc);
+        }
     })?;
 
     let mut host_rows: Vec<AccessDayHostRow> = hosts
@@ -948,11 +1004,12 @@ pub fn query_history_stats(
         paths_capped = true;
     }
     // The display limit keeps the page bounded; `path_total` still
-    // reports how many distinct paths the day had.
+    // reports how many distinct paths were tracked (itself capped at
+    // `MAX_STATS_PATHS_TOTAL`).
     path_rows.truncate(q.path_limit.max(1));
 
     Ok(AccessHistoryStats {
-        distinct_hosts: host_rows.len(),
+        distinct_hosts: distinct_hosts.len(),
         hosts: host_rows,
         paths: path_rows,
         path_total,
