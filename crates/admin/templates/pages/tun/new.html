@@ -13,9 +13,9 @@
     <p class="text-slate-600 dark:text-slate-300 text-sm mt-1">{{ lang.t("tunnels.new.subtitle") }}</p>
   </div>
 
-  {# The form body carries the panel and the buttons — see
+  {# The form body carries the form header and the panel — see
      views/tun/_form_fields.html. #}
-  <form method="POST" action="/tun/new" class="card p-6">
+  <form method="POST" action="/tun/new">
     {% include "components/_csrf.html" %}
     {% include "views/tun/_form_fields.html" %}
   </form>

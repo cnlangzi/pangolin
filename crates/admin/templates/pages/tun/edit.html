@@ -27,9 +27,9 @@
   {% endif %}
   {% endif %}
 
-  {# The form body carries the panel and the buttons — see
+  {# The form body carries the form header and the panel — see
      views/tun/_form_fields.html. #}
-  <form method="POST" action="/tun/edit?name={% if let Some(t) = tun %}{{ t.name }}{% endif %}" class="card p-6">
+  <form method="POST" action="/tun/edit?name={% if let Some(t) = tun %}{{ t.name }}{% endif %}">
     {% include "components/_csrf.html" %}
     {% include "views/tun/_form_fields.html" %}
   </form>

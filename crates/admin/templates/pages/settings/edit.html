@@ -9,20 +9,37 @@
     {{ lang.t("settings.subtitle") }}
   </p>
 
-  {% include "views/settings/_subnav.html" %}
+  {# ── The form header ─────────────────────────────────────────────── #}
+  {# The page's own bar: the panel navigation on the left, the save key
+     on the right.  The save key submits the **open** panel's form — the
+     server renders it for the active tab, so it always points at the
+     right one (issue #396). #}
+  <div data-form-header
+    class="sticky top-[60px] z-40 min-h-11 mb-6 flex items-center justify-between gap-4 px-3
+           rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800">
+    <div data-form-header-nav class="min-w-0 flex-1">
+      {% include "views/settings/_subnav.html" %}
+    </div>
+    <div data-form-header-actions class="flex items-center gap-2 shrink-0">
+      <button type="submit" form="settings-{{ active_tab }}-form"
+        class="inline-flex items-center justify-center rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition">{{ lang.t("common.save") }}</button>
+    </div>
+  </div>
 
   {# ── The gateway panel ────────────────────────────────────────────── #}
   {# All three panels are rendered into the same HTML; the ones that  #}
   {# are not the active tab carry the `hidden` attribute, so a deep  #}
   {# link, a refresh and the back button all work without any      #}
   {# client-side JavaScript.                                          #}
-  <section id="settings-panel-gateway" {% if active_tab != "gateway" %}hidden{% endif %} class="card p-6 mt-6">
-    <form method="POST" action="/settings">
+  <section id="settings-panel-gateway" {% if active_tab != "gateway" %}hidden{% endif %}
+    class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 mt-6">
+    <form id="settings-gateway-form" method="POST" action="/settings">
       {% include "components/_csrf.html" %}
       <div class="grid gap-6 lg:grid-cols-12 items-start">
         {# The left column carries the group: its title, what it is #}
-        {# for, how fresh it is and the button that saves it.        #}
-        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
+        {# for and how fresh it is.  The button that saves it lives in #}
+        {# the page's form header (issue #396).                          #}
+        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-[120px]">
           <div>
             <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("settings.panel.gateway") }}</h2>
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -47,24 +64,19 @@
             </p>
             {% endif %}
           </div>
-
-          <div class="flex gap-2">
-            <a href="/" class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors">{{ lang.t("common.cancel") }}</a>
-            <button type="submit" class="inline-flex items-center justify-center rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition">{{ lang.t("common.save") }}</button>
-          </div>
         </div>
 
         {# The right column carries the controls. #}
         <div class="lg:col-span-8 space-y-6">
           {# The message of a rejected save sits at the top of the
-             column: the save button is in the left one, so a message
-             at the bottom of a long form is a scroll away from the
-             button that produced it. #}
+             column: the save key is in the page's form header, so a
+             message at the bottom of a long form is a scroll away from
+             the button that produced it. #}
           {% if let Some(e) = error %}
-          <div class="alert-error text-sm" role="alert" data-testid="settings-error">
-            <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <div class="flex items-start gap-3 p-3.5 text-sm bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-500/30 rounded-lg" role="alert" data-testid="settings-error">
+            <svg class="w-5 h-5 flex-shrink-0 text-red-500 dark:text-red-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
-            <span>{{ e }}</span>
+            <span class="text-red-800 dark:text-red-200">{{ e }}</span>
           </div>
           {% endif %}
 
@@ -233,11 +245,12 @@
   {# The IP reputation settings (issue #141). A separate form: the #}
   {# settings live in the database, not in `ngx.yml`, and a failure #}
   {# to save them must not block the gateway settings above.        #}
-  <section id="settings-panel-reputation" {% if active_tab != "reputation" %}hidden{% endif %} class="card p-6 mt-6">
-    <form method="POST" action="/settings/badbots" data-testid="badbots-form">
+  <section id="settings-panel-reputation" {% if active_tab != "reputation" %}hidden{% endif %}
+    class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 mt-6">
+    <form id="settings-reputation-form" method="POST" action="/settings/badbots" data-testid="badbots-form">
       {% include "components/_csrf.html" %}
       <div class="grid gap-6 lg:grid-cols-12 items-start">
-        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-20">
+        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-[120px]">
           <div>
             <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("settings.ip_reputation") }}</h2>
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -266,20 +279,16 @@
             </p>
             {% endif %}
           </div>
-
-          <div class="flex gap-2">
-            <button type="submit" class="inline-flex items-center justify-center rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition">{{ lang.t("common.save") }}</button>
-          </div>
         </div>
 
         <div class="lg:col-span-8 space-y-6">
           {# The message of a rejected save sits at the top of the
-             column, next to the save button of the left one. #}
+             column, next to the save key in the page's form header. #}
           {% if let Some(e) = badbots_error %}
-          <div class="alert-error text-sm" role="alert" data-testid="badbots-error">
-            <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <div class="flex items-start gap-3 p-3.5 text-sm bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-500/30 rounded-lg" role="alert" data-testid="badbots-error">
+            <svg class="w-5 h-5 flex-shrink-0 text-red-500 dark:text-red-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
-            <span>{{ e }}</span>
+            <span class="text-red-800 dark:text-red-200">{{ e }}</span>
           </div>
           {% endif %}
 
@@ -365,12 +374,13 @@
   {# #262, #366 and #368). A separate form: the token and the dash API #}
   {# live in the database, not in `ngx.yml`, and a failure to save them #}
   {# must not block the other panels.                                     #}
-  <section id="settings-panel-dashboard" {% if active_tab != "dashboard" %}hidden{% endif %} class="card p-6 mt-6">
-    <form method="POST" action="/settings/dashboard" data-testid="dashboard-form">
+  <section id="settings-panel-dashboard" {% if active_tab != "dashboard" %}hidden{% endif %}
+    class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 mt-6">
+    <form id="settings-dashboard-form" method="POST" action="/settings/dashboard" data-testid="dashboard-form">
       {% include "components/_csrf.html" %}
       <div class="grid gap-6 lg:grid-cols-12 items-start">
         {# ── The left column: the channel's state ──────────────────── #}
-        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-20" data-testid="dashboard-side">
+        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-[120px]" data-testid="dashboard-side">
           <div>
             <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("settings.dashboard.title") }}</h2>
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -387,25 +397,10 @@
              panel would poll for nothing. #}
           {% if active_tab == "dashboard" %}
           {% include "views/settings/_dashboard_status.html" %}
-
-          {# The "reconnect now" button is a **sibling** of the polled
-             block, not a part of it: the block is destroyed and
-             recreated every three seconds, and a button that vanishes
-             under the pointer swallows the click. It points at the
-             form outside the settings form, so it submits the CSRF
-             token and nothing else. #}
-          <button type="submit" form="dashboard-reconnect-form" data-testid="dashboard-reconnect"
-                  class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
-            {{ lang.t("settings.dashboard.reconnect") }}
-          </button>
           {% endif %}
 
           <div class="text-xs text-slate-500 dark:text-slate-400">
             {{ lang.t("settings.dashboard.database_hint") }}
-          </div>
-
-          <div class="flex gap-2">
-            <button type="submit" class="inline-flex items-center justify-center rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition">{{ lang.t("common.save") }}</button>
           </div>
         </div>
 
@@ -418,11 +413,28 @@
           {% endif %}
 
           {% if let Some(e) = dashboard_error %}
-          <div class="alert-error text-sm" role="alert" data-testid="dashboard-error">
-            <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <div class="flex items-start gap-3 p-3.5 text-sm bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-500/30 rounded-lg" role="alert" data-testid="dashboard-error">
+            <svg class="w-5 h-5 flex-shrink-0 text-red-500 dark:text-red-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/></svg>
-            <span>{{ e }}</span>
+            <span class="text-red-800 dark:text-red-200">{{ e }}</span>
           </div>
+          {% endif %}
+
+          {# The "reconnect now" button is a **sibling** of the polled
+             block, not a part of it: the block is destroyed and
+             recreated every three seconds, and a button that vanishes
+             under the pointer swallows the click. It points at the
+             form outside the settings form, so it submits the CSRF
+             token and nothing else.
+
+             It lives in the right column (issue #396): the left column
+             of a panel carries the description only, and the button
+             that saves the panel lives in the page's form header. #}
+          {% if active_tab == "dashboard" %}
+          <button type="submit" form="dashboard-reconnect-form" data-testid="dashboard-reconnect"
+                  class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
+            {{ lang.t("settings.dashboard.reconnect") }}
+          </button>
           {% endif %}
 
           {# The node id: the hostname, read at runtime (issue #364).

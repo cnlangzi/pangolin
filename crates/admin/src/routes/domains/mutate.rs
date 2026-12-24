@@ -12,8 +12,7 @@ use bytes::Bytes;
 use http::Response;
 use http_body_util::Full;
 
-use super::pages::DOMAIN_TABS;
-use crate::routes::helpers::{parse_form, tab_of};
+use crate::routes::helpers::parse_form;
 use crate::templates::{DomainsEditTemplate, DomainsNewTemplate};
 use crate::{App, redirect_response};
 
@@ -154,9 +153,6 @@ pub async fn handle_create(
     lang: Lang,
 ) -> http::Result<Resp> {
     let params = parse_form(body);
-    // The tab the form was submitted from (issue #386). It is read
-    // before `params` moves into the parser's closure.
-    let submitted_tab = params.get("tab").cloned();
     let domain = params.get("domain").cloned().unwrap_or_default();
     // The whole form is validated by one shared parser (issue #185):
     // the JSON API validates through the very same function.
@@ -188,7 +184,6 @@ pub async fn handle_create(
                 csrf,
                 None,
                 lang,
-                submitted_tab.as_deref(),
             )
             .await;
         }
@@ -196,15 +191,7 @@ pub async fn handle_create(
     let parsed = match parsed {
         Ok(p) => p,
         Err(msg) => {
-            return render_create_page_with_error(
-                app,
-                &msg,
-                csrf,
-                None,
-                lang,
-                submitted_tab.as_deref(),
-            )
-            .await;
+            return render_create_page_with_error(app, &msg, csrf, None, lang).await;
         }
     };
 
@@ -260,15 +247,8 @@ pub async fn handle_create(
             Ok(redirect_response("/domains"))
         }
         Err(e) => {
-            render_create_page_with_error(
-                app,
-                &format!("Database error: {e}"),
-                csrf,
-                None,
-                lang,
-                submitted_tab.as_deref(),
-            )
-            .await
+            render_create_page_with_error(app, &format!("Database error: {e}"), csrf, None, lang)
+                .await
         }
     }
 }
@@ -297,9 +277,6 @@ pub async fn handle_update(
         return Ok(crate::not_found(lang));
     };
     let params = parse_form(body);
-    // The tab the form was submitted from (issue #386). It is read
-    // before `params` moves into the parser's closure.
-    let submitted_tab = params.get("tab").cloned();
 
     // Look up the existing row — 404 if absent. The PK is immutable;
     // we read everything else from the DB and overlay the form fields.
@@ -346,7 +323,6 @@ pub async fn handle_update(
                 csrf,
                 &existing,
                 lang,
-                submitted_tab.as_deref(),
             )
             .await;
         }
@@ -354,16 +330,7 @@ pub async fn handle_update(
     let parsed = match parsed {
         Ok(p) => p,
         Err(msg) => {
-            return render_edit_page_with_error(
-                app,
-                &domain_pk,
-                &msg,
-                csrf,
-                &existing,
-                lang,
-                submitted_tab.as_deref(),
-            )
-            .await;
+            return render_edit_page_with_error(app, &domain_pk, &msg, csrf, &existing, lang).await;
         }
     };
 
@@ -425,7 +392,6 @@ pub async fn handle_update(
                 csrf,
                 &existing,
                 lang,
-                submitted_tab.as_deref(),
             )
             .await
         }
@@ -443,7 +409,6 @@ async fn render_edit_page_with_error(
     csrf: &str,
     existing: &pangolin_core::types::Domain,
     lang: Lang,
-    tab: Option<&str>,
 ) -> http::Result<Resp> {
     // The reads run on the blocking pool, under one connection
     // (issue #254).
@@ -472,7 +437,6 @@ async fn render_edit_page_with_error(
             .map(|k| k.as_str().to_string())
             .unwrap_or_default(),
         action: "update",
-        active_tab: tab_of(tab, DOMAIN_TABS),
         lang,
     }
     .render()
@@ -491,7 +455,6 @@ async fn render_create_page_with_error(
     csrf: &str,
     preselected_site: Option<&str>,
     lang: Lang,
-    tab: Option<&str>,
 ) -> http::Result<Resp> {
     // The reads run on the blocking pool, under one connection
     // (issue #254).
@@ -517,7 +480,6 @@ async fn render_create_page_with_error(
         enabled_checked: true,
         challenge_kind_value: String::new(),
         action: "create",
-        active_tab: tab_of(tab, DOMAIN_TABS),
         lang,
     }
     .render()

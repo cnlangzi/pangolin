@@ -9,17 +9,12 @@ use http_body_util::Full;
 
 use crate::App;
 use crate::i18n::Lang;
-use crate::routes::helpers::tab_of;
 use crate::templates::{
     DomainsEditTemplate, DomainsFormNarrowView, DomainsListTemplate, DomainsNewTemplate,
     SiteDomainsTemplate,
 };
 
 type Resp = Response<Full<Bytes>>;
-
-/// The tabs of the domain form, in the order the strip shows them
-/// (issue #386).
-pub const DOMAIN_TABS: &[&str] = &["basic", "cert"];
 
 fn ok_html(body: String) -> http::Result<Resp> {
     Ok(Response::builder()
@@ -51,12 +46,7 @@ pub async fn render(app: &Arc<App>, csrf: &str, lang: Lang) -> http::Result<Resp
     ok_html(crate::render_with_assets_and_csrf(html, csrf))
 }
 
-pub async fn render_create_page(
-    app: &Arc<App>,
-    csrf: &str,
-    lang: Lang,
-    tab: Option<&str>,
-) -> http::Result<Resp> {
+pub async fn render_create_page(app: &Arc<App>, csrf: &str, lang: Lang) -> http::Result<Resp> {
     // The reads run on the blocking pool, under one connection
     // (issue #254).
     let (sites, dns_providers) = app
@@ -81,7 +71,6 @@ pub async fn render_create_page(
         enabled_checked: true,
         challenge_kind_value: String::new(),
         action: "create",
-        active_tab: tab_of(tab, DOMAIN_TABS),
         lang,
     }
     .render()
@@ -102,7 +91,6 @@ pub async fn render_edit_page(
     domain: Option<String>,
     csrf: &str,
     lang: Lang,
-    tab: Option<&str>,
 ) -> http::Result<Resp> {
     let Some(domain_pk) = domain else {
         return Ok(crate::not_found(lang));
@@ -146,7 +134,6 @@ pub async fn render_edit_page(
             .map(|k| k.as_str().to_string())
             .unwrap_or_default(),
         action: "update",
-        active_tab: tab_of(tab, DOMAIN_TABS),
         lang,
     }
     .render()
@@ -243,7 +230,6 @@ pub async fn api_render_form_new(
         enabled_checked: true,
         challenge_kind_value: String::new(),
         action: "create",
-        active_tab: "basic",
         lang,
     }
     .render()

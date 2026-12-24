@@ -527,26 +527,28 @@ scanner.
 
 ## The admin UI
 
+Which fields each page carries is a contract and is listed below. How
+the pages lay them out is not — the page skeleton, the widget forms and
+the class recipes live in [docs/admin/ui-ux.md](../admin/ui-ux.md).
+
 **Site form** (`/sites/new`, `/sites/edit`):
 
-* a provider dropdown generated from the registry, with "inherit the
+* the provider, generated from the registry, with "inherit the
   global default" as the first option;
-* the three custom header name inputs (empty ⇒ inherit the global
-  names);
-* the guard tri-state (inherit / off / on);
-* a textarea for the manual ranges (one CIDR per line);
-* a read-only line showing the effective provider, the number of
-  ranges in its range set and the last successful fetch;
-* a "custom 403 page" textarea next to the existing custom `429`
-  textarea.
+* the three custom header names (empty ⇒ inherit the global names);
+* the guard mode (inherit / off / on);
+* the manual ranges (one CIDR per line);
+* the effective provider, the number of ranges in its range set and
+  the last successful fetch — read-only;
+* the custom `403` page, next to the custom `429` page.
 
 **Settings page** (`/settings`):
 
-* the provider radio group, generated from the registry;
-* the global custom header name inputs;
-* a checkbox for the global guard default;
-* a table of the providers' range sets: range count, last fetch time,
-  status and last error;
+* the provider, as a choice between the registry's providers;
+* the global custom header names;
+* the global guard default;
+* the providers' range sets: range count, last fetch time, status and
+  last error;
 * the guard rejection counter;
 * the two version counters of the global configuration, so an operator
   can see whether the dashboard's next sync will overwrite a local

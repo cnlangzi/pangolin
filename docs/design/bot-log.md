@@ -235,11 +235,12 @@ could have restarted it.
 
 ## What the panel shows, and what it does not
 
-The **JSONL writer** card on `/logs/bots` renders the supervisor's state:
-"Running" while the writer task is up, "Not running" when it was never
-started, "Stopped: automatic repair failed after N restart(s)" once the
-budget is spent, plus a line for the restart count and one for the entries
-the hot path had to drop.
+The **JSONL writer** widget on `/logs/bots` renders the supervisor's
+state — its shape is described in
+[docs/admin/ui-ux.md](../admin/ui-ux.md): "Running" while the writer
+task is up, "Not running" when it was never started, "Stopped: automatic
+repair failed after N restart(s)" once the budget is spent, plus a line
+for the restart count and one for the entries the hot path had to drop.
 
 Three limits are worth stating, because the panel is the operator's only
 view of the write path:
@@ -379,7 +380,8 @@ downloaded".
 The **Verification status** panel on `/logs/bots` closes that gap. It is
 server-rendered from the validator's in-memory state (no DNS or HTTP
 request on the page path) and reports every registry bot in one of three
-states:
+states (the panel's shape is described in
+[docs/admin/ui-ux.md](../admin/ui-ux.md)):
 
 | State | Meaning | Operator response |
 | ----- | ------- | ----------------- |
