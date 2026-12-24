@@ -241,8 +241,10 @@ mod upstream_host;
 // CryptoProvider before any test touches TLS. Delegated to
 // `pangolin_core::install_crypto_provider` so every binary + test
 // harness routes through the same helper.
+// ctor 1.0 requires the `unsafe` marker because the constructor runs
+// before `main`, outside the runtime's normal setup.
 #[cfg(feature = "integration")]
-#[ctor::ctor]
+#[ctor::ctor(unsafe)]
 fn init_crypto() {
     pangolin_core::install_crypto_provider();
     // The in-process suites (the dashboard channel) log through the
