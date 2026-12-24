@@ -669,3 +669,90 @@ async fn dns_edit_form_saves_the_provider_it_edits() {
         "the kind must not change on save"
     );
 }
+
+// ── §18 — A rejected save re-renders the form (issue #396) ──────────────────
+
+/// A rejected save comes back as the form, with the error on it.
+///
+/// The edit form posts to the provider's own route (issue #396), so a
+/// validation failure has to be answered with the form again: the
+/// operator reads what went wrong, fixes it and saves. A bare text page
+/// would strand them on a page with no way back into the form.
+#[tokio::test]
+async fn dns_edit_re_renders_the_form_when_the_save_is_rejected() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    // An Aliyun provider: its AccessKey ID comes from the form field and
+    // not from the stored configuration, so clearing it fails the save.
+    let page = client.get("/dns/new").await.unwrap().text().await.unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    let resp = client
+        .post_form(
+            "/dns/new",
+            &[
+                ("name", "aliyun-cf"),
+                ("kind", "aliyun"),
+                ("access_key_id", "LTAI-test"),
+                ("access_key_secret", "test-secret"),
+                ("region", "cn-hangzhou"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302, "the create must redirect");
+
+    // Clearing the AccessKey ID and saving fails the validation.
+    let page = client
+        .get("/dns/aliyun-cf/edit")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    let resp = client
+        .post_form(
+            "/dns/aliyun-cf/edit",
+            &[
+                ("name", "aliyun-cf"),
+                ("kind", "aliyun"),
+                ("access_key_id", ""),
+                ("access_key_secret", "test-secret"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "a rejected save must answer with the form, not a bare error page"
+    );
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("data-tab-error"),
+        "the re-rendered form must carry the error summary: {body}"
+    );
+    assert!(
+        body.contains(r#"action="/dns/aliyun-cf/edit""#),
+        "the re-rendered form must post to the provider's own route: {body}"
+    );
+    assert!(
+        body.contains(r#"name="access_key_id""#),
+        "the re-rendered form must carry the field the operator has to fix: {body}"
+    );
+    // The placeholders have to be substituted: a page rendered without
+    // them has a literal `__CSRF__` token the server refuses, and no
+    // script at all.
+    assert!(
+        !body.contains("__CSRF__"),
+        "the re-rendered form must carry the session's CSRF token: {body}"
+    );
+    assert!(
+        !body.contains("__JS_FILE__"),
+        "the re-rendered form must carry the script: {body}"
+    );
+}

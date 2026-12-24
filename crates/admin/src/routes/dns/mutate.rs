@@ -16,7 +16,7 @@ use pangolin_core::DnsProviderKind;
 use crate::{App, redirect_response};
 
 use super::helpers::is_valid_dns_name;
-use super::pages::build_new_form;
+use super::pages::{build_edit_form, build_new_form};
 use crate::routes::helpers::parse_form;
 
 use std::collections::HashMap;
@@ -113,7 +113,7 @@ pub async fn handle_update(
     app: &Arc<App>,
     name: Option<String>,
     body: &[u8],
-    _csrf: &str,
+    csrf: &str,
     lang: Lang,
 ) -> http::Result<Resp> {
     let Some(name) = name else {
@@ -133,7 +133,7 @@ pub async fn handle_update(
 
     let parsed = match parse_dns_provider_form(&params, &name, Some(&existing), lang) {
         Ok(p) => p,
-        Err(e) => return Ok(error_response(&e)),
+        Err(e) => return render_edit_page_with_error(app, &name, &e, csrf, lang).await,
     };
 
     let updated = pangolin_core::types::DnsProvider {
@@ -153,8 +153,48 @@ pub async fn handle_update(
             app.reload_indexes().await;
             Ok(redirect_response("/dns"))
         }
-        Err(e) => Ok(error_response(&format!("Database error: {e}"))),
+        Err(e) => {
+            render_edit_page_with_error(app, &name, &format!("Database error: {e}"), csrf, lang)
+                .await
+        }
     }
+}
+
+/// Re-render the edit form with an error message.
+///
+/// The edit form posts to the provider's own route (issue #396), so a
+/// rejected save has to come back as the form with a message: the
+/// operator reads what went wrong and fixes it, instead of landing on
+/// a bare text page with no way back into the form. The create path
+/// has always done this.
+async fn render_edit_page_with_error(
+    app: &Arc<App>,
+    name: &str,
+    error: &str,
+    csrf: &str,
+    lang: Lang,
+) -> http::Result<Resp> {
+    // The form is filled with the stored provider, so the operator does
+    // not lose what the row already carries.
+    let provider = {
+        let key = name.to_string();
+        app.with_db_or(move |db| pangolin_core::db::get_dns_provider(db, &key).unwrap_or(None))
+            .await
+    };
+    let Some(provider) = provider else {
+        // The row is gone: there is no form to re-render.
+        return Ok(error_response(error));
+    };
+    let html = build_edit_form(&provider, Some(error), lang)
+        .render()
+        .unwrap();
+    Ok(Response::builder()
+        .status(200)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .body(Full::new(Bytes::from(crate::render_with_assets_and_csrf(
+            html, csrf,
+        ))))
+        .expect("response builder for 200 OK should not fail"))
 }
 
 pub async fn handle_test(app: &Arc<App>, body: &[u8], lang: Lang) -> http::Result<Resp> {
@@ -297,14 +337,20 @@ async fn delete_provider_txn(app: &Arc<App>, name: &str) -> anyhow::Result<usize
 fn render_create_page_with_error(
     _app: &Arc<App>,
     err: &str,
-    _csrf: &str,
+    csrf: &str,
     lang: Lang,
 ) -> http::Result<Resp> {
     let html = build_new_form(Some(err), lang).render().unwrap();
+    // The placeholders have to be substituted here: the raw HTML carries
+    // the `__CSRF__` token and the `__JS_FILE__` script, so a page
+    // rendered without them has no stylesheet, no script and a token
+    // the server refuses.
     Ok(Response::builder()
         .status(200)
         .header("Content-Type", "text/html; charset=utf-8")
-        .body(Full::new(Bytes::from(html)))
+        .body(Full::new(Bytes::from(crate::render_with_assets_and_csrf(
+            html, csrf,
+        ))))
         .expect("response builder for 200 OK should not fail"))
 }
 

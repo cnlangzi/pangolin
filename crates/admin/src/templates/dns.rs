@@ -13,6 +13,18 @@ use askama::Template;
 use crate::i18n::Lang;
 use pangolin_core::types::DnsProvider;
 
+/// The URL the **new** DNS provider form posts to.
+pub(super) const DNS_NEW_FORM_ACTION: &str = "/dns/new";
+
+/// The URL the **edit** DNS provider form posts to.
+///
+/// The edit form posts to the route that edits **this** provider
+/// (issue #396): the page it was rendered from. The form has no tabs,
+/// so the action carries no panel.
+pub(super) fn dns_edit_form_action(name: &str) -> String {
+    format!("/dns/{}/edit", urlencoding::encode(name))
+}
+
 // ─── List page (GET /dns) ──────────────────────────────────────────────────────
 
 #[derive(Template)]
@@ -40,7 +52,6 @@ pub struct DnsProvidersNewTemplate<'a> {
     /// Always `None` for the "new" page. Present so the shared
     /// `views/dns/_form_fields.html` compiles in the new context.
     pub provider: Option<DnsProvider>,
-    pub action: &'a str,
     pub is_edit: bool,
     pub error: Option<&'a str>,
     pub active_nav: &'a str,
@@ -58,6 +69,10 @@ pub struct DnsProvidersNewTemplate<'a> {
 }
 
 impl<'a> DnsProvidersNewTemplate<'a> {
+    /// The URL the form posts to: the create route.
+    pub fn form_action(&self) -> String {
+        DNS_NEW_FORM_ACTION.to_string()
+    }
     pub fn name_value(&self) -> &str {
         self.provider
             .as_ref()
@@ -87,17 +102,6 @@ impl<'a> DnsProvidersNewTemplate<'a> {
     pub fn tencent_secret_id_value(&self) -> &str {
         self.tencent_secret_id.as_deref().unwrap_or("")
     }
-    /// The URL the form posts to.
-    ///
-    /// The edit form posts to the route that edits **this** provider
-    /// (issue #396): the page it was rendered from. The form has no
-    /// tabs, so the action carries no panel.
-    pub fn form_action(&self) -> String {
-        match self.provider.as_ref() {
-            Some(p) => format!("/dns/{}/edit", urlencoding::encode(&p.name)),
-            None => "/dns/new".to_string(),
-        }
-    }
 }
 
 // ─── Edit page (GET /dns/{name}/edit) ──────────────────────────────────────────
@@ -106,7 +110,6 @@ impl<'a> DnsProvidersNewTemplate<'a> {
 #[template(path = "pages/dns/edit.html")]
 pub struct DnsProvidersEditTemplate<'a> {
     pub provider: Option<DnsProvider>,
-    pub action: &'a str,
     pub is_edit: bool,
     pub error: Option<&'a str>,
     pub active_nav: &'a str,
@@ -124,6 +127,10 @@ pub struct DnsProvidersEditTemplate<'a> {
 }
 
 impl<'a> DnsProvidersEditTemplate<'a> {
+    /// The URL the form posts to: the route of the provider it edits.
+    pub fn form_action(&self) -> String {
+        dns_edit_form_action(self.name_value())
+    }
     pub fn name_value(&self) -> &str {
         self.provider
             .as_ref()
@@ -153,17 +160,6 @@ impl<'a> DnsProvidersEditTemplate<'a> {
     pub fn tencent_secret_id_value(&self) -> &str {
         self.tencent_secret_id.as_deref().unwrap_or("")
     }
-    /// The URL the form posts to.
-    ///
-    /// The edit form posts to the route that edits **this** provider
-    /// (issue #396): the page it was rendered from. The form has no
-    /// tabs, so the action carries no panel.
-    pub fn form_action(&self) -> String {
-        match self.provider.as_ref() {
-            Some(p) => format!("/dns/{}/edit", urlencoding::encode(&p.name)),
-            None => "/dns/new".to_string(),
-        }
-    }
 }
 
 // ─── Form fields view (shared by new + edit) ──────────────────────────────────
@@ -172,7 +168,6 @@ impl<'a> DnsProvidersEditTemplate<'a> {
 #[template(path = "views/dns/_form_fields.html")]
 pub struct DnsProvidersFormFieldsView<'a> {
     pub provider: Option<DnsProvider>,
-    pub action: &'a str,
     pub is_edit: bool,
     pub error: Option<&'a str>,
     pub active_nav: &'a str,
@@ -218,16 +213,5 @@ impl<'a> DnsProvidersFormFieldsView<'a> {
     }
     pub fn tencent_secret_id_value(&self) -> &str {
         self.tencent_secret_id.as_deref().unwrap_or("")
-    }
-    /// The URL the form posts to.
-    ///
-    /// The edit form posts to the route that edits **this** provider
-    /// (issue #396): the page it was rendered from. The form has no
-    /// tabs, so the action carries no panel.
-    pub fn form_action(&self) -> String {
-        match self.provider.as_ref() {
-            Some(p) => format!("/dns/{}/edit", urlencoding::encode(&p.name)),
-            None => "/dns/new".to_string(),
-        }
     }
 }

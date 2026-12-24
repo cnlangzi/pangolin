@@ -71,7 +71,7 @@ pub async fn render_edit_page(
     let Some(provider) = provider else {
         return Ok(crate::not_found(lang));
     };
-    let html = build_edit_form(&provider, lang).render().unwrap();
+    let html = build_edit_form(&provider, None, lang).render().unwrap();
     ok_html(crate::render_with_assets_and_csrf(html, csrf))
 }
 
@@ -83,7 +83,6 @@ pub(super) fn build_new_form<'a>(
 ) -> DnsProvidersNewTemplate<'a> {
     DnsProvidersNewTemplate {
         provider: None,
-        action: "/dns/new",
         is_edit: false,
         error,
         active_nav: "dns",
@@ -106,6 +105,7 @@ pub(super) fn build_new_form<'a>(
 /// `routes/dns.rs`.
 pub(super) fn build_edit_form<'a>(
     provider: &'a pangolin_core::types::DnsProvider,
+    error: Option<&'a str>,
     lang: Lang,
 ) -> DnsProvidersEditTemplate<'a> {
     let v: serde_json::Value = serde_json::from_str(&provider.config).unwrap_or_default();
@@ -192,9 +192,8 @@ pub(super) fn build_edit_form<'a>(
     };
     DnsProvidersEditTemplate {
         provider: Some(provider.clone()),
-        action: "/dns/edit",
         is_edit: true,
-        error: None,
+        error,
         active_nav: "dns",
         cf_token,
         cf_token_set,
