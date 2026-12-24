@@ -23,9 +23,9 @@ The repository has to be added first:
 ```bash
 # Debian / Ubuntu
 sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.gpg \
+curl -fsSL https://kynocdn.github.io/pangolin/pangolin-archive-keyring.gpg \
   | sudo tee /etc/apt/keyrings/pangolin-archive-keyring.gpg > /dev/null
-echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://cnlangzi.github.io/pangolin stable main" \
+echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://kynocdn.github.io/pangolin stable main" \
   | sudo tee /etc/apt/sources.list.d/pangolin.list
 sudo apt update
 ```
@@ -34,11 +34,11 @@ sudo apt update
 # RHEL / Rocky / Alma — /etc/yum.repos.d/pangolin.repo
 [pangolin]
 name=Pangolin
-baseurl=https://cnlangzi.github.io/pangolin/rpm/
+baseurl=https://kynocdn.github.io/pangolin/rpm/
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
-gpgkey=https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.asc
+gpgkey=https://kynocdn.github.io/pangolin/pangolin-archive-keyring.asc
 ```
 
 The installation **does not start the service** — the gateway is enabled for the next boot and started once the configuration is right:
@@ -57,8 +57,14 @@ If you would rather not install a package on the host, use the official
 image (`linux/amd64` and `linux/arm64` are both covered):
 
 ```bash
-docker pull ghcr.io/cnlangzi/pangolin-ngx:v0.3.0
+docker pull ghcr.io/kynocdn/pangolin-ngx:v0.3.0
 ```
+
+> **The images moved to a new namespace.** The images are published under
+> `ghcr.io/kynocdn/` now. The previous namespace `ghcr.io/cnlangzi/` is frozen at
+> `v0.0.7`: the old command `docker pull ghcr.io/cnlangzi/pangolin-ngx:latest`
+> still succeeds, but it silently yields a stale image. Use
+> `ghcr.io/kynocdn/pangolin-ngx` instead.
 
 The image carries **exactly** the binary and the configuration the deb
 package installs (the configuration is at `/etc/pangolin/ngx.yml`, the
@@ -71,7 +77,7 @@ docker run -d --name pangolin-ngx \
   -v pangolin-data:/var/lib/pangolin \
   -v pangolin-logs:/var/log/pangolin \
   -v pangolin-cache:/var/cache/pangolin \
-  ghcr.io/cnlangzi/pangolin-ngx:v0.3.0
+  ghcr.io/kynocdn/pangolin-ngx:v0.3.0
 ```
 
 The three volumes hold the database, the certificates and the logs, and
@@ -83,7 +89,7 @@ The tunnel node is a second image:
 ```bash
 docker run -d --name pangolin-tun \
   -v pangolin-tun-data:/var/lib/pangolin-tun \
-  ghcr.io/cnlangzi/pangolin-tun:v0.3.0
+  ghcr.io/kynocdn/pangolin-tun:v0.3.0
 ```
 
 The tunnel node needs **no inbound port** — it dials the gateway's
@@ -120,7 +126,7 @@ The image contract and the publishing procedure are in
 Requires Rust 1.96.
 
 ```bash
-git clone https://github.com/cnlangzi/pangolin.git
+git clone https://github.com/kynocdn/pangolin.git
 cd pangolin
 make build
 ```
@@ -154,10 +160,10 @@ The one-line installer installs one component at a time (Linux x86_64 / arm64 an
 
 ```bash
 # gateway
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
 
 # tunnel node
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
+curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
 The script works in this order:
@@ -180,8 +186,8 @@ Arguments and environment variables:
 | first argument / `PANGOLIN_COMPONENT` | required | Component to install: `ngx` (gateway) or `tun` (tunnel node). The recommended form is `... \| sudo sh -s -- ngx`; `PANGOLIN_COMPONENT=tun` also works |
 | `PANGOLIN_VERSION` | empty (latest stable release) | Pins the version; `0.3.0` and `v0.3.0` both work. Only releases that **include the packaged configuration (`ngx.yml` / `tun.yml`) and systemd units** are supported; install older releases by hand |
 | `PANGOLIN_INSTALL_DIR` | `/usr/local/pangolin` | Where the component is installed (must be an absolute path) |
-| `PANGOLIN_BASE_URL` | `https://github.com/cnlangzi/pangolin/releases/download` | Base URL for downloads |
-| `PANGOLIN_LATEST_URL` | `https://github.com/cnlangzi/pangolin/releases/latest` | URL used to resolve the latest version |
+| `PANGOLIN_BASE_URL` | `https://github.com/kynocdn/pangolin/releases/download` | Base URL for downloads |
+| `PANGOLIN_LATEST_URL` | `https://github.com/kynocdn/pangolin/releases/latest` | URL used to resolve the latest version |
 | `PANGOLIN_NO_SERVICE` | unset | Set to `1` to skip the system user, unit installation and all `systemctl` calls |
 | `PANGOLIN_SYSTEMD_DIR` | `/etc/systemd/system` | Where the systemd unit is installed |
 
@@ -209,8 +215,8 @@ version you want to install):
 
 ```bash
 VERSION=v0.3.0
-curl -LO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
-curl -LO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
+curl -LO "https://github.com/kynocdn/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
+curl -LO "https://github.com/kynocdn/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
 
 sha256sum -c SHA256SUMS.txt
 

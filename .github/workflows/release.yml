@@ -1110,7 +1110,7 @@ jobs:
             runs-on: ubuntu-22.04-arm
     env:
       REGISTRY: ghcr.io
-      IMAGE_OWNER: cnlangzi
+      IMAGE_OWNER: kynocdn
       BASE_IMAGE: debian:bookworm-slim
     steps:
       - uses: actions/checkout@v5
@@ -1309,7 +1309,7 @@ jobs:
       cancel-in-progress: false
     env:
       REGISTRY: ghcr.io
-      IMAGE_OWNER: cnlangzi
+      IMAGE_OWNER: kynocdn
     steps:
       - uses: actions/checkout@v5
         with:
@@ -1498,13 +1498,13 @@ jobs:
             Every release also publishes two multi-architecture images to GitHub
             Container Registry. They carry the same binaries as the assets below.
 
-            * `ghcr.io/cnlangzi/pangolin-ngx:${{ github.ref_name }}` — the gateway
+            * `ghcr.io/kynocdn/pangolin-ngx:${{ github.ref_name }}` — the gateway
               (`linux/amd64`, `linux/arm64`)
-            * `ghcr.io/cnlangzi/pangolin-tun:${{ github.ref_name }}` — the tunnel
+            * `ghcr.io/kynocdn/pangolin-tun:${{ github.ref_name }}` — the tunnel
               node (`linux/amd64`, `linux/arm64`)
 
             ```bash
-            docker pull ghcr.io/cnlangzi/pangolin-ngx:${{ github.ref_name }}
+            docker pull ghcr.io/kynocdn/pangolin-ngx:${{ github.ref_name }}
             ```
 
             The images are pushed in parallel with the release, so they can show

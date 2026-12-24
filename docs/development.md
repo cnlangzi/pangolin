@@ -352,13 +352,13 @@ end-to-end check.
 ## The runtime images
 
 Every release publishes two container images to GitHub Container
-Registry: `ghcr.io/cnlangzi/pangolin-ngx` (the gateway) and
-`ghcr.io/cnlangzi/pangolin-tun` (the tunnel node). Their definition
+Registry: `ghcr.io/kynocdn/pangolin-ngx` (the gateway) and
+`ghcr.io/kynocdn/pangolin-tun` (the tunnel node). Their definition
 is `packaging/container/runtime.dockerfile`, and the release workflow
 builds and pushes them.
 
 ```bash
-docker pull ghcr.io/cnlangzi/pangolin-ngx:v0.3.0
+docker pull ghcr.io/kynocdn/pangolin-ngx:v0.3.0
 ```
 
 Two things are worth knowing before you touch either:

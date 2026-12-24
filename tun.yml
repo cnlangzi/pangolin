@@ -31,7 +31,7 @@
 # its log when it finds one of them set.
 #
 # The full field reference is
-# https://github.com/cnlangzi/pangolin/blob/main/docs/configuration.md
+# https://github.com/kynocdn/pangolin/blob/main/docs/configuration.md
 
 gateways:
   - server: 127.0.0.1:9001   # the gateway's `tunnel.addr` to connect to.
