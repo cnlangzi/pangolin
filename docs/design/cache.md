@@ -489,9 +489,10 @@ request for the path — in any encoding — goes to the origin.
 
 ### The admin's "clear the cache" — everything
 
-The dashboard carries a cache card with the cache's counters and a
-**clear cache** button. The button empties the cache: the memory
-tier in one go, the disk tier's files one by one. A file that
+The dashboard carries a cache widget with the cache's counters and a
+**clear cache** button; its shape is described in
+[docs/admin/ui-ux.md](../admin/ui-ux.md). The button empties the cache:
+the memory tier in one go, the disk tier's files one by one. A file that
 cannot be deleted is skipped and logged — the rest of the cache is
 still emptied, and the request path is not affected. A file that
 survived is not served any more (the index no longer knows it), but
@@ -548,9 +549,9 @@ They are **process-local** and reset when the process restarts. A
 gateway that runs without a cache answers with zeros, so the reader
 does not have to know whether the cache exists.
 
-The dashboard's cache card reads them live: the counters are read as
-they are, with no publishing thread and no snapshot to wait for. The
-card is polled every two seconds, like the other live panels of the
+The dashboard's cache widget reads them live: the counters are read as
+they are, with no publishing thread and no snapshot to wait for. It
+is polled every two seconds, like the other live panels of the
 dashboard.
 
 ## Where the cache sits in the request

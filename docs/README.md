@@ -20,6 +20,7 @@ New to Pangolin? Start here:
 - [Database migrations](migrations.md) — how the SQLite schema is versioned and applied (refinery)
 - [Release procedure](release.md) — how a `v*` tag becomes a GitHub Release with `pangolin-ngx` / `pangolin-tun`, and how the deb / rpm packages and the apt / rpm repository are published
 - [Reload API](admin/reload-api.md) — `POST /api/reload` for refreshing the in-memory config after out-of-band DB edits
+- [Admin UI specification](admin/ui-ux.md) — the admin UI's single source of truth: the page skeleton, the form pages, the feedback, the class recipes, the colours and the typography
 - [Admin UI templates](admin/template-guide.md) — how to write the admin UI's Askama templates
 
 ## Development
