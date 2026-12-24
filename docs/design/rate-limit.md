@@ -629,8 +629,10 @@ restarts; the configuration lives in SQLite and survives restarts.
 
 ## Admin UI
 
-- The site create / edit form gains a "Rate limit" section with the
-  eight policy fields and a textarea for the custom 429 page.
+- The site create / edit form carries a "Rate limit" section with the
+  eight policy fields and a textarea for the custom 429 page. How the
+  section is laid out is described in
+  [docs/admin/ui-ux.md](../admin/ui-ux.md).
   Server-side validation bounds the values: limits `0..=1_000_000`,
   windows `1..=86_400`, capacities `1..=262_144`, the custom page
   `0..=65_536` bytes. The capacity ceiling keeps a typo from
@@ -649,13 +651,12 @@ restarts; the configuration lives in SQLite and survives restarts.
   registry id is safe as a form field name (`A-Z`, `a-z`, `0-9`, `-`,
   `_`) are offered, so an id from a hand-written YAML cannot produce
   an invalid field name.
-- The list is a **table** — one row per bot, with the bot id, the
-  vendor and the category in their own columns — with a filter box
-  above it, a counter ("n of total selected"), and two bulk buttons
-  that tick or untick the rows the filter currently shows. The counter
-  counts the ticked boxes of the **whole** table: it is the length of
-  the list the site keeps, not the length of what the filter happens
-  to show.
+- The list is a **table** — one row per bot — with a filter, a
+  counter ("n of total selected") and two bulk buttons that tick or
+  untick the rows the filter currently shows. Its layout is described
+  in [docs/admin/ui-ux.md](../admin/ui-ux.md). The counter counts the
+  ticked boxes of the **whole** table: it is the length of the list
+  the site keeps, not the length of what the filter happens to show.
 - The filter is a **display** concern: it hides a row by adding the
   `hidden` class to it and never disables its checkbox, so a ticked
   row the filter hides is still submitted. The list the server stores

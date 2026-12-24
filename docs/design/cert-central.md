@@ -36,7 +36,7 @@ standalone node has no fleet, and "connected to the dashboard" is
 what makes a node a cluster node.
 
 The mode is **not** a configuration key. It lives in the database and
-is changed on the `/settings` page, in the "Dashboard" card.
+is changed on the `/settings` page, in its "Dashboard" panel.
 
 ### What the upgrade does
 
@@ -198,17 +198,19 @@ UI. It does **not** decide the renewal: the renewal is the
 
 ## The settings page
 
-The "Dashboard" card carries:
+The "Dashboard" panel carries two things: the **runtime mode** and the
+two credentials that go with it. Its layout is described in
+[docs/admin/ui-ux.md](../admin/ui-ux.md).
 
-* the **runtime mode** — a checkbox. A standalone node issues its own
-  certificates and never dials; a cluster node dials and shares its
-  certificates with the fleet. A cluster mode needs an access token:
-  it is the enrolment credential, and a node without one cannot
-  register itself. A save that switches the node into the cluster
-  mode without a token is refused, and the mode does not move.
-* the **node key** and the **access token** — two credential fields,
-  masked. The mask is a **display** concern: the field carries the
-  true value and submits the true value, and a button reveals it.
+* the **runtime mode**. A standalone node issues its own certificates
+  and never dials; a cluster node dials and shares its certificates
+  with the fleet. A cluster mode needs an access token: it is the
+  enrolment credential, and a node without one cannot register itself.
+  A save that switches the node into the cluster mode without a token
+  is refused, and the mode does not move.
+* the **node key** and the **access token** — two credentials, masked.
+  The mask is a **display** concern: the field carries the true value
+  and submits the true value, and a button reveals it.
 
 Both credential fields mean the same thing:
 

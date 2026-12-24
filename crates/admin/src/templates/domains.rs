@@ -105,8 +105,6 @@ macro_rules! domain_form_template {
             pub challenge_kind_value: String,
             /// `"create"` on the new page, `"update"` on the edit page.
             pub action: &'a str,
-            /// The tab that is open (issue #386): `basic` or `cert`.
-            pub active_tab: &'a str,
             /// The interface language this page is rendered in.
             pub lang: Lang,
         }
@@ -115,21 +113,17 @@ macro_rules! domain_form_template {
             /// The URL the form posts to.
             ///
             /// The edit form posts to the API endpoint the domain row
-            /// lives behind; the `tab` rides along so a failed
-            /// submission comes back to the panel the operator was on.
+            /// lives behind. The form has no tabs (issue #396), so the
+            /// action carries no panel.
             pub fn form_action(&self) -> String {
                 if let Some(domain) = &self.edit_domain {
-                    return format!(
-                        "/api/domains/{}/edit?tab={}",
-                        urlencoding::encode(domain),
-                        self.active_tab
-                    );
+                    return format!("/api/domains/{}/edit", urlencoding::encode(domain));
                 }
                 if self.preselected_site_name.is_some() {
                     // The modal of a site's domain page.
                     return "/api/domains".to_string();
                 }
-                format!("/domains/new?tab={}", self.active_tab)
+                "/domains/new".to_string()
             }
 
             /// The label of the submit button.
@@ -139,17 +133,6 @@ macro_rules! domain_form_template {
                 } else {
                     self.lang.t("common.create")
                 }
-            }
-
-            /// The URL of one tab of the form (issue #386).
-            ///
-            /// Every tab is a real link, so the page works without
-            /// JavaScript and a deep link survives a refresh.
-            pub fn tab_url(&self, tab: &str) -> String {
-                if let Some(domain) = &self.edit_domain {
-                    return format!("/domains/{}/edit?tab={}", urlencoding::encode(domain), tab);
-                }
-                format!("/domains/new?tab={tab}")
             }
 
             /// Returns true if the given site name matches the preselected site.

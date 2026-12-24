@@ -1,77 +1,53 @@
 {# views/domains/_form_fields.html — the wide shell of the domain form. #}
 {# Included by pages/domains/new.html and pages/domains/edit.html. The  #}
-{# page keeps the header and the <form>; this fragment carries the tab  #}
-{# strip, the panels, the error summary and the action bar.            #}
+{# page keeps the header and the <form>; this fragment carries the form #}
+{# header, the error summary and the two groups of fields.            #}
 {# Requires parent context fields: sites, dns_providers, error,         #}
 {#   preselected_site, preselected_site_name, dns_provider_value,        #}
 {#   auto_issue_checked, edit_domain, current_auto_issue,                #}
-{#   enabled_checked, challenge_kind_value, action, active_tab, lang.    #}
+{#   enabled_checked, challenge_kind_value, action, lang.                #}
 {#
    The two shells — this one and `views/domains/_form_fields_narrow.html`
    — render the same fields: `views/domains/_fields.html` and
    `views/domains/_cert_fields.html`. The fields therefore exist once, and
    the page and the modal cannot drift apart (issue #386).
+
+   The domain form has **no tabs** (issue #396): two groups of fields do
+   not need a tab strip, and a strip would only make the operator click
+   once more to reach the second group. Both groups are on one page.
 #}
 
-{# The tab travels with the submission in a hidden field: the script
-   keeps it in sync with the open panel, so a failed submission comes
-   back to the panel the operator was on.  The field rides in the body,
-   which the server reads before the query string, so it wins over the
-   tab the form's action was rendered with. #}
-<input type="hidden" name="tab" value="{{ active_tab }}">
-
-{# ── The tab strip ──────────────────────────────────────────────────────────── #}
-<div data-tab-strip class="mb-6 border-b border-slate-200 dark:border-slate-700">
-  <nav role="tablist" aria-labelledby="domain-form-title" class="flex gap-6 -mb-px overflow-x-auto">
-    <a href="{{ self.tab_url("basic") }}" data-tab-link="basic" role="tab" id="domain-tab-basic"
-      aria-controls="domain-panel-basic"
-      aria-selected="{% if active_tab == "basic" %}true{% else %}false{% endif %}"
-      tabindex="{% if active_tab == "basic" %}0{% else %}-1{% endif %}"
-      class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
-        {% if active_tab == "basic" %}
-        border-accent-500 text-accent-600 dark:text-accent-400
-        {% else %}
-        border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
-        {% endif %}">{{ lang.t("domains.tabs.basic") }}</a>
-    <a href="{{ self.tab_url("cert") }}" data-tab-link="cert" role="tab" id="domain-tab-cert"
-      aria-controls="domain-panel-cert"
-      aria-selected="{% if active_tab == "cert" %}true{% else %}false{% endif %}"
-      tabindex="{% if active_tab == "cert" %}0{% else %}-1{% endif %}"
-      class="px-1 py-2 text-sm font-medium whitespace-nowrap border-b-2 transition-colors
-        {% if active_tab == "cert" %}
-        border-accent-500 text-accent-600 dark:text-accent-400
-        {% else %}
-        border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
-        {% endif %}">{{ lang.t("domains.tabs.cert") }}</a>
-</nav>
-</div>
-
-{# ── Panel: the domain's identity ─────────────────────────────────────────── #}
-<section id="domain-panel-basic" data-tab-panel="basic" role="tabpanel"
-  {% if active_tab != "basic" %}hidden{% endif %} class="space-y-6">
-  {% include "views/domains/_fields.html" %}
-</section>
-
-{# ── Panel: the certificate and the validation ────────────────────────────── #}
-<section id="domain-panel-cert" data-tab-panel="cert" role="tabpanel"
-  {% if active_tab != "cert" %}hidden{% endif %} class="space-y-6">
-  {% include "views/domains/_cert_fields.html" %}
-</section>
-
-{# ── The error summary: outside every panel, so it is on every tab ────────── #}
-{% if let Some(e) = error %}
-<div data-tab-error role="alert" class="flex items-start gap-3 p-3.5 mt-6 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-500/30 rounded-lg">
-  <svg class="w-5 h-5 flex-shrink-0 text-red-500 dark:text-red-400 mt-0.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-    <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z"/>
-  </svg>
-  <div class="flex-1 min-w-0">
-    <p class="text-sm font-medium text-red-800 dark:text-red-200">{{ e }}</p>
+{# ── The form header ──────────────────────────────────────────────────────── #}
+{# The page's own bar: the form's buttons on the right. There is no page
+   navigation to put on the left — the domain form has a single view. #}
+<div data-form-header
+  class="min-h-11 mb-6 flex items-center justify-between gap-4 px-3
+         rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800">
+  <div data-form-header-nav class="min-w-0 flex-1"></div>
+  <div data-form-header-actions class="flex items-center gap-2 shrink-0">
+    <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition">{{ self.submit_label() }}</button>
+    <a href="/domains" class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition-colors">{{ lang.t("common.cancel") }}</a>
   </div>
 </div>
-{% endif %}
 
-{# ── The action bar: outside every panel, sticky to the bottom of the view ── #}
-<div data-tab-action-bar class="sticky bottom-0 z-10 -mx-6 mt-6 px-6 py-3 flex gap-2 bg-white dark:bg-slate-800 border-t border-slate-200 dark:border-slate-700">
-  <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition">{{ self.submit_label() }}</button>
-  <a href="/domains" class="px-4 py-2 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-100 text-sm font-medium rounded-lg">{{ lang.t("common.cancel") }}</a>
+{# ── The error summary: right below the header ────────────────────────────── #}
+{# Every field of the form is on one page, so the summary is simply the
+   first thing the operator reads below the header. The markup lives in
+   components/_error_summary.html — one component for every form page. #}
+{% include "components/_error_summary.html" %}
+
+{# ── The form body: the domain's identity and its certificate ────────────── #}
+{# The two groups sit side by side on a wide viewport and stack on a
+   narrow one. The identity takes five of the twelve columns, the
+   certificate seven: the certificate carries a dropdown and a hint, the
+   identity a name and a site. #}
+<div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6">
+  <div class="grid grid-cols-1 lg:grid-cols-12 gap-x-8 gap-y-6 items-start">
+    <div class="lg:col-span-5">
+      {% include "views/domains/_fields.html" %}
+    </div>
+    <div class="lg:col-span-7">
+      {% include "views/domains/_cert_fields.html" %}
+    </div>
+  </div>
 </div>

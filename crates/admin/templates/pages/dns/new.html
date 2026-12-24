@@ -11,15 +11,13 @@
   <h1 id="dns-form-title" class="mt-2 text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">{{ lang.t("dns.new.title") }}</h1>
   <p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{{ lang.t("dns.new.subtitle") }}</p>
 
-  {# The form body carries the tabs, the panels and the buttons — see
-     views/dns/_form_fields.html. The `tab` rides along in the action so
-     a failed submission comes back to the tab the operator was on. #}
+  {# The form body carries the form header, the error summary and the
+     two blocks of fields — see views/dns/_form_fields.html. #}
   {# `novalidate`: the browser must not refuse to submit the form because
-     a control it cannot show is empty. A panel that is not the open one
-     is `hidden`, and a `required` control inside it would block the
-     submit with a message the operator never sees. The server validates
-     every field of these forms anyway. #}
-  <form method="POST" novalidate action="/dns/new?tab={{ active_tab }}" class="mt-6" data-dns-form>
+     a control it cannot show is empty — the credential panel of the
+     other kinds is `hidden`. The server validates every field of these
+     forms anyway. #}
+  <form method="POST" novalidate action="{{ self.form_action() }}" class="mt-6" data-dns-form>
     {% include "components/_csrf.html" %}
     {% include "views/dns/_form_fields.html" %}
   </form>

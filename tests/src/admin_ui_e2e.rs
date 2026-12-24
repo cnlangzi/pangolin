@@ -6211,6 +6211,24 @@ fn tab_ids(body: &str) -> Vec<String> {
         .collect()
 }
 
+/// The page's HTML without its `<noscript>` fallback block.
+///
+/// The block names the tab hooks in its CSS rules, so a search for
+/// `data-tab-panel` in the raw HTML finds the rule, not the panel.
+fn without_noscript(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(start) = rest.find("<noscript>") {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find("</noscript>") else {
+            return out;
+        };
+        rest = &rest[start + end + "</noscript>".len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The panel with the given id.
 fn panel<'a>(doc: &'a Html, id: &str) -> Option<scraper::ElementRef<'a>> {
     let sel = Selector::parse(&format!("[data-tab-panel=\"{id}\"]")).expect("the selector parses");
@@ -6280,9 +6298,11 @@ async fn every_admin_form_page_uses_the_wide_layout() {
 
 /// The form pages carry the tabs and the panels the issue defines.
 ///
-/// The site form has five, the domain and the DNS forms two each; the
-/// tunnel and the certificate forms have a single panel and no tab
-/// strip at all.
+/// The site form has five; the tunnel and the certificate forms have a
+/// single panel and no tab strip at all; the domain and the DNS forms
+/// have neither (issue #396): their fields fit on one page, so a tab
+/// strip would only make the operator click once more to reach the
+/// second group of fields.
 #[tokio::test]
 async fn the_form_pages_carry_their_tabs_and_panels() {
     let ngx = start_ngx().await;
@@ -6309,7 +6329,7 @@ async fn the_form_pages_carry_their_tabs_and_panels() {
         "the site form must carry its five panels"
     );
 
-    // The domain form: two tabs.
+    // The domain form: no tabs, no panels (issue #396).
     let body = client
         .get("/domains/new")
         .await
@@ -6317,21 +6337,25 @@ async fn the_form_pages_carry_their_tabs_and_panels() {
         .text()
         .await
         .unwrap();
-    assert_eq!(
-        tab_ids(&body),
-        vec!["basic", "cert"],
-        "the domain form must carry its two tabs"
+    assert!(
+        tab_ids(&body).is_empty(),
+        "the domain form must not draw a tab strip: {body}"
     );
-    assert_eq!(panel_ids(&body), vec!["basic", "cert"]);
+    assert!(
+        panel_ids(&body).is_empty(),
+        "the domain form must not draw panels: {body}"
+    );
 
-    // The DNS form: two tabs.
+    // The DNS form: no tabs, no panels (issue #396).
     let body = client.get("/dns/new").await.unwrap().text().await.unwrap();
-    assert_eq!(
-        tab_ids(&body),
-        vec!["basic", "credentials"],
-        "the DNS form must carry its two tabs"
+    assert!(
+        tab_ids(&body).is_empty(),
+        "the DNS form must not draw a tab strip: {body}"
     );
-    assert_eq!(panel_ids(&body), vec!["basic", "credentials"]);
+    assert!(
+        panel_ids(&body).is_empty(),
+        "the DNS form must not draw panels: {body}"
+    );
 
     // The tunnel form: no tab strip, one panel.
     let body = client.get("/tun/new").await.unwrap().text().await.unwrap();
@@ -6366,8 +6390,8 @@ async fn the_form_pages_carry_their_tabs_and_panels() {
 
 /// The submit button lives **outside** every panel.
 ///
-/// The action bar is the last thing in the form and carries no panel of
-/// its own: the operator sees the button on every tab.
+/// The form header is the first thing in the form and carries no panel
+/// of its own: the operator sees the button on every tab.
 #[tokio::test]
 async fn the_submit_button_lives_outside_every_panel() {
     let ngx = start_ngx().await;
@@ -6388,16 +6412,16 @@ async fn the_submit_button_lives_outside_every_panel() {
             submit_button(&doc).is_some(),
             "{path} must render a submit button"
         );
-        // The button sits in the action bar, and the action bar sits
+        // The button sits in the form header, and the header sits
         // outside every panel: no submit button is inside a panel.
         assert_eq!(
             doc.select(
-                &Selector::parse("[data-tab-action-bar] button[type=submit]")
+                &Selector::parse("[data-form-header-actions] button[type=submit]")
                     .expect("the selector parses")
             )
             .count(),
             1,
-            "{path} must render the submit button in its action bar"
+            "{path} must render the submit button in its form header"
         );
         assert_eq!(
             doc.select(
@@ -6458,6 +6482,26 @@ async fn the_error_summary_lives_outside_every_panel() {
             .count(),
         1,
         "the error summary must be inside the form"
+    );
+    // It sits right below the form header and above the panels: the
+    // operator reads it before the fields, whichever panel is open.
+    let page = without_noscript(&body);
+    let header_at = page
+        .find("data-form-header")
+        .expect("the form must carry a form header");
+    let summary_at = page
+        .find("data-tab-error")
+        .expect("the failed submission must render an error summary");
+    let panel_at = page
+        .find("data-tab-panel")
+        .expect("the form must carry a panel");
+    assert!(
+        header_at < summary_at,
+        "the error summary must follow the form header: {body}"
+    );
+    assert!(
+        summary_at < panel_at,
+        "the error summary must come before the panels: {body}"
     );
 }
 
@@ -6523,21 +6567,6 @@ async fn the_tab_deep_link_opens_the_panel_it_names() {
             "the panel {id} must stay hidden"
         );
     }
-
-    // The domain form answers the same way.
-    let body = client
-        .get("/domains/new?tab=cert")
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let doc = Html::parse_document(&body);
-    assert!(
-        !is_hidden(&panel(&doc, "cert").expect("the cert panel")),
-        "the named panel must be open"
-    );
-    assert!(is_hidden(&panel(&doc, "basic").expect("the basic panel")));
 }
 
 /// A tab the page does not know falls back to the first one.
@@ -6599,13 +6628,13 @@ async fn the_tab_links_carry_the_tab_and_the_page_path() {
     }
 }
 
-/// The action bar sticks to the bottom of the view and has a solid
-/// background.
+/// Every form page carries the page-level **form header** (issue #396).
 ///
-/// The bar sits over the content that scrolls behind it, so a
-/// translucent background would let the page show through.
+/// The header is the page's own bar: the navigation on the left, the
+/// form's buttons on the right. It replaces the bottom action bar, so
+/// the operator finds the save button in the same place on every page.
 #[tokio::test]
-async fn the_action_bar_sticks_to_the_bottom_of_the_view() {
+async fn every_form_page_carries_the_form_header() {
     let ngx = start_ngx().await;
     let client = AdminClient::new(&ngx);
     client.login("admin", "admin").await.unwrap();
@@ -6613,36 +6642,96 @@ async fn the_action_bar_sticks_to_the_bottom_of_the_view() {
     for path in [
         "/sites/new",
         "/domains/new",
+        "/dns/new",
         "/tun/new",
         "/certs/new",
-        "/dns/new",
+        "/settings",
     ] {
         let body = client.get(path).await.unwrap().text().await.unwrap();
         let doc = Html::parse_document(&body);
-        let sel = Selector::parse("[data-tab-action-bar]").expect("the selector parses");
-        let bar = doc
-            .select(&sel)
+        assert_eq!(
+            doc.select(&Selector::parse("[data-form-header]").unwrap())
+                .count(),
+            1,
+            "{path} must render exactly one form header: {body}"
+        );
+        // The header has two slots: the page's navigation and the
+        // form's buttons.
+        assert_eq!(
+            doc.select(&Selector::parse("[data-form-header-nav]").unwrap())
+                .count(),
+            1,
+            "{path} must render the navigation slot of the form header"
+        );
+        assert_eq!(
+            doc.select(&Selector::parse("[data-form-header-actions]").unwrap())
+                .count(),
+            1,
+            "{path} must render the actions slot of the form header"
+        );
+        // The old bottom action bar is gone.
+        assert_eq!(
+            doc.select(&Selector::parse("[data-tab-action-bar]").unwrap())
+                .count(),
+            0,
+            "{path} must not draw the old action bar any more"
+        );
+        // The buttons come before the first panel: the operator sees
+        // them without scrolling into the form.
+        let page = without_noscript(&body);
+        let actions_at = page
+            .find("data-form-header-actions")
+            .expect("the form header must carry its actions slot");
+        if let Some(panel_at) = page.find("data-tab-panel") {
+            assert!(
+                actions_at < panel_at,
+                "{path} must put the form header before the panels: {body}"
+            );
+        }
+    }
+}
+
+/// The site form's header sticks below the application bar.
+///
+/// The application bar is 60 pixels tall (a 36-pixel logo plus `py-3`),
+/// so the header's top edge is at 60 and its bottom edge at 104 — the
+/// offset the bot filter row sticks to.
+#[tokio::test]
+async fn the_site_form_header_sticks_below_the_application_bar() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    for path in ["/sites/new", "/settings"] {
+        let body = client.get(path).await.unwrap().text().await.unwrap();
+        let doc = Html::parse_document(&body);
+        let header = doc
+            .select(&Selector::parse("[data-form-header]").expect("the selector parses"))
             .next()
-            .unwrap_or_else(|| panic!("{path} must render an action bar"));
-        let classes: Vec<&str> = bar
+            .unwrap_or_else(|| panic!("{path} must render a form header"));
+        let classes: Vec<&str> = header
             .value()
             .attr("class")
             .unwrap_or_default()
             .split_whitespace()
             .collect();
         assert!(
-            classes.contains(&"sticky") && classes.contains(&"bottom-0"),
-            "the action bar of {path} must stick to the bottom: {classes:?}"
+            classes.contains(&"sticky") && classes.contains(&"top-[60px]"),
+            "the form header of {path} must stick below the application bar: {classes:?}"
+        );
+        assert!(
+            classes.contains(&"min-h-11"),
+            "the form header of {path} must have a minimum height of 44 pixels: {classes:?}"
         );
         assert!(
             classes.iter().any(|c| c.starts_with("bg-")),
-            "the action bar of {path} must have a background: {classes:?}"
+            "the form header of {path} must have a background: {classes:?}"
         );
         assert!(
             classes
                 .iter()
                 .any(|c| c.starts_with("dark:bg-") && !c.contains("/")),
-            "the action bar of {path} must have an opaque dark background: {classes:?}"
+            "the form header of {path} must have an opaque dark background: {classes:?}"
         );
     }
 }
@@ -6802,14 +6891,14 @@ async fn the_form_buttons_say_create_or_update() {
     ] {
         let body = client.get(path).await.unwrap().text().await.unwrap();
         let doc = Html::parse_document(&body);
-        let bar = doc
-            .select(&Selector::parse("[data-tab-action-bar]").unwrap())
+        let header = doc
+            .select(&Selector::parse("[data-form-header-actions]").unwrap())
             .next()
-            .expect("the page must render an action bar");
-        let cancel = bar
+            .expect("the page must render a form header");
+        let cancel = header
             .select(&Selector::parse("a").unwrap())
             .next()
-            .expect("the action bar must carry a cancel link");
+            .expect("the form header must carry a cancel link");
         assert_eq!(
             cancel.value().attr("href"),
             Some(list),
@@ -6851,6 +6940,14 @@ async fn the_site_domains_modal_is_a_narrow_shell() {
         "the modal must not draw a tab strip: {body}"
     );
 
+    // The modal keeps its narrow column. The width lives in the shell,
+    // not in the field fragments (issue #396): the wide page decides
+    // its own width.
+    assert!(
+        body.contains("max-w-xl"),
+        "the modal must keep its narrow column: {body}"
+    );
+
     // But the fields are there, and they are the very same ones the
     // wide page renders.
     let doc = Html::parse_document(&body);
@@ -6881,6 +6978,7 @@ async fn the_site_domains_modal_is_a_narrow_shell() {
         "enabled",
         "auto_issue",
         "dns_provider",
+        "challenge_kind",
     ] {
         assert!(
             page.contains(&format!(r#"name="{name}""#)),
@@ -7085,11 +7183,9 @@ async fn the_form_pages_post_the_tab_they_are_on() {
     let client = AdminClient::new(&ngx);
     client.login("admin", "admin").await.unwrap();
 
-    for (path, tab) in [
-        ("/sites/new", "basic"),
-        ("/domains/new", "basic"),
-        ("/dns/new", "basic"),
-    ] {
+    // Only the site form is tabbed any more (issue #396): the domain
+    // and the DNS forms dropped their tabs.
+    for (path, tab) in [("/sites/new", "basic")] {
         let body = client.get(path).await.unwrap().text().await.unwrap();
         let doc = Html::parse_document(&body);
         let field = doc
@@ -7127,5 +7223,420 @@ async fn the_tabbed_forms_do_not_let_the_browser_block_the_submission() {
             form.value().attr("novalidate").is_some(),
             "the form of {path} must not let the browser block the submission"
         );
+    }
+}
+
+// ── §19d — The form header skeleton (issue #396) ───────────────────────────
+//
+// The six form pages sit on one skeleton: a page-level form header (the
+// page's navigation on the left, the form's buttons on the right), the
+// error summary right below it and the form body below that. The bottom
+// action bar is gone.
+
+/// The domain form has **no tabs** any more (issue #396).
+///
+/// Its two groups of fields fit on one page, so a tab strip would only
+/// make the operator click once more to reach the certificate settings.
+#[tokio::test]
+async fn the_domain_form_has_no_tabs_and_no_panels() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let body = client
+        .get("/domains/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+    assert_eq!(
+        doc.select(&Selector::parse("[data-tab-strip]").unwrap())
+            .count(),
+        0,
+        "the domain form must not draw a tab strip: {body}"
+    );
+    assert_eq!(
+        doc.select(&Selector::parse(r#"input[name="tab"]"#).unwrap())
+            .count(),
+        0,
+        "the domain form must not carry the hidden tab field: {body}"
+    );
+    assert_eq!(
+        doc.select(&Selector::parse("[data-tab-panel]").unwrap())
+            .count(),
+        0,
+        "the domain form must not draw panels: {body}"
+    );
+}
+
+/// The DNS form has **no tabs** any more (issue #396).
+#[tokio::test]
+async fn the_dns_form_has_no_tabs_and_no_panels() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let body = client.get("/dns/new").await.unwrap().text().await.unwrap();
+    let doc = Html::parse_document(&body);
+    assert_eq!(
+        doc.select(&Selector::parse("[data-tab-strip]").unwrap())
+            .count(),
+        0,
+        "the DNS form must not draw a tab strip: {body}"
+    );
+    assert_eq!(
+        doc.select(&Selector::parse(r#"input[name="tab"]"#).unwrap())
+            .count(),
+        0,
+        "the DNS form must not carry the hidden tab field: {body}"
+    );
+    assert_eq!(
+        doc.select(&Selector::parse("[data-tab-panel]").unwrap())
+            .count(),
+        0,
+        "the DNS form must not draw panels: {body}"
+    );
+    // The kind radio group and the three credential panels are still
+    // there: the form lost its tabs, not its fields.
+    assert_eq!(
+        doc.select(&Selector::parse("[data-kind-group]").unwrap())
+            .count(),
+        1,
+        "the DNS form must keep the kind radio group: {body}"
+    );
+    assert_eq!(
+        doc.select(&Selector::parse(r#"input[name="kind"][data-kind-radio]"#).unwrap())
+            .count(),
+        3,
+        "the DNS form must keep the three kinds: {body}"
+    );
+    for kind in ["cloudflare", "aliyun", "tencent"] {
+        assert_eq!(
+            doc.select(&Selector::parse(&format!(r#"[data-kind-panel="{kind}"]"#)).unwrap())
+                .count(),
+            1,
+            "the DNS form must keep the {kind} credential panel: {body}"
+        );
+    }
+}
+
+/// The domain form shows its two groups side by side.
+///
+/// The identity takes five of the twelve columns, the certificate
+/// seven, and neither group is hidden.
+#[tokio::test]
+async fn the_domain_form_shows_its_two_groups_side_by_side() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let body = client
+        .get("/domains/new")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+
+    let identity = doc
+        .select(&Selector::parse(r#"[class*="lg:col-span-5"]"#).unwrap())
+        .next()
+        .expect("the domain form must have an identity group of five columns");
+    let certificate = doc
+        .select(&Selector::parse(r#"[class*="lg:col-span-7"]"#).unwrap())
+        .next()
+        .expect("the domain form must have a certificate group of seven columns");
+
+    assert!(
+        identity.value().attr("hidden").is_none(),
+        "the identity group must be visible"
+    );
+    assert!(
+        certificate.value().attr("hidden").is_none(),
+        "the certificate group must be visible"
+    );
+
+    for name in ["domain", "site_name", "enabled"] {
+        assert!(
+            identity
+                .select(&Selector::parse(&format!(r#"[name="{name}"]"#)).unwrap())
+                .next()
+                .is_some(),
+            "the identity group must carry the field {name}"
+        );
+    }
+    for name in ["auto_issue", "dns_provider", "challenge_kind"] {
+        assert!(
+            certificate
+                .select(&Selector::parse(&format!(r#"[name="{name}"]"#)).unwrap())
+                .next()
+                .is_some(),
+            "the certificate group must carry the field {name}"
+        );
+    }
+}
+
+/// The bot list spans the page and its filter row sticks.
+///
+/// The list used to live in a `max-h-[28rem] overflow-y-auto` box: the
+/// table was squeezed into a small frame and the operator had to
+/// scroll twice. The page scrolls now, and the filter row sticks
+/// below the form header so it stays reachable.
+#[tokio::test]
+async fn the_bot_list_spans_the_page_and_its_filter_row_sticks() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "bot-list-site").await;
+
+    let body = client
+        .get("/sites/edit?name=bot-list-site&tab=bots")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !body.contains("max-h-[28rem]"),
+        "the bot list must not live in a height-capped box: {body}"
+    );
+    assert!(
+        !body.contains("overflow-y-auto"),
+        "the bot list must not be a scroll container: {body}"
+    );
+
+    let doc = Html::parse_document(&body);
+    let list = doc
+        .select(&Selector::parse("[data-bot-list]").unwrap())
+        .next()
+        .expect("the site form must carry the bot list");
+    assert!(
+        list.select(&Selector::parse("table").unwrap())
+            .next()
+            .is_some(),
+        "the table must be a descendant of the bot list"
+    );
+
+    // The filter row sticks right below the form header: 60 pixels for
+    // the application bar plus 44 pixels for the header.
+    let row = doc
+        .select(&Selector::parse("[data-bot-list] div").unwrap())
+        .find(|el| {
+            let classes: Vec<&str> = el
+                .value()
+                .attr("class")
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect();
+            classes.contains(&"sticky") && classes.contains(&"top-[104px]")
+        })
+        .expect("the bot filter row must stick below the form header");
+    assert!(
+        row.select(&Selector::parse("[data-bot-filter]").unwrap())
+            .next()
+            .is_some(),
+        "the sticky row must carry the filter box"
+    );
+}
+
+/// The rate-limit numbers fall into three groups.
+///
+/// Seven numbers in one row tell the operator nothing about which
+/// numbers belong together, so the panel groups them: the request
+/// limit, the page limit and the tracking bookkeeping. Each group
+/// carries a title and a rule above it — a rule is lighter than a
+/// filled box.
+#[tokio::test]
+async fn the_rate_limit_panel_groups_its_numbers_in_three_groups() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+    make_site(&client, "rate-limit-groups").await;
+
+    let body = client
+        .get("/sites/edit?name=rate-limit-groups&tab=limiter")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&body);
+
+    // The seven numbers are all there — one of each, no more.
+    for name in [
+        "rate_limit_req_limit",
+        "rate_limit_req_window_secs",
+        "rate_limit_page_limit",
+        "rate_limit_page_window_secs",
+        "rate_limit_ip_capacity",
+        "rate_limit_throttle_capacity",
+        "rate_limit_throttle_secs",
+    ] {
+        assert_eq!(
+            doc.select(&Selector::parse(&format!(r#"input[name="{name}"]"#)).unwrap())
+                .count(),
+            1,
+            "the limiter panel must carry the field {name} exactly once"
+        );
+    }
+
+    let panel = panel(&doc, "limiter").expect("the limiter panel");
+    let grid = panel
+        .select(&Selector::parse(r#"[class*="lg:grid-cols-3"]"#).unwrap())
+        .next()
+        .expect("the rate-limit numbers must be grouped in a three-column grid");
+    let grid_classes: Vec<&str> = grid
+        .value()
+        .attr("class")
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    assert!(
+        grid_classes.contains(&"items-start"),
+        "the group grid must not stretch its columns: {grid_classes:?}"
+    );
+
+    let groups: Vec<_> = grid.select(&Selector::parse("fieldset").unwrap()).collect();
+    assert_eq!(
+        groups.len(),
+        3,
+        "the rate-limit numbers must fall into three groups: {body}"
+    );
+    for (group, title) in
+        groups
+            .iter()
+            .zip(["Request limits", "Page limits", "Tracking and penalties"])
+    {
+        let group_classes: Vec<&str> = group
+            .value()
+            .attr("class")
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        assert!(
+            group_classes.contains(&"border-t"),
+            "every group must carry a rule above it: {group_classes:?}"
+        );
+        let legend = group
+            .select(&Selector::parse("legend").unwrap())
+            .next()
+            .expect("every group must carry a title");
+        let text: String = legend.text().collect::<String>().trim().to_string();
+        assert_eq!(text, title, "the group must carry its title");
+    }
+}
+
+/// The settings page saves from the form header.
+///
+/// The header carries the three panels' navigation on the left and the
+/// save key on the right. The save key submits the **open** panel's
+/// form, and the panel's own column carries the description only.
+#[tokio::test]
+async fn the_settings_page_saves_from_the_form_header() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    for (tab, form_id) in [
+        ("gateway", "settings-gateway-form"),
+        ("reputation", "settings-reputation-form"),
+        ("dashboard", "settings-dashboard-form"),
+    ] {
+        let body = client
+            .get(&format!("/settings?tab={tab}"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let doc = Html::parse_document(&body);
+
+        // The left slot carries the three panels' navigation.
+        let nav = doc
+            .select(&Selector::parse("[data-form-header-nav]").unwrap())
+            .next()
+            .expect("the settings page must carry the navigation slot");
+        let links: Vec<_> = nav.select(&Selector::parse("a").unwrap()).collect();
+        assert_eq!(
+            links.len(),
+            3,
+            "the navigation slot must carry the three panels: {body}"
+        );
+        for (link, href) in links.iter().zip([
+            "/settings?tab=gateway",
+            "/settings?tab=reputation",
+            "/settings?tab=dashboard",
+        ]) {
+            assert_eq!(
+                link.value().attr("href"),
+                Some(href),
+                "the navigation must link to {href}"
+            );
+        }
+
+        // The right slot carries the save key, and it submits the open
+        // panel's form.
+        let save = doc
+            .select(&Selector::parse("[data-form-header-actions] button[type=submit]").unwrap())
+            .next()
+            .expect("the settings page must carry a save key in its form header");
+        assert_eq!(
+            save.value().attr("form"),
+            Some(form_id),
+            "the save key must submit the open panel's form"
+        );
+        assert_eq!(
+            doc.select(&Selector::parse(&format!("form#{form_id}")).unwrap())
+                .count(),
+            1,
+            "the form the save key names must be on the page: {body}"
+        );
+
+        // The panels' left column carries the description and nothing
+        // else — no button of its own.
+        for side in doc.select(&Selector::parse(r#"[class*="lg:col-span-4"]"#).unwrap()) {
+            assert_eq!(
+                side.select(&Selector::parse("button[type=submit]").unwrap())
+                    .count(),
+                0,
+                "the left column of a panel must not carry a submit button"
+            );
+        }
+    }
+}
+
+/// The six form pages carry no legacy `@apply` component class.
+///
+/// The legacy classes live in `assets/tailwindcss.css` and are
+/// deprecated (issue #26); the form pages use the Tailwind utilities
+/// instead.
+#[tokio::test]
+async fn the_form_pages_carry_no_legacy_card_class() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    for path in [
+        "/sites/new",
+        "/domains/new",
+        "/dns/new",
+        "/tun/new",
+        "/certs/new",
+        "/settings",
+    ] {
+        let body = client.get(path).await.unwrap().text().await.unwrap();
+        let doc = Html::parse_document(&body);
+        for element in doc.select(&Selector::parse("*").expect("the selector parses")) {
+            let class = element.value().attr("class").unwrap_or_default();
+            for token in class.split_whitespace() {
+                assert_ne!(
+                    token, "card",
+                    "{path} must not use the legacy card class: {body}"
+                );
+            }
+        }
     }
 }

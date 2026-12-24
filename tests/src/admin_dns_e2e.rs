@@ -83,10 +83,9 @@ async fn dns_new_page_renders_all_panels() {
     assert!(body.contains(r#"data-kind-panel="aliyun""#));
     assert!(body.contains(r#"data-kind-panel="tencent""#));
 
-    // Form has CSRF and the action. The action carries the tab, so a
-    // failed submission comes back to the panel the operator was on
-    // (issue #386).
-    assert!(body.contains(r#"action="/dns/new?tab=basic""#));
+    // Form has CSRF and the action. The DNS form has no tabs any more
+    // (issue #396), so the action names the route and nothing else.
+    assert!(body.contains(r#"action="/dns/new""#));
     assert!(body.contains(r#"name="_csrf""#));
 
     // Name input has the /v-safe pattern (escaped hyphen)
@@ -540,5 +539,220 @@ async fn dns_new_form_embeds_csrf_token() {
         !csrf.is_empty() && csrf.chars().all(|c| c.is_ascii_alphanumeric()),
         "CSRF should be a non-empty hex string, got: {:?}",
         csrf
+    );
+}
+
+// ── §17 — The edit form saves the provider it edits (issue #396) ────────────
+
+/// The DNS edit form saves the provider it edits.
+///
+/// Two defects made the edit page unusable (issue #396): the form
+/// posted to `/dns/edit`, a route that does not exist — the save
+/// answered 404 — and the kind radio was `disabled`, so the body
+/// carried no `kind` and the parser answered "unknown dns provider
+/// kind". The form now posts to the route of the provider it edits and
+/// carries the kind in a hidden field, because a disabled control is
+/// never submitted.
+#[tokio::test]
+async fn dns_edit_form_saves_the_provider_it_edits() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    // A provider to edit.
+    let page = client.get("/dns/new").await.unwrap().text().await.unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    let resp = client
+        .post_form(
+            "/dns/new",
+            &[
+                ("name", "edit-cf"),
+                ("kind", "cloudflare"),
+                ("api_token", "fake-test-token-12345"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302, "the create must redirect");
+
+    // The edit page posts to the route of the provider it edits.
+    let page = client
+        .get("/dns/edit-cf/edit")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        page.contains(r#"action="/dns/edit-cf/edit""#),
+        true,
+        "the edit form must post to the provider's own route: {page}"
+    );
+    let doc = Html::parse_document(&page);
+    let form = doc
+        .select(&Selector::parse("main form").expect("the selector parses"))
+        .next()
+        .expect("the edit page must render a form");
+    assert_eq!(
+        form.value().attr("action"),
+        Some("/dns/edit-cf/edit"),
+        "the edit form must post to the provider's own route"
+    );
+
+    // The kind radio is disabled — the kind cannot change after the row
+    // exists — so the kind rides in a hidden field instead.
+    let radio = doc
+        .select(
+            &Selector::parse(r#"input[name="kind"][data-kind-radio][value="cloudflare"]"#).unwrap(),
+        )
+        .next()
+        .expect("the edit form must keep the kind radio");
+    assert!(
+        radio.value().attr("disabled").is_some(),
+        "the kind radio must stay disabled on the edit page"
+    );
+    let hidden = doc
+        .select(&Selector::parse(r#"input[name="kind"][type="hidden"]"#).unwrap())
+        .next()
+        .expect("the edit form must carry the kind in a hidden field");
+    assert_eq!(hidden.value().attr("value"), Some("cloudflare"));
+    // The hidden field sits outside the kind panels: the script disables
+    // every input it finds inside one.
+    for panel in doc.select(&Selector::parse("[data-kind-panel]").unwrap()) {
+        assert_eq!(
+            panel
+                .select(&Selector::parse(r#"input[name="kind"][type="hidden"]"#).unwrap())
+                .count(),
+            0,
+            "the hidden kind field must not sit inside a kind panel"
+        );
+    }
+
+    // Saving it answers 302 …
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    let resp = client
+        .post_form(
+            "/dns/edit-cf/edit",
+            &[
+                ("name", "edit-cf"),
+                ("kind", "cloudflare"),
+                ("enabled", "1"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status().as_u16(),
+        302,
+        "saving the provider must redirect, got {}",
+        resp.status()
+    );
+
+    // … and the provider is still there, with its kind unchanged.
+    let page = client
+        .get("/dns/edit-cf/edit")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let doc = Html::parse_document(&page);
+    let hidden = doc
+        .select(&Selector::parse(r#"input[name="kind"][type="hidden"]"#).unwrap())
+        .next()
+        .expect("the provider must still carry its kind");
+    assert_eq!(
+        hidden.value().attr("value"),
+        Some("cloudflare"),
+        "the kind must not change on save"
+    );
+}
+
+// ── §18 — A rejected save re-renders the form (issue #396) ──────────────────
+
+/// A rejected save comes back as the form, with the error on it.
+///
+/// The edit form posts to the provider's own route (issue #396), so a
+/// validation failure has to be answered with the form again: the
+/// operator reads what went wrong, fixes it and saves. A bare text page
+/// would strand them on a page with no way back into the form.
+#[tokio::test]
+async fn dns_edit_re_renders_the_form_when_the_save_is_rejected() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    // An Aliyun provider: its AccessKey ID comes from the form field and
+    // not from the stored configuration, so clearing it fails the save.
+    let page = client.get("/dns/new").await.unwrap().text().await.unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    let resp = client
+        .post_form(
+            "/dns/new",
+            &[
+                ("name", "aliyun-cf"),
+                ("kind", "aliyun"),
+                ("access_key_id", "LTAI-test"),
+                ("access_key_secret", "test-secret"),
+                ("region", "cn-hangzhou"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302, "the create must redirect");
+
+    // Clearing the AccessKey ID and saving fails the validation.
+    let page = client
+        .get("/dns/aliyun-cf/edit")
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = client.csrf_token(&page).unwrap_or_default();
+    let resp = client
+        .post_form(
+            "/dns/aliyun-cf/edit",
+            &[
+                ("name", "aliyun-cf"),
+                ("kind", "aliyun"),
+                ("access_key_id", ""),
+                ("access_key_secret", "test-secret"),
+                ("_csrf", &csrf),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "a rejected save must answer with the form, not a bare error page"
+    );
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("data-tab-error"),
+        "the re-rendered form must carry the error summary: {body}"
+    );
+    assert!(
+        body.contains(r#"action="/dns/aliyun-cf/edit""#),
+        "the re-rendered form must post to the provider's own route: {body}"
+    );
+    assert!(
+        body.contains(r#"name="access_key_id""#),
+        "the re-rendered form must carry the field the operator has to fix: {body}"
+    );
+    // The placeholders have to be substituted: a page rendered without
+    // them has a literal `__CSRF__` token the server refuses, and no
+    // script at all.
+    assert!(
+        !body.contains("__CSRF__"),
+        "the re-rendered form must carry the session's CSRF token: {body}"
+    );
+    assert!(
+        !body.contains("__JS_FILE__"),
+        "the re-rendered form must carry the script: {body}"
     );
 }

@@ -15,14 +15,12 @@
     </p>
   </div>
 
-  {# The form body carries the tabs, the panels and the buttons — see
-     views/domains/_form_fields.html. #}
+  {# The form body carries the form header, the error summary and the
+     two groups of fields — see views/domains/_form_fields.html. #}
   {# `novalidate`: the browser must not refuse to submit the form because
-     a control it cannot show is empty. A panel that is not the open one
-     is `hidden`, and a `required` control inside it would block the
-     submit with a message the operator never sees. The server validates
-     every field of these forms anyway. #}
-  <form method="POST" novalidate action="{{ self.form_action() }}" class="card p-6">
+     a control it cannot show is empty. The server validates every field
+     of these forms anyway. #}
+  <form method="POST" novalidate action="{{ self.form_action() }}">
     {% include "components/_csrf.html" %}
     {% include "views/domains/_form_fields.html" %}
   </form>

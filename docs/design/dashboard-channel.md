@@ -69,7 +69,8 @@ edited outside the admin UI) still ends up with an identity.
 
 ## The settings page is the operator's view of the channel
 
-The panel lives at `/settings?tab=dashboard`. It shows:
+The panel lives at `/settings?tab=dashboard`; its layout is described
+in [docs/admin/ui-ux.md](../admin/ui-ux.md). It carries:
 
 - the **node id** — the machine's hostname, read at runtime. It is
   **not** a field: it never was, and an input that cannot be edited
