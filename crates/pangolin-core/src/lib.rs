@@ -48,6 +48,7 @@ pub mod referer;
 pub mod referer_log;
 pub mod referer_stats;
 pub mod reputation;
+pub mod site_scope;
 pub mod static_asset;
 pub mod supervisor;
 // The bounded top-N collector the two stats modules share. Private:
@@ -115,6 +116,7 @@ pub use referer_log::{
 };
 pub use referer_stats::{RefererStats, RefererStatsRow, RefererStatsSummary};
 pub use reputation::{BadbotVerdict, build_library, library_config};
+pub use site_scope::SiteScope;
 pub use supervisor::{SupervisedTask, SupervisorConfig, WriterHealth, supervise};
 pub use traffic::{
     TrafficHub, TrafficKind, TrafficMethod, TrafficRoute, TrafficSample, TrafficSnapshot,

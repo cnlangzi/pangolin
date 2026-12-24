@@ -1,0 +1,24 @@
+{# Live / History / Stats. Included by all three access-log pages.
+   `active_subnav` is set by the page template. #}
+<div class="mb-6 border-b border-slate-200 dark:border-slate-700">
+  <nav class="flex gap-6 -mb-px">
+    <a href="/logs" class="px-1 py-2 text-sm font-medium border-b-2 transition-colors
+      {% if active_subnav == "live" %}
+        border-accent-500 text-accent-600 dark:text-accent-400
+      {% else %}
+        border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
+      {% endif %}">{{ lang.t("logs.subnav.live") }}</a>
+    <a href="/logs/access/history" class="px-1 py-2 text-sm font-medium border-b-2 transition-colors
+      {% if active_subnav == "history" %}
+        border-accent-500 text-accent-600 dark:text-accent-400
+      {% else %}
+        border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
+      {% endif %}">{{ lang.t("logs.subnav.history") }}</a>
+    <a href="/logs/access/stats" class="px-1 py-2 text-sm font-medium border-b-2 transition-colors
+      {% if active_subnav == "stats" %}
+        border-accent-500 text-accent-600 dark:text-accent-400
+      {% else %}
+        border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200
+      {% endif %}">{{ lang.t("logs.subnav.stats") }}</a>
+  </nav>
+</div>

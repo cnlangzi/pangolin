@@ -61,11 +61,13 @@ pub use domains::{
     DomainsNewTemplate, DomainsTableView, SiteDomainsTableView, SiteDomainsTemplate,
 };
 pub use logs::{
+    AccessHistoryDateLink, AccessHistoryFilter, AccessHistoryStatsPage, AccessHistorySummary,
+    AccessLogsHistoryTemplate, AccessLogsStatsTemplate, AccessStatsHostRow, AccessStatsPathRow,
     BotHistoryFilter, BotHistorySummary, BotLogsHistoryTemplate, BotLogsStatsTemplate,
     BotLogsSummaryView, BotLogsTemplate, LogsTemplate, RefererHistoryDateLink,
     RefererHistoryFilter, RefererHistoryStatsPage, RefererHistorySummary,
     RefererLogsHistoryTemplate, RefererLogsStatsTemplate, RefererLogsSummaryView,
-    RefererLogsTemplate, RefererSiteOption, RefererStatsHostRow, RefererStatsPathRow,
+    RefererLogsTemplate, RefererSiteOption, RefererStatsHostRow, RefererStatsPathRow, SiteOption,
     TunLogsTemplate, referer_subnav, subnav,
 };
 pub use ratelimit::{

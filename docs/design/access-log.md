@@ -26,12 +26,6 @@ For the corresponding config keys, see
   does not delete them: a packaged install hands the retention to
   systemd-tmpfiles (30 days), a development install to logrotate. Shipping
   the rows somewhere else (Loki / OpenSearch) is a follow-up.
-- **Reading the files back.** The `/logs` page shows the live stream, not
-  the file's history. A `/logs/access/history` view is a separate piece of
-  work; until it lands, the file's first reader is `jq` / `grep` / DuckDB.
-- **Per-site filtering.** Every proxied request is logged; the UI does not
-  scope the view to a particular site/host yet. Add a `?host=...` query
-  param when there's a use case.
 - **Request/response bodies.** The entry is a request *line* + a few
   counters. Bodies are deliberately not captured (privacy + size).
 
@@ -255,6 +249,166 @@ is in the gateway's log (`access_log: ensure_open failed`, …). A
 counter for the rows lost that way would be a panel change, not a
 writer change, and it belongs with the history reader.
 
+## Reading the files back (issue #403)
+
+The live view answers "what is happening now". The per-day file answers
+"what happened yesterday" — and since issue #403 the operator reads that
+answer **in the browser** instead of leaving it for `jq`, `grep` and
+DuckDB.
+
+Two server-rendered pages read the file back:
+
+| Page | What it shows |
+| ---- | ------------- |
+| `/logs/access/history` | the raw rows of one UTC day, filtered and paginated |
+| `/logs/access/stats` | the same day rolled up per host and per path |
+
+Both sit behind the same admin-session check as the rest of the
+dashboard: an anonymous request is redirected to `/login`. The live
+page stays at `/logs`; the two new pages hang off it through a
+`Live | History | Stats` sub-nav, exactly like the bot log's and the
+referer log's.
+
+The readers live in `crates/pangolin-core/src/access_log.rs` — the
+writer's module, so the row type and the file-name convention have one
+home. They are **read-only**: they never write, rename or delete a
+JSONL file, and they never touch the writer.
+
+### The reader is a two-pass streaming read
+
+The access log records **every** request, so one day of a busy gateway
+is orders of magnitude larger than one day of crawler traffic. Reading
+the whole file into memory would be a memory hazard on exactly the
+day the operator most wants to look at, so the detail reader streams
+the file twice and never holds more than one page of entries:
+
+1. **Count** — stream the file line by line, parse each line as an
+   `AccessLogEntry`, apply the filter, count the matches. Memory: O(1)
+   plus one line.
+2. `total_pages = total.div_ceil(page_size)`; `page = clamp(page, 1,
+   total_pages)` (1 when there are no pages); `skip = total - page *
+   page_size` — the matching rows before the page, counted from the
+   oldest end of the file.
+3. **Take** — stream the file again, skip the first `skip` matching
+   rows, take the next `min(page_size, total - (page - 1) *
+   page_size)` matching rows. The file is chronological and the page
+   shows the *newest* rows, so page 1 is the last `page_size` rows of
+   the day; the clamp is what makes the last page hold the remainder
+   (a day of 120 rows on 50-row pages shows 50, 50 and 20).
+4. Sort the page by `timestamp` descending and return it.
+
+`std::fs::read_to_string` of the day file is **not** an option here:
+the whole point of the two passes is that the reader's memory is
+proportional to the page size, not to the file.
+
+The file is append-only, so rows appended between the two passes land
+*after* the rows counted in pass 1: the `skip` offset still addresses
+the same rows and the page shows what a single-pass snapshot would have
+shown. The count may lag the file by the rows that arrived in between.
+
+### Ordering
+
+The file is written in append order, which is chronological to within
+the concurrency of in-flight requests, so pagination treats file order
+as chronological and the page is sorted by timestamp descending. A row
+whose timestamp is out of file order — two requests finishing
+concurrently — can therefore land one row off a page boundary. This is
+the price of not sorting the whole file, and it is documented as such.
+
+### The filters
+
+One private predicate is shared by the detail reader, the stats reader
+and both passes, so the two pages can never count different rows:
+
+| Dimension | Field | Match |
+| --------- | ----- | ----- |
+| `site` | `host` | `SiteScope::matches(host)` — the site's own domains, exact + wildcard |
+| `host` | `host` | case-sensitive `contains`, equality when `exact` |
+| `path` | `path` | case-sensitive `contains`, equality when `exact` |
+| `status` | `status` | exact |
+| `method` | `method` | `eq_ignore_ascii_case` |
+| `client_ip` | `client_ip` | case-sensitive `contains` |
+| `user_agent` | `user_agent` | case-insensitive `contains`, **without allocating** |
+
+The user-agent match scans bytes instead of lower-casing the haystack: a
+`to_ascii_lowercase()` per row would allocate once per row, which on a
+million-row day file is a million allocations.
+
+### The site scope
+
+`SiteScope` (`crates/pangolin-core/src/site_scope.rs`) carries a
+*restricted* copy of the router's domain index — only the selected
+site's own domain literals (exact FQDNs and wildcard literals) — and
+resolves a host through `pangolin_core::index::site_of_host`, the very
+rule the router uses. The query-time decision and the request-time
+routing decision therefore cannot drift. The referer log's
+`RefererSiteFilter` is a type alias of the same type, so there is one
+scope implementation, not two.
+
+A `site=` naming a site that does not exist resolves to an empty
+domain list: the scope stays *on* and the page shows no rows. That is
+the same rule the referer live scope uses — "this site owns no
+domains, so it received no traffic".
+
+### The stats rollup
+
+`query_history_stats` streams the day file once and accumulates:
+
+- one accumulator per host: hits, distinct client IPs, status-class
+  counts, last seen, last status, and a per-path accumulator;
+- one accumulator per path across all hosts;
+- one global set of distinct client IPs.
+
+The caps are in `crates/pangolin-core/src/access_log.rs` and exported
+from the crate root:
+
+| Constant | Value | What it caps |
+| -------- | ----- | ------------ |
+| `MAX_STATS_HOSTS` | 1 000 | host rows kept in the summary table |
+| `MAX_STATS_PATHS_PER_HOST` | 5 000 | path rows kept per host |
+| `MAX_STATS_CLIENT_IPS_PER_HOST` | 20 000 | distinct client IPs counted per host |
+| `MAX_STATS_CLIENT_IPS_PER_PATH` | 2 000 | distinct client IPs counted per path |
+| `MAX_STATS_CLIENT_IPS` | 100 000 | distinct client IPs counted across the day |
+
+The per-host path list is capped **while** the day is read — hosts ×
+paths is the term that can explode on a busy gateway. The day-wide
+path table is accumulated whole and truncated after the sort, so the
+"top paths by hits" the page shows are the day's real top paths; it
+is bounded by the number of *distinct* paths, not by the number of
+rows.
+
+Hit counts stay exact past every cap; what a cap drops is reported
+through `paths_capped`, `clients_capped` and `hosts_capped`, and the
+page says so. A cap that truncates silently is the failure mode the
+repo's own saturation banners were built to avoid.
+
+Host rows sort by hits descending then host ascending; path rows by hits
+descending then path ascending — the same total order the bot and
+referer stats pages use, so two renders of the same day cannot
+reshuffle.
+
+### The failure modes
+
+| Scenario | Behaviour |
+| -------- | --------- |
+| The day file does not exist | Empty page, `total_after_filter == 0`, "no entries match" — never an error |
+| The day file is empty | Same as above |
+| The file cannot be read (permissions, I/O error) | The page renders its shell with the red "Query failed:" banner; the gateway logs `access_history: query failed: ...`; the live view is unaffected |
+| The blocking task panics | Same red banner, generic message; the gateway logs the panic |
+| A line is corrupt, or the last line is a half-written row | The line is skipped silently; it is neither counted nor an error |
+| The file is being written while it is read | The pages show the rows flushed so far; no file lock is taken, because the writer is append-only and a lock would reach the request path |
+| `page=0` | Clamped to page 1 |
+| `page_size=0` | Clamped to 1 |
+| `page` past the last page | Clamped to the last page, so the "Page X of Y" label and the table agree |
+| A filter matches nothing | Empty table, "no entries match", zero counts on the stats page |
+| `status=` is not a number | The filter matches no row: the page shows "no results" rather than a 400. Dropping the filter would silently widen the view to the whole day |
+| An unknown query parameter | Ignored |
+| The writer task is dead | The history and stats pages still work — they read the file, not the writer; the writer-status panel on `/logs` remains the place that reports a dead writer |
+
+The blocking file read runs on `tokio::task::spawn_blocking`, the same
+reason as the bot log's history reader: the runtime is never stalled by
+a 100 MB day file.
+
 ## Auth
 
 The page and the SSE endpoint are both gated by the same admin-session
@@ -264,6 +418,10 @@ SSE path explicitly returns `401 Unauthorized` (not a redirect to
 `sse.rs::write_sse_unauth`. A redirect would make the browser's
 `EventSource` retry loop forever, so the endpoint short-circuits to a
 plain-JSON 401 body.
+
+The two history pages (`/logs/access/history`,
+`/logs/access/stats`) sit behind the same check: an anonymous request
+is redirected to `/login`, exactly like every other admin page.
 
 ## Capacity & memory
 
@@ -368,13 +526,26 @@ misconfigured key must not take the gateway down.
 | The request path never touches the disk | `crates/pangolin-core/src/app/tests.rs::push_access_log_does_not_touch_the_disk` |
 | The panel can tell a dead writer from a quiet day | `crates/pangolin-core/src/app/tests.rs::the_access_writer_health_is_reported`, `crates/admin/src/routes/logs/tests.rs::logs_page_shows_a_stopped_jsonl_writer` |
 | The writer mechanism (rotation, append, batching, fdatasync, lazy directory) | `crates/pangolin-core/src/jsonl/tests.rs` |
+| The history page lists the rows of one day, newest first | `crates/pangolin-core/src/access_log/tests.rs::query_history_lists_the_rows_of_one_day_newest_first` |
+| Every filter dimension narrows the rows | `crates/pangolin-core/src/access_log/tests.rs::query_history_filters_on_every_dimension` |
+| The site scope keeps the rows of another site out | `crates/pangolin-core/src/access_log/tests.rs::query_history_scopes_the_rows_to_one_site` |
+| The page clamps an out-of-range page number | `crates/pangolin-core/src/access_log/tests.rs::query_history_clamps_a_page_past_the_last_one` |
+| A missing day file is an empty page, not an error | `crates/pangolin-core/src/access_log/tests.rs::query_history_on_a_missing_file_is_empty_not_an_error` |
+| A corrupt or truncated line is skipped | `crates/pangolin-core/src/access_log/tests.rs::query_history_skips_a_corrupt_or_truncated_line` |
+| The stats rollup groups by host and by path | `crates/pangolin-core/src/access_log/tests.rs::query_history_stats_groups_by_host_and_by_path` |
+| The stats rollup caps the per-host path list and says so | `crates/pangolin-core/src/access_log/tests.rs::query_history_stats_caps_the_paths_per_host` |
+| The stats rollup honours the filters and the site scope | `crates/pangolin-core/src/access_log/tests.rs::query_history_stats_honours_the_filters_and_the_site_scope` |
+| The site scope resolves an exact and a wildcard host | `crates/pangolin-core/src/site_scope/tests.rs::site_scope_matches_an_exact_and_a_wildcard_domain` |
+| The two new pages are admin-only | `tests/src/access_log_e2e.rs::access_admin_pages_require_auth` |
+| The two new pages render the rows of the day | `tests/src/access_log_e2e.rs::access_admin_pages_render_the_rows_of_the_day` |
 
 ## References
 
 - `crates/pangolin-core/src/events.rs` — `AccessLogBuffer` and the
   ring buffer.
 - `crates/pangolin-core/src/access_log.rs` — `AccessLogWriter`, the
-  access log's side of the shared JSONL writer (issue #385).
+  access log's side of the shared JSONL writer (issue #385), and the
+  read-only history / stats readers of the day files (issue #403).
 - `crates/pangolin-core/src/jsonl.rs` — `JsonlWriter<T>`, the writer
   mechanism the bot log, the referer log and the access log share.
 - `crates/pangolin-core/src/log_broadcast.rs` — `LogBroadcast`, the
@@ -393,8 +564,15 @@ misconfigured key must not take the gateway down.
   `/api/logs/bots/stream`, `/api/logs/referers/stream`); each public
   handler (`handle_access_log_stream` and its two siblings) is a thin
   wrapper over it. `unauthorized` writes the 401.
-- `crates/admin/src/routes/logs.rs` — `/logs` page handler.
+- `crates/pangolin-core/src/site_scope.rs` — `SiteScope`, the shared
+  "one site's own domains" scope the access and the referer readers
+  resolve a host through (issue #403).
+- `crates/admin/src/routes/logs.rs` — the `/logs` page handler and the
+  `/logs/access/history` + `/logs/access/stats` handlers (issue #403).
 - `crates/admin/templates/pages/logs.html` — browser-side EventSource
   consumer, and the writer-status card.
+- `crates/admin/templates/pages/logs_access_history.html` and
+  `crates/admin/templates/pages/logs_access_stats.html` — the two
+  server-rendered history pages (issue #403).
 - `tests/src/access_log_e2e.rs` — end-to-end coverage of replay, live
   stream, auth, JSON shape, page rendering, and the per-day JSONL file.

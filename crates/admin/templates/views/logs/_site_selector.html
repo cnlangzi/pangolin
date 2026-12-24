@@ -1,0 +1,19 @@
+{# Site selector. The scoping unit of the access-log analysis is the
+   *site*, not the hostname: a site may own several domains (an exact
+   FQDN and a wildcard), and a request for any of them belongs to
+   that site.
+
+   The partial renders only the control — the surrounding `<form>`
+   is the page's, so the selector can carry the other filters along
+   on submit. `filter.site` holds the current selection; `sites`
+   holds the options. #}
+<label class="flex flex-col gap-1">
+  <span class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("common.site") }}</span>
+  <select name="site"
+          class="px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100">
+    <option value="" {% if filter.site == "" %}selected{% endif %}>{{ lang.t("common.all_sites") }}</option>
+    {% for s in sites %}
+      <option value="{{ s.name }}" {% if s.selected %}selected{% endif %}>{{ s.name }}</option>
+    {% endfor %}
+  </select>
+</label>

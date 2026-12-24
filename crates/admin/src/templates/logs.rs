@@ -47,9 +47,11 @@ use askama::Template;
 
 use crate::i18n::Lang;
 use chrono::NaiveDate;
+use pangolin_core::access_log::AccessStatusCounts;
 use pangolin_core::bot::BotVerificationHealth;
 use pangolin_core::bot_log::BotLogEntry;
 use pangolin_core::bot_stats::{BotStatsRow, BotStatsSummary};
+use pangolin_core::events::AccessLogEntry;
 use pangolin_core::referer_log::RefererLogEntry;
 use pangolin_core::referer_stats::{RefererStatsRow, RefererStatsSummary};
 use pangolin_core::supervisor::WriterHealth;
@@ -104,6 +106,9 @@ pub struct LogsTemplate<'a> {
     /// counters all keep working when the writer task is dead, and
     /// the JSONL file simply stops growing.
     pub writer: WriterHealth,
+    /// Sub-nav token. Always [`subnav::LIVE`] for this template;
+    /// the sub-nav strip links the three access-log views.
+    pub active_subnav: &'a str,
 }
 
 /// Full-page template for `GET /logs/tun` (issue #293).
@@ -543,10 +548,12 @@ pub mod referer_subnav {
 ///
 /// The site — not the hostname — is the unit of the analysis: a
 /// referral from `www.example.com` to `example.com` is internal to
-/// the site that owns both domains. The selector therefore scopes
-/// the view to a *set* of domains, not to one host.
+/// the site that owns both domains, and a request for
+/// `x.example.com` belongs to the site that owns the wildcard. The
+/// selector therefore scopes the view to a *set* of domains, not to
+/// one host.
 #[derive(Clone, Debug)]
-pub struct RefererSiteOption {
+pub struct SiteOption {
     /// The site's name (the `sites.name` column).
     pub name: String,
     /// `true` when this site is the selected one.
@@ -556,6 +563,12 @@ pub struct RefererSiteOption {
     /// the live page's client-side filter.
     pub domains: Vec<String>,
 }
+
+/// The referer pages' name of [`SiteOption`].
+///
+/// The site selector is shared: the referer pages and the access
+/// pages scope their rows the same way.
+pub type RefererSiteOption = SiteOption;
 
 /// Echo of the current referer filter form values.
 #[derive(Clone, Debug, Default)]
@@ -859,4 +872,203 @@ impl RefererLogsStatsTemplate<'_> {
             ("client_ip", &self.filter.client_ip),
         ]
     }
+}
+
+// ── Access log pages (the per-day JSONL archive) ─────────────────────
+//
+// The access log's live view is the oldest of the three side
+// channels, and it is the only one whose live page sits at the
+// channel's own URL (`/logs`). The two new pages hang off it
+// through the same `Live | History | Stats` strip the bot and the
+// referer logs use.
+
+/// Echo of the current access-history filter form values.
+#[derive(Clone, Debug, Default)]
+pub struct AccessHistoryFilter {
+    pub date: String,
+    /// The selected site. Empty means "every site".
+    pub site: String,
+    pub host: String,
+    pub path: String,
+    pub status: String,
+    pub method: String,
+    pub client_ip: String,
+    pub user_agent: String,
+}
+
+/// Pagination metadata for the access history page — same shape as
+/// [`RefererHistorySummary`], kept separate so the two pages can
+/// evolve independently.
+#[derive(Clone, Debug, Default)]
+pub struct AccessHistorySummary {
+    pub total_after_filter: usize,
+    pub page: usize,
+    pub page_size: usize,
+    pub total_pages: usize,
+    pub file_bytes: u64,
+    pub prev_url: Option<String>,
+    pub next_url: Option<String>,
+    pub error: Option<String>,
+}
+
+impl AccessHistorySummary {
+    /// 1-based start row of the current page (clamped to 0 when the
+    /// page is past the end or there are no matches).
+    pub fn start_row(&self) -> usize {
+        if self.total_after_filter == 0 {
+            return 0;
+        }
+        (self.page - 1) * self.page_size + 1
+    }
+
+    /// 1-based end row of the current page.
+    pub fn end_row(&self) -> usize {
+        if self.total_after_filter == 0 {
+            return 0;
+        }
+        let end = self.page * self.page_size;
+        end.min(self.total_after_filter)
+    }
+
+    /// Human-readable file size, e.g. `"3.2 MB"`.
+    pub fn file_size_human(&self) -> String {
+        format_bytes(self.file_bytes)
+    }
+}
+
+/// One UTC log file in the access history date sidebar.
+#[derive(Clone, Debug)]
+pub struct AccessHistoryDateLink {
+    pub date: NaiveDate,
+    /// Full-page URL for this file on the page that owns the sidebar.
+    pub href: String,
+    /// `true` when this file is the one the page is showing.
+    pub active: bool,
+}
+
+/// One host in the selected day, with the paths it served.
+#[derive(Clone, Debug)]
+pub struct AccessStatsHostRow {
+    /// The host the request targeted.
+    pub host: String,
+    /// Number of requests for this host.
+    pub hits: u64,
+    /// Number of distinct visitor IPs behind this host.
+    pub distinct_client_ips: usize,
+    /// The paths this host served, hits descending.
+    pub paths: Vec<AccessStatsPathRow>,
+    /// The status-code families of this host's rows.
+    pub status_counts: AccessStatusCounts,
+    /// Most-recent request for this host.
+    pub last_seen: String,
+    /// The status of the most-recent request.
+    pub last_status: u16,
+}
+
+/// One path in the selected day.
+#[derive(Clone, Debug)]
+pub struct AccessStatsPathRow {
+    pub path: String,
+    /// Number of requests for this path.
+    pub hits: u64,
+    /// Number of distinct visitor IPs behind this path.
+    pub distinct_client_ips: usize,
+    /// The status-code families of this path's rows.
+    pub status_counts: AccessStatusCounts,
+    /// Most-recent request for this path.
+    pub last_seen: String,
+    /// The status of the most-recent request.
+    pub last_status: u16,
+    /// Opens the raw rows of this path on the history page.
+    pub entries_url: String,
+}
+
+/// Stats panel for one UTC access-log file.
+///
+/// One row per host: hit count, distinct visitor IPs, the paths it
+/// served, the status-code families and the last time it was seen.
+/// The path table below aggregates the paths across every host.
+#[derive(Clone, Debug, Default)]
+pub struct AccessHistoryStatsPage {
+    /// Hosts, hits descending.
+    pub hosts: Vec<AccessStatsHostRow>,
+    /// Paths across all hosts, hits descending. Truncated to the
+    /// display limit.
+    pub paths: Vec<AccessStatsPathRow>,
+    /// Distinct paths before the display limit.
+    pub path_total: usize,
+    pub total_hits: u64,
+    pub distinct_hosts: usize,
+    pub distinct_client_ips: usize,
+    /// `true` when new paths were dropped past the internal cap.
+    pub paths_capped: bool,
+    /// `true` when a visitor count stopped at its cap.
+    pub clients_capped: bool,
+    /// `true` when new hosts were dropped past the internal cap.
+    pub hosts_capped: bool,
+    pub file_bytes: u64,
+    pub error: Option<String>,
+}
+
+impl AccessHistoryStatsPage {
+    /// Same byte buckets as [`AccessHistorySummary::file_size_human`].
+    pub fn file_size_human(&self) -> String {
+        format_bytes(self.file_bytes)
+    }
+}
+
+/// Full-page template for `GET /logs/access/history`.
+///
+/// The page handler reads the day's JSONL, applies the filters,
+/// paginates, and ships the result inline — the page renders in one
+/// round-trip with no client-side SSE / JS dependency.
+#[derive(Template)]
+#[template(path = "pages/logs_access_history.html")]
+pub struct AccessLogsHistoryTemplate<'a> {
+    #[allow(dead_code)]
+    pub csrf_token: String,
+    /// Top-level nav. The same `"logs"` token as the live page.
+    pub active_nav: &'a str,
+    /// Sub-nav token. [`subnav::HISTORY`].
+    pub active_subnav: &'a str,
+    /// One link per JSONL file, newest first.
+    pub date_links: Vec<AccessHistoryDateLink>,
+    /// The site selector.
+    pub sites: Vec<SiteOption>,
+    /// Current filter values (echoed back into the form inputs).
+    pub filter: AccessHistoryFilter,
+    /// Pagination summary.
+    pub summary: AccessHistorySummary,
+    /// Entries for the current page, newest-first.
+    pub entries: Vec<AccessLogEntry>,
+    /// Link to the same day's rollup on the stats page, with every
+    /// current filter (including the site scope) carried over.
+    pub stats_url: String,
+    /// The interface language this page is rendered in.
+    pub lang: Lang,
+}
+
+/// Full-page template for `GET /logs/access/stats`.
+///
+/// The sidebar picks one UTC file; the page then breaks that file
+/// into hosts and paths.
+#[derive(Template)]
+#[template(path = "pages/logs_access_stats.html")]
+pub struct AccessLogsStatsTemplate<'a> {
+    #[allow(dead_code)]
+    pub csrf_token: String,
+    pub active_nav: &'a str,
+    /// Sub-nav token. [`subnav::STATS`].
+    pub active_subnav: &'a str,
+    /// One link per JSONL file.
+    pub date_links: Vec<AccessHistoryDateLink>,
+    /// The site selector.
+    pub sites: Vec<SiteOption>,
+    pub filter: AccessHistoryFilter,
+    pub stats: AccessHistoryStatsPage,
+    /// Link to the same day's raw rows on the history page, with every
+    /// current filter (including the site scope) carried over.
+    pub history_url: String,
+    /// The interface language this page is rendered in.
+    pub lang: Lang,
 }
