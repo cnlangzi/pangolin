@@ -133,10 +133,10 @@ User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配
 
 ```bash
 # 网关服务器
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
 
 # 隧道节点服务器
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
+curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
 脚本识别平台和组件、下载归档、按 `SHA256SUMS.txt` 校验摘要、创建 `pangolin` 系统用户、安装所选组件；装 `ngx` 时还把 `addr.http` / `addr.https` 改写为 `0.0.0.0:80` / `0.0.0.0:443`、写入公开的默认管理密码 `pangolin`、ACME 邮箱与日志级别，并启动 systemd 服务 `pangolin-ngx`；装 `tun` 时保持停止，等你改完 `tun.yml`。**校验失败不会写入任何文件**，可以直接重试。
@@ -153,11 +153,11 @@ curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install
 sudo tee /etc/yum.repos.d/pangolin.repo > /dev/null <<'EOF'
 [pangolin]
 name=Pangolin
-baseurl=https://cnlangzi.github.io/pangolin/rpm/
+baseurl=https://kynocdn.github.io/pangolin/rpm/
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
-gpgkey=https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.asc
+gpgkey=https://kynocdn.github.io/pangolin/pangolin-archive-keyring.asc
 EOF
 ```
 
@@ -177,9 +177,9 @@ sudo dnf install pangolin-tun
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.gpg \
+curl -fsSL https://kynocdn.github.io/pangolin/pangolin-archive-keyring.gpg \
   | sudo tee /etc/apt/keyrings/pangolin-archive-keyring.gpg > /dev/null
-echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://cnlangzi.github.io/pangolin stable main" \
+echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://kynocdn.github.io/pangolin stable main" \
   | sudo tee /etc/apt/sources.list.d/pangolin.list
 sudo apt update
 sudo apt install pangolin-ngx
@@ -202,10 +202,10 @@ sudo systemctl enable --now pangolin-tun
 
 ```bash
 # 网关
-docker pull ghcr.io/cnlangzi/pangolin-ngx:latest
+docker pull ghcr.io/kynocdn/pangolin-ngx:latest
 
 # 隧道节点
-docker pull ghcr.io/cnlangzi/pangolin-tun:latest
+docker pull ghcr.io/kynocdn/pangolin-tun:latest
 ```
 
 如需固定版本，请把 `latest` 换成对应的 release tag（例如 `v0.4.0`）。需要挂载哪些 volume、映射哪些端口以及如何配置 `tun.yml`，见 [安装与上线](./docs/getting-started.md)。
@@ -216,8 +216,8 @@ docker pull ghcr.io/cnlangzi/pangolin-tun:latest
 
 ```bash
 VERSION=v0.4.0
-curl -fsSLO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
-curl -fsSLO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
+curl -fsSLO "https://github.com/kynocdn/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
+curl -fsSLO "https://github.com/kynocdn/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
 sha256sum --ignore-missing -c SHA256SUMS.txt
 sudo mkdir -p /usr/local/pangolin && sudo tar -xzf "pangolin_${VERSION}_linux_amd64.tar.gz" -C /usr/local/pangolin
 ```

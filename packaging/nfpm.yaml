@@ -41,7 +41,7 @@ maintainer: Pangolin maintainers <noreply@github.com>
 description: |
   @@DESCRIPTION@@
 vendor: Pangolin
-homepage: https://github.com/cnlangzi/pangolin
+homepage: https://github.com/kynocdn/pangolin
 license: Apache-2.0
 
 # The rpm's package group.  nfpm has no deb counterpart for it —

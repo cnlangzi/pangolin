@@ -11,7 +11,7 @@ sudo dnf install pangolin-ngx     # RHEL / Rocky / Alma
 
 Two other paths exist if a package manager is not what you want: the [one-line installer](./getting-started.en-US.md#one-line-installer) (`curl … | sudo sh`, the only path on macOS) and the [manual archive install](./getting-started.en-US.md#manual-install). All three produce the same gateway; the difference is who manages the upgrades.
 
-There is also the [container image](./getting-started.en-US.md#install-with-a-container-image) — another distribution shape, running the very binary and configuration this package installs: `ghcr.io/cnlangzi/pangolin-ngx` (the gateway) and `ghcr.io/cnlangzi/pangolin-tun` (the tunnel node), `docker pull ghcr.io/cnlangzi/pangolin-ngx:v0.3.0`.
+There is also the [container image](./getting-started.en-US.md#install-with-a-container-image) — another distribution shape, running the very binary and configuration this package installs: `ghcr.io/kynocdn/pangolin-ngx` (the gateway) and `ghcr.io/kynocdn/pangolin-tun` (the tunnel node), `docker pull ghcr.io/kynocdn/pangolin-ngx:v0.3.0`.
 
 ## Before you install
 
@@ -41,14 +41,14 @@ The repository metadata is signed, so apt has to know which public key to verify
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.gpg \
+curl -fsSL https://kynocdn.github.io/pangolin/pangolin-archive-keyring.gpg \
   | sudo tee /etc/apt/keyrings/pangolin-archive-keyring.gpg > /dev/null
 ```
 
 ### 2. Add the source
 
 ```bash
-echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://cnlangzi.github.io/pangolin stable main" \
+echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://kynocdn.github.io/pangolin stable main" \
   | sudo tee /etc/apt/sources.list.d/pangolin.list
 ```
 
@@ -81,11 +81,11 @@ sudo apt install pangolin-tun
 sudo tee /etc/yum.repos.d/pangolin.repo > /dev/null <<'EOF'
 [pangolin]
 name=Pangolin
-baseurl=https://cnlangzi.github.io/pangolin/rpm/
+baseurl=https://kynocdn.github.io/pangolin/rpm/
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
-gpgkey=https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.asc
+gpgkey=https://kynocdn.github.io/pangolin/pangolin-archive-keyring.asc
 EOF
 ```
 
@@ -178,6 +178,18 @@ The binary's own `--version` output comes from a different source — the `v0.3.
 
 ## Upgrading
 
+> **The source address changed.** The repository moved from `cnlangzi` to `kynocdn`
+> in December 2026, and the old source address
+> `https://cnlangzi.github.io/pangolin` no longer serves the package repository.
+> Before you upgrade, change the source address to
+> `https://kynocdn.github.io/pangolin`:
+>
+> - Debian / Ubuntu: edit `/etc/apt/sources.list.d/pangolin.list`
+> - RHEL / Rocky / Alma: edit `/etc/yum.repos.d/pangolin.repo`
+>
+> Leave it alone and `apt update` fails with a 404, and `dnf upgrade` finds no
+> package.
+
 ```bash
 sudo apt update && sudo apt upgrade        # Debian / Ubuntu
 sudo dnf upgrade                           # RHEL / Rocky / Alma
@@ -260,7 +272,7 @@ The public key is missing or wrong.
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.gpg \
+curl -fsSL https://kynocdn.github.io/pangolin/pangolin-archive-keyring.gpg \
   | sudo tee /etc/apt/keyrings/pangolin-archive-keyring.gpg > /dev/null
 sudo apt update
 ```

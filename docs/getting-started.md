@@ -20,9 +20,9 @@ sudo dnf install pangolin-ngx     # RHEL / Rocky / Alma
 ```bash
 # Debian / Ubuntu
 sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.gpg \
+curl -fsSL https://kynocdn.github.io/pangolin/pangolin-archive-keyring.gpg \
   | sudo tee /etc/apt/keyrings/pangolin-archive-keyring.gpg > /dev/null
-echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://cnlangzi.github.io/pangolin stable main" \
+echo "deb [signed-by=/etc/apt/keyrings/pangolin-archive-keyring.gpg] https://kynocdn.github.io/pangolin stable main" \
   | sudo tee /etc/apt/sources.list.d/pangolin.list
 sudo apt update
 ```
@@ -31,11 +31,11 @@ sudo apt update
 # RHEL / Rocky / Alma —— /etc/yum.repos.d/pangolin.repo
 [pangolin]
 name=Pangolin
-baseurl=https://cnlangzi.github.io/pangolin/rpm/
+baseurl=https://kynocdn.github.io/pangolin/rpm/
 enabled=1
 gpgcheck=1
 repo_gpgcheck=1
-gpgkey=https://cnlangzi.github.io/pangolin/pangolin-archive-keyring.asc
+gpgkey=https://kynocdn.github.io/pangolin/pangolin-archive-keyring.asc
 ```
 
 安装**不会启动服务** —— 网关只是被 enable 了，改完配置再起：
@@ -53,8 +53,13 @@ sudo systemctl start pangolin-ngx
 不想在机器上装包，直接用官方镜像（`linux/amd64` 和 `linux/arm64` 都有）：
 
 ```bash
-docker pull ghcr.io/cnlangzi/pangolin-ngx:v0.3.0
+docker pull ghcr.io/kynocdn/pangolin-ngx:v0.3.0
 ```
+
+> **镜像换了命名空间。** 镜像现在发布在 `ghcr.io/kynocdn/` 下。旧的命名空间
+> `ghcr.io/cnlangzi/` 冻结在 `v0.0.7`：旧命令 `docker pull
+> ghcr.io/cnlangzi/pangolin-ngx:latest` 仍然拉得到镜像，但拉到的是过期版本，而且
+> 不报错。换用 `ghcr.io/kynocdn/pangolin-ngx`。
 
 镜像里的二进制和配置和 deb 包**完全一样**（配置在 `/etc/pangolin/ngx.yml`，端口是 `80` / `443`），只是换了个运行方式。跑起来：
 
@@ -65,7 +70,7 @@ docker run -d --name pangolin-ngx \
   -v pangolin-data:/var/lib/pangolin \
   -v pangolin-logs:/var/log/pangolin \
   -v pangolin-cache:/var/cache/pangolin \
-  ghcr.io/cnlangzi/pangolin-ngx:v0.3.0
+  ghcr.io/kynocdn/pangolin-ngx:v0.3.0
 ```
 
 三个 volume 分别对应数据库、证书和日志、爬虫缓存 —— **不挂 volume，容器删了数据就没了**。
@@ -75,7 +80,7 @@ docker run -d --name pangolin-ngx \
 ```bash
 docker run -d --name pangolin-tun \
   -v pangolin-tun-data:/var/lib/pangolin-tun \
-  ghcr.io/cnlangzi/pangolin-tun:v0.3.0
+  ghcr.io/kynocdn/pangolin-tun:v0.3.0
 ```
 
 隧道节点**不需要任何入站端口** —— 它主动去连网关的 `tunnel.addr`（默认 `0.0.0.0:9001`），连接建立后网关在这条连接上反向开流。所以只要这个容器能**出站**连到网关的 9001 就行。
@@ -97,7 +102,7 @@ docker run -d --name pangolin-tun \
 需要 Rust 1.96。
 
 ```bash
-git clone https://github.com/cnlangzi/pangolin.git
+git clone https://github.com/kynocdn/pangolin.git
 cd pangolin
 make build
 ```
@@ -125,10 +130,10 @@ make start-ngx
 
 ```bash
 # 网关
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
+curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- ngx
 
 # 隧道节点
-curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
+curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun
 ```
 
 脚本按以下顺序执行：
@@ -151,8 +156,8 @@ curl -fsSL https://github.com/cnlangzi/pangolin/releases/latest/download/install
 | 第一个参数 / `PANGOLIN_COMPONENT` | 必填 | 要安装的组件：`ngx`（网关）或 `tun`（隧道节点）。推荐写成 `... \| sudo sh -s -- ngx`，也可以设置环境变量 `PANGOLIN_COMPONENT=tun` |
 | `PANGOLIN_VERSION` | 空（最新稳定版） | 固定要安装的版本，`0.3.0` 和 `v0.3.0` 均可。仅支持**包含打包配置（`ngx.yml` / `tun.yml`）和 systemd unit 的版本**；更早的版本请参考下方的手动安装 |
 | `PANGOLIN_INSTALL_DIR` | `/usr/local/pangolin` | 安装目录（必须是绝对路径） |
-| `PANGOLIN_BASE_URL` | `https://github.com/cnlangzi/pangolin/releases/download` | 下载地址前缀 |
-| `PANGOLIN_LATEST_URL` | `https://github.com/cnlangzi/pangolin/releases/latest` | 最新版本的解析地址 |
+| `PANGOLIN_BASE_URL` | `https://github.com/kynocdn/pangolin/releases/download` | 下载地址前缀 |
+| `PANGOLIN_LATEST_URL` | `https://github.com/kynocdn/pangolin/releases/latest` | 最新版本的解析地址 |
 | `PANGOLIN_NO_SERVICE` | 未设置 | 设为 `1` 时跳过创建系统用户、安装 unit 以及所有 `systemctl` 调用 |
 | `PANGOLIN_SYSTEMD_DIR` | `/etc/systemd/system` | systemd unit 的安装目录 |
 
@@ -175,8 +180,8 @@ Windows（`windows_amd64` / `windows_arm64`）是 `.zip`，只含 `pangolin-tun.
 
 ```bash
 VERSION=v0.3.0
-curl -LO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
-curl -LO "https://github.com/cnlangzi/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
+curl -LO "https://github.com/kynocdn/pangolin/releases/download/${VERSION}/pangolin_${VERSION}_linux_amd64.tar.gz"
+curl -LO "https://github.com/kynocdn/pangolin/releases/download/${VERSION}/SHA256SUMS.txt"
 
 sha256sum -c SHA256SUMS.txt
 

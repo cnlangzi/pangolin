@@ -18,8 +18,8 @@
 //! snapshots it into the binary. The binary always serves `app.js` — no
 //! `app.min.js` file, no `PANGOLIN_ADMIN_JS` switch.
 //!
-//! [`assets/`]: https://github.com/yaitoo/pangolin/tree/main/assets
-//! [`assets/app.js`]: https://github.com/yaitoo/pangolin/blob/main/assets/app.js
+//! [`assets/`]: https://github.com/kynocdn/pangolin/tree/main/assets
+//! [`assets/app.js`]: https://github.com/kynocdn/pangolin/blob/main/assets/app.js
 //!
 //! ## Hashing
 //!
