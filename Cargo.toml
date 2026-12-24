@@ -97,7 +97,7 @@ parking_lot = "0.12"
 arc-swap = "1.9"
 
 # Database
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 # TLS / ACME
 rustls = { version = "0.23.40", default-features = false, features = ["ring", "std"] }
