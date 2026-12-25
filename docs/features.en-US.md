@@ -1,29 +1,30 @@
-# What Pangolin does
+# Pangolin features
 
 [中文](./features.md)
 
-This document is written for the **operator** — the person who runs the gateway
-and keeps sites behind it. It says what the gateway does for you, what those
-things look like in the admin UI, and where the code and the design documents
-for each of them live. The installation and go-live checklist is in
-[getting-started.en-US.md](./getting-started.en-US.md); the item-by-item
-comparison with nginx and Cloudflare is in
-[comparison.en-US.md](./comparison.en-US.md).
+Pangolin is a self-hosted reverse proxy with automatic HTTPS for multiple
+domains and logs for verified crawlers such as Googlebot. Run it directly or
+behind a CDN or load balancer. It can rate-limit HTTP requests by client IP,
+restrict direct access to the origin, and reach private backends through its
+own tunnel.
+
+This guide explains what each feature does and where to find it in the local
+admin UI. See the [installation and production checklist](./getting-started.en-US.md)
+or [compare Pangolin with nginx and Cloudflare](./comparison.en-US.md).
 
 ## Four independent record channels
 
-The gateway records four independent streams. They answer four different
-questions, so they are stored and read separately:
+The gateway keeps four separate logs:
 
 | Channel | What it answers | Where it lands | Admin UI |
 | --- | --- | --- | --- |
-| Access log | What is hitting the gateway right now; who was hitting it yesterday | `access-YYYY-MM-DD.jsonl`, rotated daily at UTC | `/logs` |
-| Crawler log | Which crawlers fetched what, with which User-Agent | `bot-YYYY-MM-DD.jsonl`, rotated daily at UTC | `/logs/bots` |
-| Referral log | Which external sites send traffic here, and how much | `referer-YYYY-MM-DD.jsonl`, rotated daily at UTC | `/logs/referers` |
-| Tun log | What the tunnel side did: which requests it relayed, where it failed | In-memory ring buffer, **lost on restart** | `/logs/tun` |
+| Access log | Which requests reached the gateway, live and historically | `access-YYYY-MM-DD.jsonl`, rotated daily at midnight UTC | `/logs` |
+| Bot logs | Which verified bots requested which URLs, and what User-Agent they sent | `bot-YYYY-MM-DD.jsonl`, rotated daily at midnight UTC | `/logs/bots` |
+| Referral log | Which external sites referred visits, and how many | `referer-YYYY-MM-DD.jsonl`, rotated daily at midnight UTC | `/logs/referers` |
+| Tunnel log | Which requests the tunnel relayed and where it failed | In-memory ring buffer, **lost on restart** | `/logs/tun` |
 
-The crawler log is the only one of the four that contains **verified crawlers
-only**. The verification rule is in
+The **Bot logs** page shows only verified bots, including search crawlers and
+other recognized bots. See
 [Crawler identification and per-site exemption](#crawler-identification-and-per-site-exemption).
 
 ## Core concepts
@@ -32,12 +33,13 @@ only**. The verification rule is in
 
 | Term | Meaning |
 | --- | --- |
-| **ngx** | The gateway. The public entry point: listens on the HTTP/HTTPS ports and proxies. The program is `pangolin-ngx`. |
-| **tun** | A tunnel node. A client that runs inside the customer's network and dials out to the gateway. The program is `pangolin-tun`. |
-| **Direct path** | The gateway proxies to the backend itself. |
-| **Tunnel path** | The gateway relays bytes to a tun, which relays them to the backend. Used when the gateway cannot reach the backend. |
-| **site** | A site. One row of the `sites` table, identified by `name`; one backend, one or more domains. |
-| **domain** | A domain. Bound to a site and the way in from the outside; may be a single-level wildcard such as `*.example.com`. |
+| **ngx** | The gateway process, `pangolin-ngx`. It listens for HTTP and HTTPS and proxies requests. |
+| **tun** | The tunnel client, `pangolin-tun`. It runs on the private network and opens an outbound connection to the gateway. |
+| **Tunnel node** | A tunnel client instance registered on a gateway. |
+| **Direct path** | The gateway reaches the backend without a tunnel, even if a CDN is in front of the gateway. |
+| **Tunnel path** | The gateway relays traffic through the tunnel client to reach a backend it cannot contact directly. |
+| **site** | One backend and one or more domains. Each site has a `name` and a row in the `sites` table. |
+| **domain** | A hostname bound to a site. It can be a single-level wildcard such as `*.example.com`. |
 | **tun_name** | The tunnel node's name. A text name (for example `office`) that appears as the prefix of the `backend` field to select which tunnel node the traffic goes through. |
 | **token** | The tunnel node's credential. The handshake compares its **SHA-256 digest** (the plaintext column is still kept in the database, so that downgrading to an older binary stays possible). |
 | **backend** | The backend address, in the format `[tun_name:]url`. |
@@ -53,73 +55,69 @@ No prefix → the direct path. A prefix → the tunnel path.
 
 Supported URL schemes:
 
-| Scheme | Behaviour |
+| Scheme | Behavior |
 | --- | --- |
 | `http://` / `https://` | Reverse-proxy to that address |
 | `file:///` | The gateway reads a local directory itself and serves the files (**direct path only**) |
 
 The `tun_name` rules:
 
-- only `[a-z0-9_-]`, 1 to 32 characters;
-- not purely numeric (pure numbers are a leftover of the old integer tun ids;
-  the text name is the contract now);
-- stored lower-case internally, and lower-cased before matching;
-- a parse failure is fatal at startup, so it never reaches the request loop.
+- Use 1 to 32 characters from `[a-z0-9_-]`.
+- Use at least one character other than a digit. Numeric-only names are
+  reserved for legacy integer IDs.
+- Pangolin stores and matches names in lowercase.
+- An invalid backend address fails validation at startup, before the gateway
+  handles requests.
 
 Examples:
 
 | Example | Meaning |
 | --- | --- |
 | `http://127.0.0.1:8080` | Direct |
-| `https://x.example.com` | Direct, over https |
+| `https://x.example.com` | Direct, over HTTPS |
 | `http://127.0.0.1:8080/admin` | Direct, with a path prefix |
 | `office:http://192.168.1.100:8080` | Tunnel, relayed through the `office` node |
 | `home:https://10.0.0.5:443` | Tunnel; the second colon is the port, not the separator |
 | `file:///var/www/static` | Direct, serving a static directory |
-| `office:file:///home/user/docs` | **Not supported**: the tunnel is a byte splice and only dials `host:port`; the gateway returns `501` |
+| `office:file:///home/user/docs` | **Not supported**: the tunnel client opens network connections to a host and port. The gateway returns `501` for a file backend over a tunnel. |
 
 The gateway's SQLite database holds fourteen tables. The field-by-field
 description is in [the schema](./schema.md).
 
-## What it does that a plain reverse proxy does not
-
-The things below are the ones a plain reverse proxy does not do and an
-operator actually needs. Each one states **what you see in the admin UI** and
-**where the code is**.
+## Gateway capabilities
 
 ### Crawler identification and per-site exemption
 
-A request counts as a known crawler only when **both** conditions hold:
+A request counts as a verified bot only when **both** conditions hold:
 
 1. the User-Agent marker matches byte for byte (case-sensitive, on a word
    boundary — a hyphen is a boundary, so `AdsBot-Google-Mobile` matches
    `AdsBot`, but `MyGooglebot` does not match `Googlebot`);
-2. the client IP falls inside the address space the vendor **publishes**.
+2. Pangolin verifies the client IP against the bot's address ranges (published
+   or manually configured) or against its configured reverse DNS domains.
 
-A request that satisfies only the first condition is a forgery and is treated
-as an ordinary request — it is still rate-limited and still shows up in the
-access log.
+A matching User-Agent alone does not establish identity. If Pangolin cannot
+verify the IP, the request is handled like ordinary traffic, without a bot
+exemption. For Googlebot, checking published IP
+ranges follows [Google's guidance for automated verification](https://developers.google.com/search/docs/crawling-indexing/verifying-googlebot).
 
 **What you see in the admin UI:**
 
-- The site edit page carries a "count these crawlers against the rate limit"
-  list (one checkbox per known crawler). Everything is **exempt by default** —
-  a verified crawler does not count against the site's limits; tick a registry
-  id and it is limited again. That way you can put one specific AI crawler
-  back under the limit without accidentally letting a forged User-Agent
-  through.
-- The `/logs/bots` page has a "verification status" panel listing whether
-  each crawler's address list is ready. A crawler whose list is not ready
-  cannot be verified and therefore gets no exemption — the panel badges it.
+- On the site edit page, use **Bots subject to this site's limits** to opt
+  selected bots into rate limiting. Verified bots are exempt by default.
+- In **Bot logs**, the **Verification status** panel shows whether the
+  verification sources are ready and flags any unavailable lists.
 
 > Code: `crates/pangolin-core/src/bot.rs`, `crates/pangolin-core/src/ratelimit.rs` · Design: [knownbots.md](./design/knownbots.md)
 
-### The crawler log and its statistics
+### Bot logs and statistics
 
-Only **verified** crawlers reach this log.
+Use **Bot logs** to see which pages Googlebot crawled, which status codes it
+received, and how long requests took. The same log includes other verified
+bots and crawlers, including non-search bots.
 
 **On disk:** under `log.bot.dir`, in a file named `bot-YYYY-MM-DD.jsonl`,
-**rotated daily at UTC** (by day only — there is no size-based rotation).
+**rotated daily at midnight UTC** (not by size).
 Each line is a flat JSON object:
 
 ```json
@@ -128,8 +126,8 @@ Each line is a flat JSON object:
 
 **What you see in the admin UI:**
 
-- `/logs/bots` — a live stream (SSE, like the access log), a summary, a
-  crawler ranking and the verification-status panel;
+- `/logs/bots` — a live stream via server-sent events (SSE), a summary, a
+  ranking by bot, and the verification status panel;
 - `/logs/bots/history` — browse the JSONL on disk, day by day;
 - `/logs/bots/stats` — per-day statistics.
 
@@ -137,7 +135,13 @@ Each line is a flat JSON object:
 
 ### Per-site rate limiting and IP rules
 
-Limits are configured **per site** and counted **per client IP**:
+Limits are configured **per site** and counted **per client IP**. They help
+control HTTP request floods and other application-layer abuse at the gateway.
+In a direct deployment, Pangolin uses the peer IP. Behind a CDN or load
+balancer, select the matching provider so Pangolin can read the forwarded
+client IP. Only rely on that header when your deployment restricts access to
+trusted upstream proxies and those proxies set it correctly. See
+[provider setup and header caveats](./design/provider.md).
 
 - **Two independent dimensions**:
   - the **request count** per counting window (`req_limit` /
@@ -157,17 +161,16 @@ Limits are configured **per site** and counted **per client IP**:
 - **Verified crawlers are exempt by default**, unless they are on that site's
   crawler-counting list.
 
-**Over the limit and blacklisted are two different things:**
+**Rate limits and IP block rules return different responses:**
 
 | Case | Status | Headers | Body |
 | --- | --- | --- | --- |
 | Over the limit | `429` | carries `Retry-After` (the seconds left in the window) | that site's own HTML page (the built-in default if none is configured) |
-| On the blacklist | `403` | no `Retry-After` | that site's own HTML page (the built-in default if none is configured) |
+| Matches an IP block rule | `403` | no `Retry-After` | that site's own HTML page (the built-in default if none is configured) |
 
-**And there is one escalation step:** a throttled client whose address or user
-agent the IP-reputation library convicts gets its response **escalated from
-`429` to `403`** — from "you are going too fast, wait" to "you should not be
-here". A verified crawler is never escalated.
+If the IP reputation check flags a rate-limited client's IP or User-Agent,
+the gateway returns `403` instead of `429`. Verified bots are exempt from
+this escalation.
 
 **What you see in the admin UI:** the `/ratelimit` page has a table of the
 **most-rejected clients**, each row carrying the **country, region, status,
@@ -183,16 +186,15 @@ The referral log counts **top-level document navigations only**:
 
 - the request must carry `Sec-Fetch-Dest: document`; when that header is
   absent, the `Accept` header is checked for `text/html`;
-- the strictness is deliberate: counting requests would inflate the figure
-  roughly twentyfold, because one page view pulls about twenty subresources
-  and every one of them carries the same `Referer`;
+- counting subresources such as images and scripts would inflate referral
+  totals because they can carry the same `Referer` as the page request;
 - a navigation **inside the same site** is internal traffic and is not
   recorded. The test is "which site does the referring URL belong to", not
   "are the domain names equal".
 
 Each row records the referring URL **with the query string stripped** (and the
-fragment and the userinfo as well). The file is written under
-`log.referer.dir`, named `referer-YYYY-MM-DD.jsonl`, rotated daily at UTC.
+fragment and any credentials as well). Files are written to `log.referer.dir`
+as `referer-YYYY-MM-DD.jsonl` and rotate at midnight UTC.
 
 **What you see in the admin UI:** `/logs/referers` (live, a summary and the
 top 10 referrers), `/logs/referers/history` (browse the JSONL day by day) and
@@ -203,12 +205,10 @@ distinct client IPs, and the distribution by referrer and by path).
 
 ### Live traffic and the access log
 
-The **access log** (`/logs`) answers "what is hitting the gateway right now",
-and "who was hitting it yesterday". The page itself is an in-memory ring
-buffer pushed to the browser over SSE; in parallel every proxied request also
-leaves one JSONL line in `log.access_log_dir` (`access-YYYY-MM-DD.jsonl`,
-rotated daily at UTC). The write happens in a background task, so it **never
-slows the forwarding path down**.
+The **access log** (`/logs`) shows recent gateway requests from an in-memory
+ring buffer streamed to the browser over SSE. A background task writes
+proxied requests to `log.access_log_dir` as `access-YYYY-MM-DD.jsonl` files
+that rotate at midnight UTC. Forwarding does not wait for the disk write.
 
 The **traffic panel** (`/traffic`) is a second set of in-memory counters, also
 lost on restart:
@@ -224,46 +224,44 @@ lost on restart:
 
 > Code: `crates/pangolin-core/src/events.rs`, `crates/pangolin-core/src/access_log.rs`, `crates/pangolin-core/src/jsonl.rs`, `crates/pangolin-core/src/traffic.rs` · Design: [access-log.md](./design/access-log.md), [traffic.md](./design/traffic.md)
 
-### Gateway headers and the origin guard
+### Gateway headers and origin protection
 
-The gateway adds four headers of its own that tell the backend **who the
-visitor really is**:
+When gateway headers are enabled, Pangolin sends four headers to the backend:
 
 | Header | Value |
 | --- | --- |
-| `P-Known-Bot` | The registry id of a verified crawler (for example `googlebot`); an **empty string** when the request is not a verified crawler |
-| `P-Client-Ip` | The normalised client IP |
+| `P-Known-Bot` | The registry ID of a verified bot (for example `googlebot`); an **empty string** otherwise |
+| `P-Client-Ip` | The normalized client IP |
 | `P-Client-Country` | The client's country code; an empty string when unknown |
 | `P-Client-Region` | The client's region code; an empty string when unknown |
 
-All four headers are **always present**; the value may be empty.
-`P-Known-Bot` carries a name, not `1` / `0` — a backend should test for
-"non-empty". A client that sends these headers itself has them **stripped
-unconditionally**, so the backend always sees what the gateway wrote. The
-master switch is on the `/settings` page.
+When enabled, all four headers are present, although values may be empty.
+`P-Known-Bot` carries a name, not `1` or `0`; the backend should check
+whether the value is nonempty. Pangolin always strips incoming headers with
+these names, even if the gateway headers are disabled in `/settings`.
 
-The **origin guard** solves "the gateway is behind a CDN and the origin
-address leaked, so anybody can bypass the CDN":
+**Origin protection** (`origin_guard`) helps prevent direct access to the
+gateway behind a CDN or load balancer, even if the gateway's address is
+known:
 
-- every site has an **allowlist**: the ranges the operator entered by hand,
-  unioned with the ranges its front CDN **publishes**;
-- the check uses the **TCP peer address**, not the visitor IP — the visitor IP
-  arrives in a forgeable header, the peer address does not;
+- the site allowlist combines manually entered ranges and any published ranges
+  Pangolin obtains for the selected provider;
+- the check uses the **TCP peer address**, not the client IP reported in a
+  request header;
 - an empty allowlist **allows** the request (fail-open) and logs a warning —
   **one per configuration revision**, not one per request;
 - a request the guard rejects gets `403` (that site's own 403 page). It
   **never reaches the backend** and **never reaches the access log**.
 
-**What you see in the admin UI:** the `/settings` page has the master switch
-and the cumulative rejection count; the site edit page has a three-state
-"origin guard" selector (inherit / off / on) and a free-text box for the
-manual ranges.
+**What you see in the admin UI:** `/settings` shows the global switch and
+the total number of rejections. On the site edit page, use **Origin
+protection** to inherit or override the global setting and add IP ranges.
 
 > Code: `crates/pangolin-core/src/pgl.rs`, `crates/pangolin-core/src/provider.rs`, `crates/ngx/src/provider_ip.rs` · Design: [gateway-headers.md](./design/gateway-headers.md), [provider.md](./design/provider.md)
 
 ### Certificate issuance and the tunnel
 
-Certificates are issued by the gateway, decided per domain:
+The gateway handles automatic HTTPS **per domain**:
 
 - every domain has its own `auto_issue` switch — on means the gateway issues
   and renews it automatically, off means the gateway never touches ACME for
@@ -274,13 +272,14 @@ Certificates are issued by the gateway, decided per domain:
   at save time and at issuance time;
 - the certificate files land under `acme.cert_dir`, named `{domain}` for ECDSA
   and `{domain}+rsa` for RSA, with mode 0600;
-- issuance happens on the **gateway only**; a tun never issues a certificate.
+- public-site certificate issuance runs on the gateway, not the tunnel client.
 
-The **tunnel** is a **byte splice** — the gateway forwards raw bytes across it
-without any structured envelope:
+Use the **self-hosted tunnel** to reach a private backend without opening an
+inbound port on the tunnel client. Once a stream is established, the gateway
+and the tunnel client relay bytes without interpreting the backend protocol:
 
-- the gateway writes `CONNECT <host>:<port>` into the tunnel, the tun replies
-  `OK` or `ERR <reason>`, and from then on both sides relay bytes;
+- The gateway sends `CONNECT <host>:<port>` over the tunnel. The tunnel
+  client replies `OK` or `ERR <reason>`; after `OK`, both sides relay bytes.
 - there are two transports: **QUIC** (primary) and **WebSocket/TCP**
   (fallback). `transport: auto` (the default) tries QUIC first, falls back to
   WebSocket/TCP after a 5-second handshake timeout, and does not probe QUIC
@@ -290,13 +289,13 @@ without any structured envelope:
   `tun.yml` — `tun.<name>.<address>-<hash>.pins`, one per gateway — and both
   ends print the fingerprint in their logs so the two can be compared;
 - the **WebSocket/TCP fallback is not encrypted** — the tun's bearer token
-  crosses the network in the clear on that path. On a restricted network, pin
-  `transport` to `quic`;
+  crosses the network in the clear on that path. Set `transport` to `quic`
+  if you need to prevent fallback to an unencrypted transport;
 - authentication is `(name, token)`: the handshake hashes the token into a
   **SHA-256 digest** and compares it in a single SQL query (`SELECT enabled,
   expires_at FROM tun WHERE name = ? AND token_hash = ?`). No matching row is
   `401`; a disabled row is `403`;
-- **one tun process can connect to several gateways at once**: the
+- **one tunnel client can connect to several gateways at once**: the
   `gateways` list of `tun.yml` holds one entry per gateway, and each one
   gets its own session — a gateway that goes down takes only its own session
   down, and the others keep forwarding. A node's identity is the
@@ -312,21 +311,19 @@ retry an issuance; the `/tun` page manages the tunnel nodes and their
 
 ### The edge cache
 
-The gateway caches **static assets** in two tiers: a **64 MB memory tier** in
-front of a **1 GB disk tier**. It is on by default. The two byte budgets are
-binary — 64 MiB and 1 GiB; see [configuration.md](./configuration.md).
+The static asset cache is enabled by default, with a **64 MiB memory tier**
+in front of a **1 GiB disk tier**. See [the configuration reference](./configuration.md).
 
-- Only the static-asset extensions are stored (`cache.types`).
-- The hotness threshold is the **second** request: that is when an object is
-  stored (`min_uses` = 2, with a hotness half-life of one hour).
+- Only assets with extensions in `cache.types` are eligible.
+- By default, an asset is cached on its **second** request (`min_uses` = 2,
+  with a request-frequency half-life of one hour).
 - The default TTL is one hour.
 - The limit per object is **10 MB**, and the memory tier takes at most **1 MB**
   per object.
-- A request that carries a `Cookie` or an `Authorization` header bypasses the
-  cache: the cached answer is the same for every visitor, and a personalised
-  response is not.
+- Requests with a `Cookie` or `Authorization` header bypass the cache, so
+  personalized responses are not shared across visitors.
 
-**What you see in the admin UI:** the cache card on the home page, and
+**What you see in the admin UI:** the cache card on Overview, and
 `POST /cache/clear` to empty it.
 
 > Code: `crates/ngx/src/cache/` · Design: [cache.md](./design/cache.md)

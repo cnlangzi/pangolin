@@ -44,8 +44,8 @@ fetch(`/api/reload?_csrf=${csrf}`, {
 curl -c cookies.txt -X POST http://127.0.0.1:9081/login \
   -d "username=admin&password=admin"
 
-# 2. Pull the CSRF token out of the dashboard page
-CSRF=$(curl -s -b cookies.txt http://127.0.0.1:9081/dashboard | \
+# 2. Get the CSRF token from the local Overview page
+CSRF=$(curl -s -b cookies.txt http://127.0.0.1:9081/ | \
   grep -o 'name="_csrf"[^>]*value="[^"]*"' | \
   sed 's/.*value="\([^"]*\)".*/\1/' | head -1)
 

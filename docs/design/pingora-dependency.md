@@ -4,11 +4,9 @@
 > **Code:** the root `Cargo.toml`, `crates/ngx/Cargo.toml`,
 > `crates/ngx/src/proxy.rs`, `tests/src/pingora_dependency.rs`
 
-The gateway is built on [pingora](https://github.com/cloudflare/pingora),
-the HTTP proxy framework upstream of Cloudflare's CDN. This document
-states how the project consumes it, what the rules are when the
-version moves, and what an operator has to know about the release the
-tree is currently pinned to.
+The gateway uses [Pingora](https://github.com/cloudflare/pingora),
+Cloudflare's HTTP proxy framework. This document covers dependency
+sourcing, upgrade requirements, and known issues in the pinned release.
 
 ## Policy
 
@@ -24,15 +22,14 @@ became a splice (issues #153 / #154) pingora performs the 101 upgrade
 itself over the tunnel byte stream, and **nothing in this repository
 calls `take_stream()` (or `as_http1_mut()`) any more**.
 
-The `pangolin` branch of `cnlangzi/pingora` is therefore **not
-consumed**. The fork repository is left exactly as it is — it is not
-modified, not deleted and not updated by this project.
+Pangolin no longer uses the `pangolin` branch of `cnlangzi/pingora`.
+The fork remains unchanged.
 
-Two things make the registry release the better dependency:
+The registry release addresses two issues:
 
 - **The zstd advisories.** The old tree pinned `zstd 0.13.3` /
   `zstd-safe 7.2.4` / `zstd-sys 2.0.16`, the versions affected by
-  **RUSTSEC-2026-0403** (`zstd-safe` 7.x exposes uninitialised memory
+  **RUSTSEC-2026-0403** (`zstd-safe` 7.x exposes uninitialized memory
   when the streaming decompression of a legacy frame fails) and
   **RUSTSEC-2026-0410** (`zstd-sys` 2.0.x). Upstream raised its floor
   to `zstd = "0.14.3"` for exactly this reason, and the 0.9 release
@@ -40,9 +37,9 @@ Two things make the registry release the better dependency:
 - **The mirror.** A git dependency is fetched straight from GitHub,
   bypassing the crates.io mirror configured in
   [`build/cargo-mirror.toml`](../../build/cargo-mirror.toml). Pingora
-  was the one dependency in the graph the mirror did not serve; after
-  the switch the whole pingora tree comes from the mirror, and the
-  Docker and release builds lose a build-time network dependency.
+  was the only dependency the mirror did not serve. Using the published
+  release lets Docker and release builds fetch the entire Pingora
+  dependency tree through the mirror.
 
 The root `Cargo.toml` therefore carries **no `[patch.crates-io]`
 table**, and no pingora crate resolves from a git source.

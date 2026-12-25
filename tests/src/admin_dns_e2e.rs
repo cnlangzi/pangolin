@@ -54,7 +54,7 @@ async fn dns_list_empty_renders() {
     let resp = client.get("/dns").await.unwrap();
     assert_eq!(resp.status().as_u16(), 200);
     let body = resp.text().await.unwrap();
-    assert!(body.contains("DNS Providers"), "list page missing heading");
+    assert!(body.contains("DNS providers"), "list page missing heading");
     // Empty-state copy must be present
     assert!(
         body.contains("No DNS providers configured"),
@@ -434,7 +434,7 @@ async fn dns_edit_page_prefilled() {
     let resp = client.get("/dns/edit-me/edit").await.unwrap();
     assert_eq!(resp.status().as_u16(), 200);
     let body = resp.text().await.unwrap();
-    assert!(body.contains("Edit DNS Provider"));
+    assert!(body.contains("Edit DNS provider"));
     // Name is shown readonly
     let doc = Html::parse_document(&body);
     let sel = Selector::parse(r#"input[name="name"]"#).unwrap();

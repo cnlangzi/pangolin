@@ -106,11 +106,11 @@ esac
 case "$package" in
     pangolin-ngx)
         config_name=ngx
-        description="Pangolin gateway — reverse proxy with crawler logging, rate limiting and referral attribution"
+        description="Pangolin gateway: a self-hosted reverse proxy with verified bot logs and per-site rate limiting"
         ;;
     pangolin-tun)
         config_name=tun
-        description="Pangolin tunnel node — connects customer traffic to a Pangolin gateway"
+        description="Pangolin tunnel client: connects private backends to a Pangolin gateway"
         ;;
 esac
 

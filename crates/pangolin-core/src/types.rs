@@ -884,19 +884,16 @@ pub struct SystemConfig {
     /// from the incoming request, so a client can never
     /// impersonate them.
     pub pgl_headers_enabled: bool,
-    /// First-level header carrying the visitor's IP. Used in
-    /// `custom_lb` mode only; every provider of the registry names
-    /// its own header and `direct` mode uses the TCP peer.
+    /// Request header carrying the client IP in `custom_lb` mode.
+    /// Other providers specify their own headers; `direct` uses the peer IP.
     pub client_ip_header: Option<String>,
-    /// First-level header carrying the visitor's country code.
+    /// Request header carrying the client's country code.
     /// Used in `custom_lb` mode only.
     pub client_country_header: Option<String>,
-    /// First-level header carrying the visitor's region code.
+    /// Request header carrying the client's region code.
     /// Used in `custom_lb` mode only.
     pub client_region_header: Option<String>,
-    /// The global default of the origin guard: whether a site that
-    /// does not override it refuses requests whose TCP peer is
-    /// outside its allowlist.
+    /// Default origin protection setting for sites without an explicit override.
     pub origin_guard_enabled: bool,
     /// The node's own version of this row (issue #273).
     ///

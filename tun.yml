@@ -1,11 +1,8 @@
-# pangolin-tun config (auto-loaded because the binary's --config
-# default is `tun.yml`).
+# Pangolin tunnel client configuration. The client reads `tun.yml`
+# by default; use `--config` to load a different file.
 #
-# The top level of this file is the list of `gateways` the tun
-# connects to — one entry per gateway, each with its own connection
-# target, auth token, node name and transport. The tun opens one
-# tunnel session per entry: a session that drops reconnects on its
-# own, and the other entries do not notice.
+# Add one `gateways` entry per gateway, with its address, token, node
+# name, and transport. Sessions reconnect independently.
 #
 # Every field is the equivalent of the previous CLI flags:
 #   --server <ADDR>  →  gateways[].server
@@ -25,10 +22,9 @@
 # permissions (0600) on this file are the canonical protection for
 # the token.
 #
-# The flat format's TUN_SERVER / TUN_TOKEN / TUN_NAME / TUN_TRANSPORT
-# address nothing any more — the gateway list replaced them. The
-# loader drops an unknown key without a word, so the tun says so in
-# its log when it finds one of them set.
+# The client logs a warning if it finds the retired environment
+# variables TUN_SERVER, TUN_TOKEN, TUN_NAME, or TUN_TRANSPORT.
+# Use TUN_GATEWAYS instead.
 #
 # The full field reference is
 # https://github.com/kynocdn/pangolin/blob/main/docs/configuration.md

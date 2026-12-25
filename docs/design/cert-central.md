@@ -1,24 +1,19 @@
-# The central certificate store (issue #371)
+# Central certificate store (issue #371)
 
-A gateway today issues its certificates **alone**: every node runs its
-own ACME client, signs with its own DNS credentials, renews on its own
-schedule, and the material never leaves the machine.
+In standalone mode, each gateway runs its own ACME client, uses local
+DNS credentials, and renews independently. Certificate material stays
+on that gateway.
 
-That is fine for one node. It is not fine for a **fleet**: when N
-nodes serve the same name, they all notice the same renewal window and
-all sign a certificate for the same set of names. Let's Encrypt allows
-five duplicate certificates per week — the sixth is refused. The
-sixth node's certificate simply does not happen, and the operator is
-left with a fleet that half of it cannot serve.
+Independent issuance can hit Let's Encrypt's weekly limit of five
+certificates for the same set of names when multiple gateways renew at
+the same time. Gateways beyond that limit cannot obtain a certificate.
 
-This document describes the **cluster mode**: the node keeps its own
-ACME engine and its own DNS credentials, but the **decision** to issue
-is made once, by the dashboard, and the result is **shared** with
-every node that serves the name.
+In **cluster mode**, each gateway retains its ACME client and DNS
+credentials. The dashboard coordinates issuance and distributes the
+result to each gateway that serves the name.
 
-The protocol the dashboard implements is in
-[`../apis/dash.md`](../apis/dash.md) — this document is about the
-node's side of it.
+This document describes gateway behavior. The [management API
+specification](../apis/dash.md) defines the dashboard protocol.
 
 ## The two modes
 

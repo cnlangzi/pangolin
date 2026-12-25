@@ -334,13 +334,13 @@ async fn the_over_limit_table_shows_the_bot_name_and_the_lookup_hooks() {
     // client IP (R3), and the User-Agent column right after that
     // (issue #149, R7).
     assert_eq!(
-        table_headers(&html, "Top over-limit clients"),
+        table_headers(&html, Lang::En.t("ratelimit.top_over_title").as_ref()),
         vec![
             "Site",
             "Client IP",
             "User-Agent",
             "Bot",
-            "Bad Bots",
+            "Bad bots",
             "Country",
             "Region",
             "Status",
@@ -442,7 +442,7 @@ async fn the_dashboard_blocked_table_shows_the_bot_column() {
             "Client IP",
             "User-Agent",
             "Bot",
-            "Bad Bots",
+            "Bad bots",
             "Site",
             "403",
             "429",
@@ -806,7 +806,7 @@ async fn page_renders_the_kpis_and_the_rules() {
         .expect("body")
         .to_bytes();
     let html = String::from_utf8_lossy(&bytes).into_owned();
-    assert!(html.contains("Rate Limit"), "{html}");
+    assert!(html.contains("Rate limiting"), "{html}");
     assert!(html.contains("/api/ratelimit/kpis"), "{html}");
     assert!(html.contains("/api/ratelimit/rules"), "{html}");
     assert!(html.contains("Add an IP rule"), "{html}");

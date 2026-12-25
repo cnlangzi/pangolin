@@ -2,22 +2,31 @@
 
 [中文](./packaging.md)
 
-The recommended way to install Pangolin on Linux: the project runs its own apt / yum repository, the packages in it are signed, and `apt upgrade` / `dnf upgrade` follows the version.
+On Linux, install the gateway from Pangolin's signed `apt` or `dnf`
+repository. Add the repository for your distribution first, then use your
+package manager to install and upgrade Pangolin.
 
 ```bash
 sudo apt install pangolin-ngx     # Debian / Ubuntu
 sudo dnf install pangolin-ngx     # RHEL / Rocky / Alma
 ```
 
-Two other paths exist if a package manager is not what you want: the [one-line installer](./getting-started.en-US.md#one-line-installer) (`curl … | sudo sh`, the only path on macOS) and the [manual archive install](./getting-started.en-US.md#manual-install). All three produce the same gateway; the difference is who manages the upgrades.
+On Linux and macOS, you can also use the [one-line installer](./getting-started.en-US.md#one-line-installation)
+(`curl … | sudo sh`) or [install a release archive manually](./getting-started.en-US.md#install-by-hand).
+With either option, you manage upgrades yourself.
 
-There is also the [container image](./getting-started.en-US.md#install-with-a-container-image) — another distribution shape, running the very binary and configuration this package installs: `ghcr.io/kynocdn/pangolin-ngx` (the gateway) and `ghcr.io/kynocdn/pangolin-tun` (the tunnel node), `docker pull ghcr.io/kynocdn/pangolin-ngx:v0.3.0`.
+The [container images](./getting-started.en-US.md#install-with-a-container-image)
+use the packaged binaries and configuration: `ghcr.io/kynocdn/pangolin-ngx`
+for the gateway and `ghcr.io/kynocdn/pangolin-tun` for the tunnel client. For
+example, `docker pull ghcr.io/kynocdn/pangolin-ngx:v0.3.0`.
 
 ## Before you install
 
 ### Supported distributions
 
-The package declares a **measured** glibc floor — not a hardcoded constant: the build reads the highest `GLIBC_x.y` symbol version out of the binary it is about to package. It is currently **2.34**.
+The build derives the package's minimum glibc version from the highest
+`GLIBC_x.y` symbol version the binary requires. The current minimum is
+**2.34**.
 
 | Distribution | glibc | Supported |
 | --- | --- | --- |
@@ -27,7 +36,8 @@ The package declares a **measured** glibc floor — not a hardcoded constant: th
 | Debian 11 | 2.31 | no |
 | RHEL 8 / CentOS 7 | 2.28 / 2.17 | no |
 
-On a machine with an older glibc, `apt` / `dnf` refuse the installation and say which version is missing — they never install a binary that cannot start.
+If the system's glibc is too old, `apt` or `dnf` reports an unsatisfied
+dependency.
 
 ### Architectures
 
@@ -37,7 +47,8 @@ On a machine with an older glibc, `apt` / `dnf` refuse the installation and say 
 
 ### 1. Install the public key
 
-The repository metadata is signed, so apt has to know which public key to verify it with.
+Install the project's public key so `apt` can verify the repository metadata.
+Compare it with the [published fingerprint](#the-public-keys-fingerprint).
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
@@ -59,19 +70,25 @@ sudo apt update
 sudo apt install pangolin-ngx
 ```
 
-The service is **not started** by the installation — it is enabled for the next boot. Change the configuration first, then start it:
+The package enables the gateway to start at boot but does not start it
+immediately. Edit `/etc/pangolin/ngx.yml` before starting it: set a new admin
+password, restrict the admin listener, and set a contact address for ACME.
+See the [production checklist](./getting-started.en-US.md#before-you-go-to-production).
 
 ```bash
 sudo systemctl start pangolin-ngx
 ```
 
-The tunnel node is a separate package:
+Install the tunnel client separately on the host that can reach the private
+backend:
 
 ```bash
 sudo apt install pangolin-tun
 ```
 
-`pangolin-tun` is not even enabled: it needs a `(name, token)` row in the gateway's admin UI first, or the handshake is rejected and the service restart-loops.
+The package leaves `pangolin-tun` disabled. Register a tunnel node in the
+gateway's admin UI and put the matching `(name, token)` credentials in
+`/etc/pangolin/tun.yml` before starting the service.
 
 ## RHEL / Rocky / Alma
 
@@ -89,18 +106,26 @@ gpgkey=https://kynocdn.github.io/pangolin/pangolin-archive-keyring.asc
 EOF
 ```
 
-`gpgcheck=1` verifies the package signatures, `repo_gpgcheck=1` verifies the repository metadata — both are on.
+`gpgcheck=1` verifies package signatures. `repo_gpgcheck=1` verifies
+repository metadata.
 
 ### 2. Install
 
 ```bash
 sudo dnf install pangolin-ngx
+```
+
+Edit `/etc/pangolin/ngx.yml` before starting the gateway. See the
+[production checklist](./getting-started.en-US.md#before-you-go-to-production).
+
+```bash
 sudo systemctl start pangolin-ngx
 ```
 
 ## The public key's fingerprint
 
-Check the repository's public key offline, so you know it is the real one:
+To check the downloaded repository key, compare its fingerprint with the
+value below:
 
 ```bash
 gpg --show-keys --with-fingerprint /etc/apt/keyrings/pangolin-archive-keyring.gpg
@@ -114,7 +139,10 @@ uid                      Pangolin Archive Key <noreply@github.com>
 
 **Fingerprint: `8F203336C20190AAB01D4C362181D83D66108B18`**
 
-This key signs nothing but the apt / rpm repository metadata. It does not sign the release archives, and it is unrelated to any personal key. How it is rotated is described in the [release procedure](./release.md#packages-and-the-repository).
+The archive key signs `apt` and RPM repository metadata and the RPM packages
+in the repository. It does not sign the release archives and is separate from
+personal keys. See the [release procedure](./release.md#packages-and-the-repository)
+for key rotation.
 
 ## What is in the packages
 
@@ -123,42 +151,48 @@ This key signs nothing but the apt / rpm repository metadata. It does not sign t
 | Package | What it installs |
 | --- | --- |
 | `pangolin-ngx` | The gateway: `/usr/bin/pangolin-ngx`, the systemd unit, `/etc/pangolin/ngx.yml` |
-| `pangolin-tun` | The tunnel node: `/usr/bin/pangolin-tun`, the systemd unit, `/etc/pangolin/tun.yml` |
+| `pangolin-tun` | The tunnel client: `/usr/bin/pangolin-tun`, the systemd unit, `/etc/pangolin/tun.yml` |
 
 The gateway's runtime directories:
 
 | Path | Mode / owner | What lands there |
 | --- | --- | --- |
 | `/var/lib/pangolin/` | 0750 pangolin:pangolin | `pangolin.db` (SQLite), `certs/` (the ACME certificates) |
-| `/var/log/pangolin/bots/` | 0750 pangolin:pangolin | the crawler log JSONL |
+| `/var/log/pangolin/bots/` | 0750 pangolin:pangolin | the bot log JSONL |
 | `/var/log/pangolin/referers/` | 0750 pangolin:pangolin | the referral log JSONL |
 | `/var/log/pangolin/access/` | 0750 pangolin:pangolin | the access log JSONL |
 | `/var/cache/pangolin/bots/` | 0750 pangolin:pangolin | the knownbots address-list cache |
 | `/var/cache/pangolin/cache/` | 0750 pangolin:pangolin | the edge cache's disk tier (the static-asset cache — see [design/cache.md](design/cache.md)) |
 | `/etc/tmpfiles.d/pangolin.conf` | 0644 root:root | a 30-day retention window for the old JSONL |
 
-The tunnel node's runtime directory is `/var/lib/pangolin-tun/` (the TOFU pin file and the QUIC-failure record). It writes no logs to disk — its log lines go to stderr and from there into the journal — so it has no tmpfiles rule.
+The tunnel client stores its trust-on-first-use pin and QUIC failure record
+under `/var/lib/pangolin-tun/`. It writes logs to stderr, which systemd
+captures in the journal. It does not write separate log files.
 
-**The runtime state is never in the package.** A package holds the binary, the unit, the configuration template and empty directory skeletons — the database, the certificates and the logs are written by the running service. A package that owned them would overwrite them on every upgrade.
+The packages do not ship runtime state. The running service creates the
+database, certificates, and logs in the directories the package provides.
 
-The two packages own disjoint path sets: a source host installs `pangolin-tun` alone, and never has to fight its own nginx for 80/443.
+Install only `pangolin-tun` on a private backend host that needs a tunnel.
+The client uses an outbound connection and does not bind ports 80 or 443.
+On the gateway, HTTP uses TCP 80, HTTPS uses TCP 443, and HTTP/3 for directly
+served sites uses UDP 443. The tunnel listener uses UDP 9001 for QUIC and
+TCP 9001 for WebSocket/TCP fallback by default. See the
+[production checklist](./getting-started.en-US.md#before-you-go-to-production)
+for when to expose those ports.
 
 ### The configuration files are conffiles
 
-`/etc/pangolin/ngx.yml` and `/etc/pangolin/tun.yml` are conffiles of type `config|noreplace`:
+The packages mark `/etc/pangolin/ngx.yml` and `/etc/pangolin/tun.yml` as
+configuration files (`config|noreplace` in the package definition). Keep your
+local copy when the package manager offers a replacement, and review any new
+template separately.
 
-- your edits survive an upgrade **unchanged**;
-- the upgrade asks no questions (`noreplace`);
-- delete the file and the next upgrade reinstalls the template.
-
-> **The tunnel node's configuration format changed once.** `tun.yml`
+> **Upgrading from the old tunnel client configuration.** `tun.yml`
 > used to be flat (`server:` / `token:` / `name:`) and is now a
-> `gateways:` list — one entry per gateway. A conffile survives an
-> upgrade **unchanged**, so an upgraded host still carries the old
-> flat file, and the new binary cannot read it (`missing field
-> gateways`). The postinstall script recognises the format, **stops**
-> the tunnel node (rather than restarting it into a restart loop) and
-> prints the three lines to move. Start it again with
+> `gateways:` list, one entry per gateway. The current binary can't read a
+> retained flat file (`missing field gateways`). On upgrade, the postinstall
+> script detects this format, stops the tunnel client, and prints the keys
+> to move. Start it again with
 > `systemctl start pangolin-tun` once the file is migrated; the
 > migration is described in
 > [`configuration.md`](./configuration.md#migrating-from-the-flat-format).
@@ -172,9 +206,11 @@ The package version comes from the release tag: the leading `v` is dropped and t
 | `v0.3.0` | `0.3.0-1` | `0.3.0-1` (Version 0.3.0 / Release 1) |
 | `v1.2.3-rc1` | `1.2.3~rc1-1` | `1.2.3~rc1-1` |
 
-A pre-release tag uses `~`: in Debian's version order `~` sorts *before* a release, so `1.2.3~rc1-1 < 1.2.3-1` — which is what makes `apt upgrade` move a machine onto the pre-release at all.
+A prerelease uses `~` so it sorts before the corresponding final release:
+`1.2.3~rc1-1 < 1.2.3-1`.
 
-The binary's own `--version` output comes from a different source — the `v0.3.0` shape, read out of the workspace version compiled into the binary. The two agree, but they are not the same string.
+The binary's `--version` reports the compiled workspace version, in the
+form `v0.3.0`. It does not include the package revision.
 
 ## Upgrading
 
@@ -195,7 +231,10 @@ sudo apt update && sudo apt upgrade        # Debian / Ubuntu
 sudo dnf upgrade                           # RHEL / Rocky / Alma
 ```
 
-An upgrade replaces the binary and the unit and leaves the configuration alone. A service that is **already running** is restarted (`systemctl try-restart`) — one that is not running is not started, so an upgrade never grabs 80/443 behind your back. To restart it yourself, at a time of your choosing:
+An upgrade replaces the binary and the systemd unit. It normally restarts
+running services with `systemctl try-restart` and does not start stopped
+services. A running tunnel client with the old flat configuration is
+stopped for migration. To restart the gateway yourself:
 
 ```bash
 sudo systemctl restart pangolin-ngx
@@ -216,7 +255,8 @@ The uninstall stops the service and takes the unit out of the boot sequence, but
 sudo rm -rf /var/lib/pangolin
 ```
 
-The configuration file (`/etc/pangolin/ngx.yml`, with the admin password and the ACME account in it) survives a plain uninstall too — that is what a conffile does: your edits have to survive a reinstall. Only `purge` removes it:
+On Debian and Ubuntu, `apt remove` keeps `/etc/pangolin/ngx.yml`. To remove
+that configuration too, use `purge`:
 
 ```bash
 sudo apt purge pangolin-ngx      # Debian / Ubuntu
@@ -224,9 +264,12 @@ sudo apt purge pangolin-ngx      # Debian / Ubuntu
 
 ## Migrating from `/usr/local/pangolin`
 
-An older installation — an archive or the [one-line installer](./getting-started.en-US.md#one-line-installer) — keeps its data in `/usr/local/pangolin/`. The packages use a different layout (`/usr/bin`, `/etc/pangolin`, `/var/lib`), and **not one path is shared** between the two.
+If you installed an archive or used the [one-line installer](./getting-started.en-US.md#one-line-installation),
+your data may be in `/usr/local/pangolin/`. The packages use `/usr/bin`,
+`/etc/pangolin`, and `/var/lib` instead.
 
-The `postinstall` notices an older installation and prints a warning, but it does **not** move the data, does **not** delete the old directory and does **not** fail the installation — moving runtime state around is an irreversible, destructive action and has to be the operator's decision.
+The postinstall script warns when it finds an older installation. It does not
+migrate or delete data, and it does not stop the installation.
 
 By hand:
 
@@ -277,11 +320,14 @@ curl -fsSL https://kynocdn.github.io/pangolin/pangolin-archive-keyring.gpg \
 sudo apt update
 ```
 
-A fingerprint that does not match means the repository rotated its key — see [the fingerprint](#the-public-keys-fingerprint).
+If the fingerprint does not match, verify whether the project rotated its
+key before trusting the downloaded key. See [the fingerprint](#the-public-keys-fingerprint).
 
 ### `apt update` says `Release file expired`
 
-The repository sets no `Valid-Until`: it is refreshed when a release happens, not on a timer. Seeing this means the local `Release` is stale — `sudo apt update` fetches it again.
+The Pangolin repository does not publish `Valid-Until`. Check which source
+the error names, then retry `sudo apt update` after correcting the source if
+needed. See [Upgrading](#upgrading) for the current Pangolin source URL.
 
 ### `apt install` says `libc6 (>= 2.34) ... but your version of libc6 is older`
 
@@ -289,7 +335,8 @@ The machine's glibc is below the measured floor. See the [supported distribution
 
 ### `dnf install` says `package ... requires glibc >= 2.34`
 
-Same thing.
+The system's glibc is below the package minimum. See
+[supported distributions](#supported-distributions).
 
 ### The service does not come up after the installation
 
@@ -298,11 +345,14 @@ sudo systemctl status pangolin-ngx
 sudo journalctl -u pangolin-ngx -n 50
 ```
 
-The three usual causes:
+If the journal reports an address already in use, another service may be
+listening on 80 or 443. `sudo ss -tlnp | grep ':80'` shows which process is
+listening on port 80.
 
-1. **80 / 443 are taken** — the package never starts the service, so the conflict only shows up when you `start` it yourself. `sudo ss -tlnp | grep ':80'` shows who has it.
-2. **`admin.password` is still the default** — the gateway does not warn about it, but an admin UI on `0.0.0.0:9081` is a real exposure. Change `/etc/pangolin/ngx.yml`.
-3. **`acme.email` is empty** — it is the address the ACME account is registered with; put a real mailbox in.
+Before serving traffic, also change the default `admin.password`, restrict
+`admin.addr` from `0.0.0.0:9081`, and set `acme.email` to an address that can
+receive mail in `/etc/pangolin/ngx.yml`. These are production configuration
+steps, not explanations for a port conflict.
 
 ### The tunnel node restarts in a loop
 
@@ -310,11 +360,17 @@ The three usual causes:
 sudo journalctl -u pangolin-tun -n 50
 ```
 
-The handshake was rejected by the gateway: the matching `(name, token)` row does not exist in the admin UI yet. Create it, then `systemctl start pangolin-tun`.
+If the gateway rejects the handshake, check that its admin UI has a tunnel
+node with the same `(name, token)` as the client configuration. After
+correcting the credentials, run `systemctl start pangolin-tun`.
 
 ### `sudo apt install pangolin-ngx` says `trying to overwrite ... which is also in package`
 
-There is an old manual installation on the machine (`/usr/local/pangolin`). dpkg does not manage that, and it will not touch it — deal with the old one first, following [the migration steps](#migrating-from-usrlocalpangolin), and install the package after.
+The message identifies another package that owns the file. Check the
+reported package and path before retrying. An unmanaged install in
+`/usr/local/pangolin` does not itself cause a package ownership conflict; use
+the [migration steps](#migrating-from-usrlocalpangolin) if you also have that
+installation.
 
 ### Checking which version is installed
 

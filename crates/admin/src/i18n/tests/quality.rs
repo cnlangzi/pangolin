@@ -108,10 +108,6 @@ const IDENTICAL_OK: &[(&str, &str)] = &[
     ),
     // The Cloudflare permission path — an API path, not prose.
     ("dns.form.permission_2", "the API path of the permission"),
-    // The project's own tagline: the English catalog already carries
-    // it, so translating it again would only invent a second spelling
-    // of the same slogan.
-    ("login.tagline", "the project tagline, already in Chinese"),
     // The rule kind is an enumeration value that lands in the database
     // and in the rule matcher; the Chinese explanation lives in the
     // long form next to it.
@@ -670,6 +666,16 @@ fn template_residue() -> Vec<(String, usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn english_catalog_does_not_ship_chinese_copy() {
+        let mut keys: Vec<_> = catalog_for(Lang::En)
+            .iter()
+            .filter_map(|(key, value)| has_cjk(value).then_some(key))
+            .collect();
+        keys.sort_unstable();
+        assert!(keys.is_empty(), "English catalog has CJK text: {keys:?}");
+    }
 
     /// A readable list of the offending keys and their Chinese text.
     fn offenders(keys: &[&str]) -> String {

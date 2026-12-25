@@ -1,16 +1,13 @@
-# Pangolin Integration Tests — E2E HTTP Proxy Extension
+# Pangolin end-to-end HTTP proxy test plan
 
-> These tests require a running ngx proxy process + mock HTTP/S backend.
+> These tests use an `ngx` proxy and a mock HTTP or HTTPS backend.
 > Run with: `cargo test --features integration -p pangolin-integration-tests e2e`
 
-> **2026-06-07 update**: A new `tests/src/real_e2e.rs` module adds 4
-> tests that spawn **real `pangolin-ngx` and `pangolin-tun`
-> subprocesses** via the `tests/src/harness.rs` wrapper. This
-> complements (does not replace) the in-process tests below. The
-> in-process approach is retained for the 65+ lib-level tests because
-> it is fast and pinpoints failures; the real-binary approach is
-> reserved for tests that require the actual binary CLI surface and
-> end-to-end signal/port/TLS/WS behavior. See
+> **2026-06-07 update:** `tests/src/real_e2e.rs` adds four tests that
+> launch `pangolin-ngx` and `pangolin-tun` as subprocesses through
+> `tests/src/harness.rs`. The 65+ library-level tests continue to run
+> in-process for faster feedback and easier failure diagnosis. The
+> subprocess tests cover CLI, signal, port, TLS, and WebSocket behavior. See
 > `tests/CHECKLIST.md` "Phase C" for details.
 
 ---
@@ -20,12 +17,12 @@
 ### Test Setup
 
 Each E2E test:
-1. Creates a temporary SQLite DB
-2. Populates site + domain via DB (mimicking admin API)
-3. Starts a mock HTTP backend server on a random port
-4. Starts a minimal pingora proxy process (background task)
-5. Makes HTTP request through proxy → verifies response
-6. Cleans up on drop
+1. Creates a temporary SQLite database.
+2. Inserts the site and domain into the database, as the admin API would.
+3. Starts a mock HTTP backend server on a random port.
+4. Starts a minimal Pingora proxy in a background task.
+5. Sends an HTTP request through the proxy and verifies the response.
+6. Cleans up when the test fixtures are dropped.
 
 ### Mock Backend
 

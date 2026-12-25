@@ -1,9 +1,9 @@
-# Tun Log — What the Tunnels Carried
+# Tunnel logs
 
-Live, in-process, admin-only log of the tunnel side of the gateway: the
-requests that went through a tun, the tunnel-layer failures with their
-machine-readable classification, and the tunnel nodes coming and going
-(issue #293).
+The gateway keeps an in-memory log of tunneled requests, tunnel-layer
+failures, and tunnel node connection events (issue #293). The admin UI
+streams the log live, and the management API exposes the entries to
+the dashboard.
 
 For the corresponding config keys, see
 [`configuration.md`](../configuration.md#log).
@@ -12,9 +12,9 @@ For the corresponding config keys, see
 
 | Goal | Notes |
 | ---- | ----- |
-| Operator can answer "why is the site behind a tun answering 502?" without grepping the process log | The failure and its reason have to be in the browser, next to the request that failed |
-| The reason is machine-readable | `error_kind` is a closed set, so the dashboard can aggregate and the page can colour by it |
-| No disk I/O | Same bargain as the access log: the log is volatile, a restart clears it |
+| Diagnose a `502` from a tunneled backend without searching the process log | The admin UI shows the reason next to the failed request |
+| Report failures in a machine-readable format | `error_kind` is a fixed set of values for grouping and display |
+| Avoid disk I/O | Entries are stored in memory and cleared on restart |
 | Bounded memory | Two configurable caps — ring buffer (per-entry cost) and broadcast channel (per-subscriber cost) |
 | The forwarding path is unaffected | A failure to record a row never fails a request |
 
@@ -32,8 +32,8 @@ For the corresponding config keys, see
   policy.
 - **Filtering by tun name.** Neither the page nor the API takes a
   `?tun=` parameter.
-- **The `pangolin-tun` process's own log.** This is the gateway's view
-  of the tunnel, not the tunnel's view of itself.
+- **Tunnel client process logs.** This log records what the gateway observes,
+  not what the `pangolin-tun` process writes.
 
 ## Architecture
 

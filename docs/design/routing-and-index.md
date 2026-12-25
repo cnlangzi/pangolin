@@ -1,7 +1,7 @@
 # Routing and the In-Memory Index
 
-How the gateway turns a `Host` header into a backend, and how the
-data it needs to do that is kept in memory.
+The gateway uses the request's `Host` header to select a backend from
+an in-memory routing index.
 
 > **Status:** implemented.
 > **Code:** `crates/pangolin-core/src/index.rs` (the indexes and the
@@ -9,11 +9,9 @@ data it needs to do that is kept in memory.
 > normalization), `crates/pangolin-core/src/app.rs` (the build and the
 > reload), `crates/ngx/src/tunnel.rs` (the tunnel handshake).
 
-This document is the implementation detail behind the routing table the
-[README](../README.md) describes from the operator's side. It exists
-because three decisions in it are not obvious from the outside and are
-expensive to rediscover: the wildcard resolution rule, what exactly is
-kept in memory, and when that memory is rebuilt.
+This document covers wildcard matching, the data each routing revision
+contains, and when the gateway rebuilds the index. The [README](../README.md)
+describes routing from an operator's perspective.
 
 ## The shape of a request
 
@@ -40,9 +38,8 @@ client ──▶ Host: app.example.com
     direct      tunnel
 ```
 
-Everything on this path is a hash-map lookup. **The request path never
-reads SQLite.** The configuration is loaded once at startup and swapped
-atomically when an admin change happens.
+**The request path never reads SQLite.** The gateway builds the routing
+index at startup and atomically replaces it when configuration changes.
 
 ## Wildcard-domain resolution
 
@@ -162,7 +159,7 @@ The other request-path snapshots are published the same way: the
 | `tun` | `HashMap<String, Vec<Arc<Domain>>>` | tunnel node name → the domains that route through it |
 | `limits` | `HashMap<String, Arc<SiteLimitConfig>>` | site name → the effective rate-limit policy and IP rules |
 | `providers` | `HashMap<String, Arc<SiteProviderConfig>>` | site name → the effective provider configuration and allow ranges |
-| `provider_headers` | `HashMap<String, Arc<[String]>>` | site name → the first-level header names its provider consults |
+| `provider_headers` | `HashMap<String, Arc<[String]>>` | site name → the header names used by its provider |
 | `backends` | `HashMap<String, Arc<SiteBackend>>` | site name → the parsed backend (target, tunnel, label, authority) |
 | `tunnel_domains` | `Arc<HashSet<String>>` | the domains of `domain` whose owning site is tunnel-backed |
 | `tunnel_hosts` | `Arc<HashMap<String, String>>` | each tunnel-backed domain → the tunnel node that serves it |
@@ -337,7 +334,7 @@ revision **by construction**, and no amount of re-reading can pull
 them apart.
 
 The same holds for the provider configuration: the site's effective
-provider and the first-level header **names** it consults are read
+provider and the header **names** it uses are read
 from the revision the request started with, and the names are
 precomputed into the revision (`Indexes::provider_headers`) so the
 request path never builds them.

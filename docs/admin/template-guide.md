@@ -214,7 +214,7 @@ from the template:
 ```html
 <a href="/sites">{{ lang.t("nav.sites") }}</a>
 <button hx-confirm="{{ lang.tf("sites.delete.confirm", [("name", site.name.as_str())]) }}">
-  Delete
+  {{ lang.t("common.delete") }}
 </button>
 ```
 

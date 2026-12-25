@@ -1,28 +1,21 @@
-# 🦔 Pangolin — 面向 SEO 的自托管反向代理网关
+# Pangolin：带爬虫日志的自托管反向代理
 
-[English](./README.md)
+[English](./README.md) · [GitHub：kynocdn/pangolin](https://github.com/kynocdn/pangolin)
 
-Pangolin 是一个面向 SEO 的自托管反向代理网关 —— 一个跑在你自己机器上的反向代理：终结 HTTP/HTTPS，按域名把请求分发到各个站点。在 TCP 上它跑 HTTP/1.1 与 HTTP/2，公网边缘还额外提供 HTTP/3（走 UDP，和 HTTPS 监听器共用同一个端口号；浏览器要靠 `tls.alt_svc_port` 才会发现这个端点 —— 默认不填就不发 `Alt-Svc`；挂在 CDN 后面的站点由 CDN 终结 HTTP/3，网关这一侧只走 TCP）。站点不必和网关在同一台机器上：后端可以经隧道节点转发到别的网络。它也可以自己顶在 CDN 前面，当一层 CDN 用。
+Pangolin 是开源的自托管反向代理。一台网关可以按域名将请求转发到不同后端，自动申请 TLS 证书，并通过浏览器管理多个站点。网关既能直接对公网提供服务，也能部署在 Cloudflare、其他 CDN 或负载均衡器之后。
 
-两种摆法都支持：不挂 CDN 时，网关自己顶在最前面，做**一级网关**；挂在 Cloudflare 等 CDN 后面，做**二级网关** —— 分工明确，CDN 扛 DDoS，网关挡 CC。转发之前，网关先回答三个只有运营者才关心的问题：来访的是不是真正的搜索引擎爬虫？这个来源 IP 是不是已经把本站打满了？这次访问是从哪个外部网站过来的？默认配置下，所有判断、限速和记录都发生在这台机器上，**数据不出你的基础设施** —— 唯一的例外是可选的中央面板：接上它，配置与证书状态会同步到面板，节点依然是主动外连、不开管理端口。
+做技术 SEO 或排查抓取问题时，可以在网关查看经过验证的 Googlebot、Baiduspider 等爬虫请求，了解它们访问了哪些 URL、收到了什么状态码。Pangolin 支持按站点、按客户端 IP 限速，默认不对已验证的爬虫限速。
 
-## 你是不是也遇到过这些问题？
+## 适用场景
 
-- **「Googlebot 和百度蜘蛛昨晚来过没有？抓了哪几页、各拿到什么状态码？」** Google Search Console 和百度站长平台的数据要滞后一两天，还各只看得到自家引擎；Cloudflare 不给逐请求的爬虫明细。想拿到今天的爬虫日志，要么手工 `grep` 自己的 access.log，要么花钱买工具做事后解析。
-- **「我想开限速防 CC，又怕误伤真蜘蛛、把收录掉光。」** WAF 或 JS 挑战误拦 Baiduspider 导致收录暴跌，是站长圈众所周知的事故：防护越狠，收录掉得越快。挂在 CDN 后面更尴尬 —— 所有请求都来自 CDN 节点，按对端 IP 限速等于把 Cloudflare 封掉。
-- **「一台服务器跑好几个站，CDN 又只能把域名指到一个 IP，多站点怎么搞？」** 剩下的域名分发和证书，只能靠自己维护一堆 nginx server 块。
-- **「源站 IP 一旦泄露，谁都能绕过 CDN 直接打源站。」** 机房和扫描器天天在收集源站地址；一旦泄露，CDN 那层防护就形同虚设。
+- **为多个域名提供 HTTPS。** 支持精确或通配域名，后端可以是 HTTP、HTTPS 服务或本机静态文件。见[生产网关配置示例](./docs/configuration.md#b-single-host-production-https--acme-http-01)。
+- **分析搜索引擎抓取日志。** 实时查看到达网关的爬虫请求，按 URL 和状态码排查，也可查询历史 JSONL 日志。它能补充 [Google Search Console 的抓取统计](https://support.google.com/webmasters/answer/9679690?hl=zh-Hans)，不提供收录或排名数据。
+- **在 CDN 后按客户端 IP 限速。** 配好服务商及其可信请求头后，按原始客户端 IP 计数，而不是按 CDN 节点地址计数。请求数和不同 URL 数可分别设置上限，静态资源不计入这两项限制。见[限速规则](./docs/design/rate-limit.md)。
+- **限制对 CDN 后方网关的直连访问。** 源站防护用连接对端 IP 匹配 CDN 公布及手工配置的网段；允许名单为空时放行。见[服务商与源站防护](./docs/design/provider.md)。
+- **通过自建隧道访问内网后端。** 在后端所在网络运行 `pangolin-tun`，由客户端主动连接网关；优先使用 QUIC，必要时回退到未加密的 WebSocket over TCP。见[隧道配置与传输选项](./docs/design/tunnel.md)。
+- **在服务端查看流量和引荐来源。** 提供实时访问日志、请求速率、延迟分位数和基于 HTTP `Referer` 头的引荐记录，无需在网页中加入统计脚本。网关也支持缓存静态资源。见[功能详解](./docs/features.md)。
 
-## 这是什么
-
-Pangolin 是一个反向代理网关：终结 HTTP/HTTPS，按域名把请求分发到各个站点。两种摆法共用同一套爬虫识别、限速和记录。
-
-```
-一级网关：访客 → Pangolin（防 CC） → 站点 A / 站点 B / 站点 C
-二级网关：访客 → Cloudflare / 任意 CDN（防 DDoS） → Pangolin（防 CC） → 站点 A / 站点 B / 站点 C
-```
-
-它不是一个只会转发的代理：转发之前，先认出爬虫、算好限速、记下引荐来源。它有四条记录通道，各回答一个不同的问题，所以分开存、分开看：
+## 日志
 
 | 通道 | 回答什么问题 | 落在哪里 | 管理界面 |
 | --- | --- | --- | --- |
@@ -52,25 +45,23 @@ Pangolin 是一个反向代理网关：终结 HTTP/HTTPS，按域名把请求分
 
 ## 网关替你做的事
 
-下面十件事，是普通反向代理不做、而运营者确实需要的。每条写清楚**它做什么**、**在管理界面的哪一页看**、**细节在哪个设计文档里**。
+以下列出各项功能在管理界面中的位置及对应文档。
 
 ### 一、认人（来访的是谁）
 
 #### 1. 爬虫双重验证与按站点豁免
 
-User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配），**且**客户端 IP 属于该爬虫的地址空间（厂商公布的网段，或者反向 DNS 解析出的域名在该爬虫的域名清单里），两条同时成立才算已验证；只满足 UA 一条的是伪造，按普通访客处理 —— 照样计限速、照样进访问日志。已验证的爬虫默认不计入站点限速，站点编辑页的「限速里要计入的爬虫」清单可以点名把某个 registry id 重新纳入。
+验证爬虫需要同时满足两项条件：`User-Agent` 中的标记匹配（区分大小写、检查词边界），且客户端 IP 通过该爬虫对应的网段或反向 DNS 校验。仅匹配 `User-Agent` 的请求无法确认身份，按普通请求处理。已验证的爬虫默认不计入站点限速，可在站点编辑页单独将指定爬虫纳入限速。
 
 - 管理界面：站点编辑页的爬虫清单；`/logs/bots` 的验证状态面板
 - 设计文档：[docs/design/knownbots.md](./docs/design/knownbots.md)
 
 #### 2. 爬虫日志
 
-只收已验证的爬虫；落盘在 `log.bot.dir` 下，文件名 `bot-YYYY-MM-DD.jsonl`，按 UTC 日轮转；每行的字段是 `timestamp` / `host` / `method` / `path` / `status` / `duration_ms` / `backend` / `client_ip` / `bot_name` / `bot_vendor` / `bot_category` / `ua`，请求带了 `Referer` 头时还多一个 `referer` 字段。
+日志仅记录已验证的请求，也含监控探针等非搜索引擎机器人。文件保存在 `log.bot.dir`，命名为 `bot-YYYY-MM-DD.jsonl`，按 UTC 日期轮转。每行包含 `timestamp`、`host`、`method`、`path`、`status`、`duration_ms`、`backend`、`client_ip`、`bot_name`、`bot_vendor`、`bot_category` 和 `ua`；请求带 `Referer` 头时还会记录 `referer`。
 
 - 管理界面：`/logs/bots`（实时 SSE 推送 + 概要 + 爬虫排行 + 验证状态面板）、`/logs/bots/history`、`/logs/bots/stats`
 - 设计文档：[docs/design/bot-log.md](./docs/design/bot-log.md)
-
-![管理界面的 /logs/bots 页面：按爬虫统计的命中数、URL 数和最后状态码](./docs/images/bots-log-admin.png)
 
 #### 3. 网关请求头
 
@@ -92,7 +83,7 @@ User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配
 - 管理界面：`/ratelimit`（被拒最多的客户端表格：国家、地区、状态、次数、首次被拒时间）；首页的「实时封禁客户端」卡片
 - 设计文档：[docs/design/rate-limit.md](./docs/design/rate-limit.md)
 
-#### 5. 源站守卫
+#### 5. 源站防护
 
 每个站点一份允许名单：手工填写的网段 ∪ 该站点前置 CDN 公布的网段；判定用 **TCP 对端地址**，不是来访者 IP（那个能伪造）；允许名单为空时放行（fail-open）并告警；不在名单内的请求回 `403`，不打到后端，也不进访问日志。
 
@@ -119,7 +110,7 @@ User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配
 
 #### 8. 证书自动签发
 
-每个域名一个 `auto_issue` 开关；每个域名可独立选挑战方式：自动（挂了 DNS provider 就 `dns-01`，否则 `http-01`）、`http-01`、`dns-01`、`dns-persist-01`；通配符域名不能用 `http-01`。证书文件落在 `acme.cert_dir` 下，ECDSA 叫 `{domain}`、RSA 叫 `{domain}+rsa`，权限 0600；签发只在网关上做 —— 独立模式的节点自己签，集群模式下由**面板决定**要不要签（它发放许可），节点执行签发并装上面板下发的证书。
+每个域名可单独开启 `auto_issue` 并选择 ACME 验证方式：自动（配置了 DNS 服务商时使用 `dns-01`，否则使用 `http-01`）、`http-01`、`dns-01` 或 `dns-persist-01`。通配域名不能使用 `http-01`。证书保存在 `acme.cert_dir`：ECDSA 文件名为 `{domain}`，RSA 为 `{domain}+rsa`，文件权限为 `0600`。独立节点直接通过 ACME 申请证书；集群模式由中央面板协调申请，节点执行 ACME 流程并安装下发的证书。
 
 - 管理界面：`/certs`（状态与失败原因、手工上传、重试）
 - 设计文档：[docs/design/cert-link.md](./docs/design/cert-link.md)（证书与域名的链接）；开关与挑战方式见 [docs/schema.md](./docs/schema.md)
@@ -162,7 +153,7 @@ PID 文件默认取配置文件自身路径推导出来的路径：`ngx.yml` 对
 
 ## 接入中央面板（可选）
 
-中央面板是管理一队网关的中心产品，**可选**。节点主动外连订阅它 —— `/settings` 的 Dashboard 卡片要填的是面板地址和面板签发的 access token；**节点密钥**是网关自己的：网关自己生成，页面上以掩码显示，旁边配一个 **rotate** 按钮，你不需要从面板那边粘贴什么。节点还必须切成**集群模式**（独立模式的节点根本不会拨面板），并且**不开管理端口**；集群模式下由面板统一决定证书签发，并在节点之间共享证书。接上面板之后，配置与证书状态会同步到面板 —— 这是「数据不出你的基础设施」唯一的例外。
+中央面板用于集中管理多个网关，单独部署网关不需要它。在 `/settings` 切换到集群模式，填入面板地址及面板签发的访问令牌。节点密钥由网关生成，也可在本地管理界面轮换。网关主动连接中央面板，同步配置与证书状态，不会为此另开入站管理端口。中央面板协调集群内的证书签发和分发。
 
 - 设计文档：[docs/design/dashboard-channel.md](./docs/design/dashboard-channel.md)、[docs/design/cert-central.md](./docs/design/cert-central.md)
 
@@ -172,8 +163,8 @@ PID 文件默认取配置文件自身路径推导出来的路径：`ngx.yml` 对
 
 | 页面 | 用来做什么 |
 | --- | --- |
-| `/` | 首页仪表盘：统计卡片、快捷入口、流量与边缘缓存卡片、最近活动列表 |
-| `/sites` | 站点，以及它们的限速、provider、源站守卫与爬虫清单 —— 单站设置在编辑页上 |
+| `/` | 概览：流量、边缘缓存、快捷操作和近期活动 |
+| `/sites` | 站点及其限速、CDN 或负载均衡器、源站防护和爬虫设置 |
 | `/domains` | 绑定到站点的域名 |
 | `/tun` | 隧道节点与它们的 `(name, token)` 行 |
 | `/certs` | 证书状态、失败原因、手工上传与重试 |
@@ -184,7 +175,7 @@ PID 文件默认取配置文件自身路径推导出来的路径：`ngx.yml` 对
 | `/logs/tun` | 隧道日志 |
 | `/traffic` | 流量面板 |
 | `/ratelimit` | 被拒最多的客户端与允许 / 阻止规则 |
-| `/settings` | 三个标签页：网关开关（`P-*` 请求头总开关、源站守卫总开关与累计拒绝数）、IP 信誉设置、面板通道 |
+| `/settings` | 网关设置（`P-*` 请求头、源站防护和拒绝计数）、IP 信誉及中央面板连接 |
 
 界面提供**英文与简体中文**两种语言。语言选择记在 `pangolin_lang` cookie 里，取不到时回落到浏览器的 `Accept-Language` 头；`GET /lang/{code}` 负责切换。
 
@@ -198,7 +189,7 @@ PID 文件默认取配置文件自身路径推导出来的路径：`ngx.yml` 对
 
 HTTPS 监听端口的 UDP 端口要和 TCP 端口一起放行，否则客户端会静默地回落到 HTTP/1.1 与 HTTP/2。隧道端口同理。
 
-## 30 秒跑起来
+## 安装 Pangolin
 
 ### 一键安装脚本
 
@@ -240,7 +231,7 @@ EOF
 sudo dnf install pangolin-ngx
 ```
 
-隧道节点是独立软件包，通常安装在前置 CDN 或其他服务器上：
+隧道客户端是独立软件包，安装在能够访问后端服务的主机上：
 
 ```bash
 sudo dnf install pangolin-tun
@@ -307,20 +298,13 @@ cd /usr/local/pangolin && ./pangolin-ngx
 
 归档自带的 `ngx.yml` 是**开发默认配置**，上线前要改端口、管理密码与路径；`tun.yml` 里的 token 换成真值。完整步骤和上线清单见 [安装与上线](./docs/getting-started.md)。
 
-## 和 nginx / Cloudflare 差在哪
-
-| 能力 | nginx | Cloudflare | Pangolin |
-| --- | --- | --- | --- |
-| **爬虫日志明细** | 无，只能自己解析日志 | 免费版只给汇总数据 | 逐请求落盘，管理界面实时可查 |
-| **限速防 CC，不误伤爬虫** | 不识别爬虫 | Verified Bot 只是个规则字段，WAF 误封爬虫的事故屡见不鲜 | provider 设成前置 CDN（`cloudflare`、`custom_lb` 等）时按真实访客 IP 计数（默认 `direct` 按 TCP 对端计），CDN 节点不背锅 —— 前提是 CDN 会覆盖客户端送来的头；UA + 官方网段双重验证，通过者不计入限速 |
-| **服务端引荐归因** | 无，只透传 `Referer` 头 | 有（Web Analytics 的 `Referer` 维度），但依赖 JS beacon | 网关侧采集，爬虫与 API 客户端同样计数 |
-| **自托管隧道** | 没有内建隧道（ngx stream / 第三方模块另说） | 有，而且免费 —— Cloudflare Tunnel 从 2021 年起对所有人免费开放 | 自带隧道：QUIC 主通道 + WebSocket / TCP 回退，字节拼接，QUIC 走首次连接信任指纹固定 |
-
-完整引用矩阵见 [docs/comparison.md](./docs/comparison.md) —— 每一行都指向对方自己的官方文档，并标注了核对日期。
-
 ## 文档
 
-全部文档见 [`docs/README.md`](./docs/README.md)。数据库十四张表的逐字段说明见 [表结构](./docs/schema.md)，迁移机制与版本历史见 [数据库迁移](./docs/migrations.md)。
+- [安装与上线](./docs/getting-started.md)：安装方式、生产配置和日志位置。
+- [功能详解](./docs/features.md)：域名路由、爬虫验证、限速、引荐日志和隧道。
+- [Pangolin、NGINX 和 Cloudflare 对比](./docs/comparison.md)：如何选择，以及何时在 CDN 后部署 Pangolin。
+- [配置参考](./docs/configuration.md)与[不停机重载](./docs/design/graceful-reload.md)。
+- [文档索引](./docs/README.md)：完整的运维指南和工程参考资料。
 
 ## 开发
 

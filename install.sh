@@ -114,19 +114,18 @@ escape_sed() {
     printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
 }
 
-# The admin UI ships wide open.  The warning goes out twice — before
-# anything is downloaded and again in the closing summary — because it
-# is the one thing the operator has to act on.
+# Show the default listener and credential warning before installation
+# and again when the operator is ready to sign in.
 print_admin_warning() {
     cat <<'EOF'
 --------------------------------------------------------------------------
-WARNING: the admin UI ships wide open.
-  * it listens on 0.0.0.0:9081 — every interface, not just localhost
-  * it speaks plain HTTP, so the admin session crosses the wire in clear
-  * the password the installer writes is the published value "pangolin"
-    (the archive itself ships "admin") — both are public
-Change the password and narrow `admin.addr` before this host is
-reachable from an untrusted network.
+WARNING: The default admin configuration is not for public access.
+  * The admin UI listens on all interfaces (0.0.0.0:9081).
+  * It uses plain HTTP, so credentials and session cookies are not encrypted.
+  * The installer sets the public default password "pangolin".
+    The release archive uses the public default "admin".
+Change the password and restrict `admin.addr` before exposing this host
+to an untrusted network.
 --------------------------------------------------------------------------
 EOF
 }
@@ -160,7 +159,7 @@ config_value() {
 print_manual_start() {
     if [ "$want_ngx" -eq 1 ]; then
         log ""
-        log "Start the gateway by hand:"
+        log "Start the gateway manually:"
         log "  cd $install_dir && ./pangolin-ngx --config $install_dir/ngx.yml"
         log ""
         log "The installed configuration binds $http_addr and $https_addr."
@@ -171,7 +170,7 @@ print_manual_start() {
         fi
     else
         log ""
-        log "Start the tunnel node by hand:"
+        log "Start the tunnel client manually:"
         log "  cd $install_dir && ./pangolin-tun --config $install_dir/tun.yml"
     fi
 }
@@ -793,7 +792,7 @@ if service_is_planned; then
                 sleep 1
             done
             if [ "$waited" -ge 5 ]; then
-                warn "the gateway did not come up — check 'systemctl status pangolin-ngx'"
+                warn "The gateway did not start. Check 'systemctl status pangolin-ngx'."
                 service_ok=0
             fi
         fi
@@ -840,29 +839,29 @@ if [ "$want_ngx" -eq 1 ]; then
     log "    TCP $https_port           HTTPS"
     log "    TCP+UDP $tunnel_port      tunnel (QUIC on UDP, WebSocket/TCP fallback)"
     log ""
-    log "  The tunnel node (pangolin-tun) is a separate install for another host:"
+    log "  If you need a tunnel, install the tunnel client (pangolin-tun)"
+    log "  on a host that can reach your backend:"
     log "    curl -fsSL https://github.com/kynocdn/pangolin/releases/latest/download/install.sh | sudo sh -s -- tun"
     log ""
     print_admin_warning
 else
-    log "Pangolin tunnel node (pangolin-tun) $version installed."
+    log "Pangolin tunnel client (pangolin-tun) $version installed."
     log ""
     log "  install directory : $install_dir"
     log "  version           : $version"
     log "  configuration     : $install_dir/tun.yml"
     log ""
-    log "  The tunnel node is NOT running yet.  To connect it:"
-    log "    1. create its (name, token) row in the admin UI (Tunnels page) —"
-    log "       the gateway does not register tunnel nodes on its own"
-    log "    2. put the same values into an entry under 'gateways' in"
-    log "       $install_dir/tun.yml (server, token, name)"
+    log "  The tunnel client is stopped. To connect it:"
+    log "    1. Register a tunnel node on the gateway's Tunnels page."
+    log "    2. In $install_dir/tun.yml, set 'server' under 'gateways' to the"
+    log "       gateway's tunnel address. Copy the registered 'name' and 'token'."
     if service_is_planned; then
         log "    3. systemctl enable --now pangolin-tun"
     else
-        log "    3. start pangolin-tun by hand"
+        log "    3. Start pangolin-tun manually."
     fi
     log ""
-    log "  On the gateway side open TCP+UDP 9001 for the tunnel."
+    log "  Allow TCP and UDP to the gateway's tunnel port (9001 by default)."
 fi
 
 # A gateway that did not come up is a failed install: the files are in

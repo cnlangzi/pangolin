@@ -1,24 +1,19 @@
-# The dashboard channel — the node's outbound subscription
+# Dashboard channel: outbound subscription
 
-> **Status**: shipped. Defines how the node keeps its outbound
-> channel to the dashboard up, and what the operator sees while it
-> tries.
+> **Status:** implemented. This document covers the outbound dashboard
+> channel lifecycle and its status in the admin UI.
 >
 > The **protocol** — the endpoints, the headers, the signature, the
 > error codes — is in [`../apis/dash.md`](../apis/dash.md). This
-> document is about the *lifecycle*: how the channel comes up, what
-> it does when the dashboard misbehaves, and how the operator learns
-> about it.
+> document covers connection setup, recovery, and error reporting.
 
-The node dials **out**. It opens an SSE subscription, executes the
-commands that arrive on it and reports every result back over a plain
-HTTP POST. A gateway behind a NAT — or on a private network — is
-reachable, because it is the one that opens the connection, and the
-node exposes **no** management port of its own.
+When configured for central management, the gateway opens an outbound
+SSE subscription to the dashboard, runs the commands it receives, and
+reports each result in an HTTP POST. This works from a private network
+or behind NAT without exposing a management port.
 
-The channel is a background service: it never sits on the request
-path, and **none** of its failures may take the gateway down
-(invariant 6).
+The channel runs in the background. Connection failures do not affect
+request forwarding (invariant 6).
 
 ## The vocabulary
 
@@ -27,7 +22,7 @@ path, and **none** of its failures may take the gateway down
 | **channel** | The node's outbound subscription, driven by `DashboardClient` in `crates/ngx/src/dashboard_client.rs`. |
 | **effective settings** | The settings the channel dials with: `(node_key, access_token, dash_api, is_cluster)`. `dash_api` is empty → the built-in default (`pangolin_core::db::DEFAULT_DASH_API`). A **standalone** node (`is_cluster = 0`) does not dial at all — see [`cert-central.md`](cert-central.md). |
 | **node key** | The node's own identity on the channel: the bearer credential of every request. 32 random bytes → base64url without padding (43 characters). |
-| **access token** | The organisation's enrolment token, issued by the dashboard. It rides on the connect request only. |
+| **access token** | The organization's enrollment token, issued by the dashboard and sent only on the connect request. |
 | **handshake** | The dashboard's answer to the connect request: the signature over the canonical string, the echo of the node's nonce, and a timestamp. All three must pass. |
 | **state** | Where the channel is: `Connecting`, `Online` or `Offline`. |
 
@@ -38,7 +33,7 @@ generates it, keeps it and shows it to the operator — **masked**, with
 a button that reveals it (issue #371); the operator may **rotate** it,
 and may replace it in the settings page.
 
-There are exactly two ways the column changes:
+The stored key changes in three cases:
 
 | | when | how |
 |---|---|---|
@@ -78,8 +73,8 @@ in [docs/admin/ui-ux.md](../admin/ui-ux.md). It carries:
   "read-only" badge.
 - the **node key** — the gateway's own, in cleartext, as text. There
   is no field for it: a "rotate" button takes the field's place.
-- the **access token** and the **dash API address** — the two
-  credentials the operator owns.
+- the **access token** and the **dashboard API address** — settings
+  supplied by the operator.
 - the **state** of the channel — see below.
 
 The state block is polled by htmx (`GET /api/settings/dashboard/status`,
@@ -95,9 +90,8 @@ Three things the polled block has to get right:
 | the **reconnect button is not inside it** | the block is destroyed and recreated every three seconds, and a button that vanishes under the pointer swallows the click |
 | the fragment **marks its own answer** (`X-Pangolin-Fragment`) | an expired session makes the admin redirect to `/login`; the XHR follows it, and htmx would swap the login page into the status card — taking the element that carries the poll with it. The page's `htmx:beforeSwap` guard skips the swap when the marker is missing. |
 
-A render that fails answers **5xx**, not an empty 200: htmx swaps a
-200 body unconditionally, so an empty one would take the status block
-— and the poll that re-arms it — out of the page.
+A rendering failure returns **5xx**, not an empty `200`. Swapping in an
+empty body would remove the status block and stop polling.
 
 The state has **three** values, not two:
 
@@ -120,16 +114,14 @@ the backoff, and not after a restart. Three mechanisms carry that:
    `tokio::sync::Notify` the channel waits on. The channel re-reads
    the settings and compares them with the ones it is running on.
    The channel waits on the signal in every state — while it is
-   dialling, while it is online and while it is idle (a gateway that
-   was never configured), so the operator's **first** save reaches the
-   channel at once too.
+   connecting, online, and idle. This makes the first save take
+   effect immediately on an unconfigured gateway.
 2. **The poll.** The channel re-reads the settings every
    [`OFFLINE_POLL_INTERVAL`](#the-timeouts) while it is offline, and
    every [`CONFIG_POLL_INTERVAL`](#the-timeouts) while it is online.
    This is the fallback for the case where the admin UI and the
-   channel are **not** in the same process — during a handover the
-   new generation has to learn that the operator changed something
-   without the old one telling it.
+   channel are in different processes. During handover, polling lets
+   the incoming generation detect changes made in the outgoing one.
 3. **The comparison.** The signal carries no payload: the settings
    decide, not the signal. A signal that arrives when nothing changed
    does nothing, and the backoff stays a backoff — a wake must not
@@ -167,7 +159,7 @@ goes on, so a stale signal cannot turn the backoff into a hot loop.
 | the TCP connect | 10 s | `build_stream_client()`'s `connect_timeout` — the address is not there. |
 | the response **headers** of the connect request | 15 s | a dashboard that accepts the connection and then says nothing must not park the channel for ever. |
 | the body of a refused request | 5 s | the error envelope is small: it is either there or never coming. |
-| the poll while **online** | 15 s | the operator may have rotated the access token, replaced the node key or moved the dash API. |
+| the poll while **online** | 15 s | detects changes to the access token, node key, or dashboard API address |
 | the poll while **offline** | 5 s | the bound the operator can rely on when the admin UI is in another process. |
 | the idle poll (nothing to dial with) | 5 s | the node has no credential: it does not dial at all, and it looks again now and then. |
 
@@ -191,19 +183,17 @@ own.
 | `Offline` | the backoff is over | `Connecting` |
 | `Offline` | the settings change | `Connecting` — at once, without waiting out the backoff |
 
-`Offline` carries the **last error**, so a dashboard that is half
-dead shows a red line on the panel instead of a silent "offline". A
-`Connecting` channel keeps that error too: the operator sees why it
-is trying again.
+`Offline` and `Connecting` both preserve the last error. Operators
+can identify the failure while the gateway waits or retries.
 
-## What the operator sees when the dashboard misbehaves
+## Dashboard connection failures
 
-| the dashboard | the node | the panel |
+| Dashboard behavior | Gateway behavior | Admin UI status |
 |---|---|---|
-| is not there | the connect fails; the backoff grows | `Offline` + the error |
+| unreachable | the connection fails and the backoff grows | `Offline` + the error |
 | refuses the connect (`401`) | the error code is read out of the envelope; the message names the credential to fix | `Offline` + the error |
-| accepts the connection and says nothing | the header bound ends the attempt after 15 s; the backoff retries | `Offline` + "the dashboard accepted the connection but did not answer" |
-| answers with a bad handshake | the handshake check refuses the answer | `Offline` + the error |
+| accepts the connection but sends no headers | the attempt times out after 15 s and retries after backoff | `Offline` + "the dashboard accepted the connection but did not answer" |
+| returns an invalid handshake | the gateway rejects the handshake | `Offline` + the error |
 | closes the subscription | the node reconnects after a backoff | `Connecting`, then `Online` |
 
 None of these may affect the forwarding: the channel is a background

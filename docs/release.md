@@ -1,21 +1,17 @@
 # Release procedure
 
-Pangolin ships two binaries — `pangolin-ngx` (the gateway) and
-`pangolin-tun` (the tunnel node). A release is a git tag: pushing a
-`v*` tag runs [`.github/workflows/release.yml`](../.github/workflows/release.yml),
-which builds the binaries and publishes them to the GitHub Release of
-that tag.
+Pangolin ships `pangolin-ngx` (the gateway) and `pangolin-tun` (the tunnel
+client). Pushing a `v*` Git tag starts
+[`.github/workflows/release.yml`](../.github/workflows/release.yml), which
+builds the binaries and publishes them to the GitHub release for that tag.
 
 ## Procedure
 
-The **tag is the version**. The repository carries the placeholder
-`0.0.0` in `[workspace.package].version`; the release workflow writes
-the pushed tag's version into that line before the build, so there is
-nothing to bump by hand. A local build of the repository therefore
-reports `v0.0.0`, while a release build reports the tag's version in
-`--version`, in `/healthz` and in the User-Agent — all three read
-`CARGO_PKG_VERSION`, which every workspace member inherits from that
-one line.
+The tag sets the version. Before building, the workflow replaces the
+`0.0.0` placeholder in `[workspace.package].version` with the tag's
+version. No manual version bump is needed. Local builds report `v0.0.0`;
+release builds report the tagged version in `--version`, `/healthz`, and
+the User-Agent header. All three use `CARGO_PKG_VERSION`.
 
 0. **Check the dashboard key** (issue #185, reworked by issue #262).
    The node verifies the dashboard's Ed25519 signature against the
@@ -26,14 +22,11 @@ one line.
    dashboard has to sign with the new private key, and the change
    needs a version and a migration note.
 
-1. **Merge to `main`.** The release workflow runs no lint and no tests
-   of its own, so the tag must point at a commit whose CI run was
-   green. It enforces the "on `main`" half of that: the job fails
-   before it compiles anything if the tagged commit is not an ancestor
-   of `origin/main`. The "CI was green" half is the operator's — CI
-   runs on pull requests, so a commit that reached `main` through a
-   merged PR has a green run for its head, while a commit pushed
-   straight to `main` has none.
+1. **Merge to `main`.** Tag a commit that passed CI. The release workflow
+   checks that the tagged commit is an ancestor of `origin/main` before
+   building, but it does not run lint or tests. Verify the pull request's
+   CI status before tagging; a direct push to `main` has no pull request
+   CI run.
 
 2. **Tag.** The tag is `v` + the version to release, e.g. `v0.3.0`:
 
@@ -604,14 +597,9 @@ change the visibility of an organization package.
 
 ## The installer contract
 
-`install.sh` in the repository root is the operator's first contact
-with a release — `curl -fsSL …/install.sh | sudo sh` has to produce a
-gateway that actually runs. It is published as a release asset and
-copied byte for byte, so **the file in the repository is the file
-everybody runs**; there is no second copy to keep in sync.
-
-The rules below are the contract the installer upholds. Each one is
-load-bearing.
+The release publishes the repository's `install.sh` unchanged. The command
+`curl -fsSL …/install.sh | sudo sh` runs that installer, which follows
+these requirements:
 
 - **POSIX `sh`, not bash.** macOS ships bash 3.2 and Linux bash 5.x,
   and a bashism breaks the installer on one of the two platforms it
@@ -638,7 +626,7 @@ load-bearing.
   was already active, and waits for a freshly started one to come up
   before it claims success.
 
-The script's knobs are environment variables (`PANGOLIN_VERSION`,
+The installer accepts environment variables (`PANGOLIN_VERSION`,
 `PANGOLIN_INSTALL_DIR`, `PANGOLIN_BASE_URL`, `PANGOLIN_LATEST_URL`,
 `PANGOLIN_NO_SERVICE`, `PANGOLIN_SYSTEMD_DIR`), so the regression test
 in `tests/src/install_script.rs` can drive the whole thing against a

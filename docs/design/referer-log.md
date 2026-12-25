@@ -1,18 +1,12 @@
-# Referer Log Side-Channel
+# Referral logs
 
-JSONL persistence + dedicated SSE stream + per-(referrer, host) counters for
-every **inbound external referral** — a top-level page load that arrived from a
-site other than the one serving it.
+Referral logs record **inbound external referrals**: top-level page loads
+referred by a site other than the one serving the page. Operators can use
+them to identify referring sites and measure how much traffic they send.
 
-The gateway already records every proxied request in an in-memory access log
-(`/logs`) and recognised bots in a separate JSONL side-channel
-(`/logs/bots`). There was no record of *where a visitor came from*, so an
-operator could not answer the question an SEO audit asks: **which external
-sites link to this site, and how much traffic do those links deliver?**
-
-This feature adds a third side-channel, modelled directly on the bot log. The
-general `AccessLogEntry` pipeline keeps doing what it does; the referer channel
-is independent of it and of the bot channel.
+Pangolin writes referral events to daily JSONL files, streams them over
+a dedicated SSE endpoint, and counts them by referrer and destination
+host. The referral log runs independently of the access and bot logs.
 
 For the corresponding config keys, see
 [`configuration.md`](../configuration.md#log).
@@ -21,23 +15,21 @@ For the corresponding config keys, see
 
 | Goal | Notes |
 | ---- | ----- |
-| Give SEO teams a queryable record of "which external sites link here, and how much traffic did they deliver" | JSONL is the wire format; `jq` and DuckDB pick it up natively |
-| Answer the question per **site**, not per hostname | A site may own several domains; a link between two of them is internal |
-| Persist across process restarts | In-memory ring buffers do not — the JSONL file does |
-| Stay cheap on the hot path | The header is read once, next to the other request-header reads; the classification is three pure function calls |
-| Not regress the existing access log or bot log | The access log and the bot log carry the raw `Referer` header (issue #228); the bot channel is otherwise untouched |
+| Make referral traffic queryable | JSONL can be queried with `jq` or DuckDB |
+| Classify referrals by **site**, not by hostname | A site can own several domains; a link between two of them is internal |
+| Retain records across process restarts | JSONL files persist; ring buffers do not |
+| Minimize request-path overhead | The gateway reads the header once and classifies it with three pure function calls |
+| Preserve access and bot log behavior | Both record the raw `Referer` header (issue #228) |
 
 ## Non-goals
 
 - **Changing what the origin receives.** This feature only observes. There is
   no referrer-policy rewriting, no per-page rule, no header injection.
-- **Recording the referer on non-document requests.** Assets, `fetch`/XHR and
+- **Recording the referrer on non-document requests.** Assets, `fetch`/XHR, and
   API calls are not eligible (see [Eligibility](#eligibility)).
-- **Labelling our own sites.** A referral from one site of ours to another is
-  recorded as an ordinary external referral. The operator explicitly does not
-  want it flagged.
-- **Back-filling history.** There is no persisted access log to back-fill
-  from; the JSONL starts when the feature starts.
+- **Labeling referrals between configured sites.** A referral from one
+  configured site to another is an ordinary external referral.
+- **Backfilling history.** Referral JSONL starts when the feature starts.
 
 ## Glossary
 
@@ -46,11 +38,11 @@ For the corresponding config keys, see
 | **Site** | A row in the `sites` table, identified by its `name`. A site owns one or more domains. |
 | **Current site** | The site that owns the `Host` of the request being served. |
 | **Owning site** | The site whose configured domain set contains a host, resolved with the router's own exact-plus-wildcard semantics (`pangolin_core::index::site_of_host`). |
-| **Referer host** | The hostname extracted from the referer URL — lowercased, port stripped, userinfo removed. |
-| **External referral** | A referer whose owning site differs from the current site (including a referer that belongs to no site of ours at all). |
-| **Internal referral** | A referer whose owning site equals the current site. |
+| **Referrer host** | The hostname from the referrer URL, lowercased and stripped of the port and user info. |
+| **External referral** | A referral from a different site, including a host that belongs to no configured site. |
+| **Internal referral** | A referral from another URL on the same site. |
 | **Document navigation** | A request that represents a top-level page load. |
-| **Referer row** | One JSON object on one line of a `referer-YYYY-MM-DD.jsonl` file. |
+| **Referral log entry** | One JSON object on one line of a `referer-YYYY-MM-DD.jsonl` file. |
 
 ## Flow
 
@@ -76,11 +68,10 @@ For the corresponding config keys, see
 
 ## Why the classification lives in the proxy
 
-The referer verdict needs the *current site* (the one serving the request)
-and the *owning site of the referer host* — both live in the routing
-revision. `App::push_access_log` is synchronous and is handed only the
-values the proxy already resolved, so the classification is computed in
-the proxy and travels on the context as a value.
+Referral classification needs both the current site and the site that owns
+the referrer host. The proxy resolves both from the same routing revision
+and stores the classification on the request context. The synchronous
+`App::push_access_log` receives values the proxy has already resolved.
 
 Computing it in the side channel instead would mean a second lookup
 against the index, and that lookup could resolve against a *newer*
@@ -97,14 +88,12 @@ consequences:
 - The detection path never takes the index lock a second time.
 - The **classification** does not travel through `AccessLogEntry` — only
   the raw header value does (issue #228). The access log and the bot log
-  store the raw `Referer` header; the referer log stores the sanitised
-  URL and its `referer_host`. Two forms of one header value, each for its
-  own use: the raw one for forensics, the sanitised one for grouping.
+  store the raw `Referer` header for diagnostics. The referral log stores
+  the sanitized URL and its `referer_host` for grouping.
 
-The referer fan-out is also a **separate** `App::push_referer_log` call rather
-than a branch inside `App::push_access_log`: the bot branch of
-`push_access_log` returns early in three places, so a referer branch placed
-after it would never fire.
+The proxy publishes referral entries with a separate `App::push_referer_log`
+call. A referral branch after the bot branch in `App::push_access_log` would
+be skipped whenever the bot branch returns early.
 
 ## Eligibility
 
@@ -315,7 +304,7 @@ The writer buffers the rows and lets the clock decide how big a batch is
 | ---- | ------------- |
 | `/logs/referers` | Live view: top-N `(referrer, host)` summary + the JSONL writer's status + the SSE tail. |
 | `/logs/referers/history` | The day's JSONL, filtered and paginated. |
-| `/logs/referers/stats` | The day's rollup: per referrer host — hits, distinct visitor IPs, landing paths, last seen. |
+| `/logs/referers/stats` | Daily totals by referrer host: hits, distinct client IPs, landing paths, and last seen. |
 | `/api/logs/referers/summary` | The polled summary region: the three counters, the saturation banner + the top-N table, scoped to `?site=`. Admin-only. |
 | `/api/logs/referers/stream` | SSE: the ring-buffer replay first, then live rows. Admin-only (401 otherwise). |
 
@@ -376,7 +365,7 @@ naming no site stays scoped (and therefore empty), never "all sites".
 The **JSONL writer** panel on `/logs/referers` is what tells "no referral
 traffic today" apart from "the writer died": the ring buffer, the SSE tail
 and the counters all keep working when the writer task is dead, and the day's
-file simply stops growing. The referer log is always on, so the writer always
+file stops growing. The referral log is always on, so the writer always
 exists — the panel reports its state rather than saying the status is
 unavailable.
 
@@ -416,42 +405,32 @@ rows it describes.
 
 ## The referer log is always on
 
-The `log.referer.enabled` configuration key has been retired (issue #227). The
-referer side-channel is always enabled, because `false` was never "a slower
-version of the same thing": turning the capture off does not degrade the
-record, it removes the "where did this visitor come from" dimension
-altogether — no header is read, no row is recorded, no JSONL is written, and
-the three admin pages say the feature is disabled. A knob that can only be
-changed by editing `ngx.yml` and restarting the gateway, and whose `false`
-value deletes an analysis dimension rather than trimming it, does not earn its
-place. The bot log — the sibling side-channel — has been always-on since
-issue #117, and the two are shaped the same way.
+Referral logging is always enabled. Issue #227 retired `log.referer.enabled`
+because disabling capture removed all referral data, not just its collection
+overhead. Bot logging has also been always on since issue #117.
 
-A configuration file that still contains `log.referer.enabled` parses
-successfully and logs a warning naming the retired key. The environment form,
-`NGX_LOG__REFERER__ENABLED`, is ignored **without** a warning: the loader
-layers the `NGX_*` environment on top of the file, and the retired key is no
-longer a field, so there is nothing for the loader to complain about. The
-other three keys in the block — `recent`, `capacity` and `dir` — are growth
-and placement knobs, not switches, and they are unchanged.
+The gateway accepts `log.referer.enabled` in YAML and logs a warning naming
+the retired key. It ignores `NGX_LOG__REFERER__ENABLED` **without** a warning.
+The `recent`, `capacity`, and `dir` settings still control buffer sizes and
+file location.
 
 ## Failure modes
 
-| Scenario | Behaviour |
+| Scenario | Behavior |
 | -------- | --------- |
 | No `Referer` header | No row. |
 | `Referer:` present but empty or whitespace-only | No row. |
 | `Referer: about:blank`, `data:…`, `javascript:…` | No row — no host to attribute. |
 | `Referer: /relative/path` (not absolute) | No row. |
-| Referer host is the requested host itself | No row — internal referral. |
-| Referer host is another domain of the **current** site | No row — internal referral. |
-| Referer host matches the current site's **wildcard** domain (`*.example.com`) | No row — internal referral. |
-| Referer host belongs to a **different** site of ours | Row recorded as an ordinary external referral. Not labelled as ours. |
-| Referer host belongs to no site of ours | Row recorded — external referral. |
-| Request host matches no configured site | No row. The request is answered 404 before a site exists. |
+| Referrer host is the requested host | No entry: internal referral. |
+| Referrer host is another domain of the **current** site | No entry: internal referral. |
+| Referrer host matches the current site's **wildcard** domain (`*.example.com`) | No entry: internal referral. |
+| Referrer host belongs to a **different** configured site | Recorded as an ordinary external referral. |
+| Referrer host belongs to no configured site | Recorded as an external referral. |
+| Request host matches no configured site | No entry. The gateway returns `404`. |
 | Asset / `fetch` / XHR request (`Sec-Fetch-Dest` other than `document`) | No row. |
 | `Sec-Fetch-Dest` absent and `Accept` does not contain `text/html` | No row. |
-| The `Referer` header is longer than 4 KiB | Treated as "no referer". The HTTP header parser already bounds the total header size; this is a second, tighter guard against a client making the gateway copy a multi-kilobyte string on every request. |
+| The `Referer` header is longer than 4 KiB | Treated as absent. This limit is lower than the parser's total header size limit and bounds the copy per request. |
 | Writer queue full | The oldest queued row is dropped and a rate-limited warning is logged. The request path is never blocked on a slow disk. |
 | The writer task panics | The supervisor restarts it after a 100 ms backoff — the same `Arc`, so the queue the writer had not drained yet is still there, and the day's file is appended to as before. (A batch that was already being written when the panic hit is lost: it had left the queue and had not reached the disk.) The panic and the restart counter are logged; the `/logs/referers` panel shows "Restarted N time(s)". |
 | The writer task panics again after 5 restarts | The supervisor gives up: the JSONL side channel is dead until the gateway restarts. One `error!` line says so, and the `/logs/referers` panel shows "Stopped: automatic repair failed after 5 restart(s)" — the count is the repair attempts that failed, not every restart since the process started. The request path is untouched — a side-channel failure never reaches the forwarding decision. |

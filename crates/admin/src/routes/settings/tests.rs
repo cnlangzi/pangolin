@@ -1260,7 +1260,7 @@ async fn the_reputation_card_names_the_credential_exception() {
     let body = page(&app).await;
     let system = element_text(&body, "system-config-drift");
     assert!(
-        system.contains("overwrites the changes made here"),
+        system.contains(Lang::En.t("settings.dashboard_overwrites_local").as_ref()),
         "the global card warns that the sync overwrites the change: {system}"
     );
     assert!(

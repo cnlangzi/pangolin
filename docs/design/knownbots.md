@@ -1,4 +1,4 @@
-# Knownbots — the verification model
+# Knownbots verification
 
 > **Status:** implemented
 > **Code:** the published `knownbots` crate —
@@ -9,23 +9,20 @@
 > **Contract test:** the crate's
 > `model::registry::tests::embedded_bot_configs_satisfy_the_contract`
 
-The `knownbots` crate answers exactly one question: **is this request a real
-bot?** It is a Rust port of the upstream Go library
+The `knownbots` crate verifies whether a request came from a registered
+bot. It is a Rust port of the upstream Go library
 [`github.com/cnlangzi/knownbots`](https://github.com/cnlangzi/knownbots).
-The port carries the code; this document carries the **contract** — what a bot
-config file must contain, what a verified request actually guarantees, and
-which parts of upstream are deliberately left out.
+This document defines the bot configuration format, what verification
+guarantees, and which upstream features are out of scope.
 
-The crate lives in **its own repository** and is **published to crates.io**
-(`knownbots` 0.4.0); pangolin consumes it from the registry and no longer
-carries a copy. What stays here is the consumer-side contract: the admin
-panel's view of the verification layer and the operator-facing knobs. The
-category vocabulary and the mapping into it are the crate's — see
-[The category vocabulary](#the-category-vabulary).
+Pangolin uses the published `knownbots` 0.4.0 crate. This repository
+documents how the admin UI exposes verification and which settings
+operators can configure. The crate defines and assigns
+[bot categories](#the-category-vocabulary).
 
-The log pipeline that consumes the verdict (JSONL, SSE, per-bot counters) is
-documented in [`bot-log.md`](./bot-log.md). The operator-facing knobs are in
-the `[log]` table of [`../configuration.md`](../configuration.md#log).
+See [bot logs](./bot-log.md) for the JSONL, SSE, and per-bot counters that
+use the verification result, and the [`log` configuration](../configuration.md#log)
+for operator settings.
 
 **Glossary**
 
@@ -41,7 +38,7 @@ the `[log]` table of [`../configuration.md`](../configuration.md#log).
 
 ## How a request is verified
 
-A request is a known bot only when **both** of these hold:
+A request is verified as a known bot only when both conditions are met:
 
 1. the **UA marker** of one registry bot matches the request's `User-Agent`
    header — case-sensitively and on a word boundary; **and**

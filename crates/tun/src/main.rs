@@ -1,4 +1,4 @@
-//! Pangolin tunnel node (tun) — entry point.
+//! Entry point for the Pangolin tunnel client.
 //!
 //! Loads its config from `tun.yml` (path overridable via `--config`).
 //! The previous CLI-only mode (`--server` / `--token` / `--name`) has
@@ -31,14 +31,14 @@ use tun::instance_lock::{self, InstanceLock, LockError};
 
 #[derive(Debug, clap::Parser)]
 #[command(name = "tun")]
-#[command(about = "Pangolin tunnel node — connects to ngx, proxies customer traffic")]
+#[command(about = env!("CARGO_PKG_DESCRIPTION"))]
 // The release workflow asserts that `--version` reports the tag the
 // binary was built from (see docs/release.md), so the string is the
 // workspace version behind a `v` — the same shape as the release tag
 // and the published archive name.
 #[command(version = concat!("v", env!("CARGO_PKG_VERSION")))]
 struct Args {
-    /// Path to config file (default: ./tun.yml)
+    /// Path to the tunnel client configuration file.
     #[arg(short, long, default_value = "tun.yml")]
     config: PathBuf,
 }

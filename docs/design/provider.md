@@ -1,6 +1,6 @@
-# Providers and the origin guard
+# Providers and origin protection
 
-> Status: implemented (issue #122); the registry was generalised to
+> Status: implemented (issue #122); the registry was expanded to
 > thirteen providers in issue #378.
 > Code: `crates/pangolin-core/src/provider.rs` (the registry),
 > `crates/pangolin-core/src/cidr.rs` (the range set),
@@ -9,72 +9,61 @@
 
 ## The problem
 
-Pangolin sits in front of customer origin servers. A deployment may
-put a CDN or a load balancer in front of *pangolin itself*:
+In a direct deployment, clients connect to Pangolin. When Pangolin is
+deployed behind a CDN or load balancer, that provider normally receives
+client requests and forwards them to the gateway:
 
 ```
-visitor ──▶ Cloudflare ──▶ pangolin ──▶ customer origin
+client ──▶ Cloudflare ──▶ Pangolin ──▶ upstream backend
 ```
 
-In that topology the origin's real address is reachable directly, so
-anybody who learns it can bypass the front CDN entirely: no WAF
-rules, no rate limiting, no bot verification, no CDN logs.
+If the gateway is also reachable directly, clients can bypass the CDN's
+WAF, rate limits, bot verification, and logging. Origin protection rejects
+requests from TCP peers outside the site's effective allowlist.
 
-The origin guard closes that hole: the reverse proxy refuses any
-connection that did **not** come through the front CDN.
-
-The check is against the **TCP peer** — the address the connection
-actually came from — and never against the resolved visitor IP. In
-`cloudflare` / `custom_lb` mode the visitor IP comes from a header
-(`CF-Connecting-IP`, …) that a bypassing client can forge at will;
-comparing it would not stop a bypass.
+The check uses the **TCP peer address**, not the resolved client IP. In
+`cloudflare` and `custom_lb` modes, the client IP comes from a request
+header such as `CF-Connecting-IP`; that header is not proof that the
+connection came through the provider.
 
 ## The provider registry
 
-A **provider** is a front-end CDN or load balancer that forwards the
-visitor's request to pangolin.
-
-The registry (`pangolin_core::provider`) is the single place that
-knows about providers. For each one it holds:
+A **provider** is a CDN or load balancer that forwards client requests
+to Pangolin. The registry (`pangolin_core::provider`) also includes
+`direct` for deployments without one. Each entry defines:
 
 | Field        | What it is |
 | ------------ | ---------- |
 | `key`        | the registry key (`direct`, `cloudflare`, `fastly`, …) |
 | `label`      | the display label shown in the admin UI |
 | `description`| the explanation shown under the label |
-| `headers`    | the first-level headers the provider sets (visitor IP, visitor IPv6, country, region) and the **shape** of the visitor-IP value |
+| `headers`    | the headers the provider sets (client IP, client IPv6, country, and region) and the format of the client IP value |
 | `ranges`     | the source of the provider's published source-IP ranges (a list of URLs + a parser kind), or `None` |
 
 `spec(key) -> &'static ProviderSpec` is the only lookup. Nothing
 else in the code base may hard-code a provider's header names or its
 range URLs.
 
-Keeping both halves — the headers *and* the range source — in one
-registry is the point: a site's header source and its range source
-can never disagree, and adding the next front CDN is one-place work
-rather than an edit spread over the header resolver, the settings
-page and a per-provider fetch loop.
+Keeping header names and range sources in one registry lets the header
+resolver, settings page, and range fetcher use the same provider definition.
 
-### The two capabilities a provider buys
+### Provider capabilities
 
 A registry entry gives an operator two **independent** capabilities:
 
 | Capability | What it needs | Which providers have it |
 | ---------- | ------------- | ----------------------- |
-| **the real visitor IP** | the header the CDN sets | **every** provider — this half is mandatory |
-| **the origin protection** | the CDN's published source-IP ranges | only the providers that publish a list |
+| **Client IP resolution** | a provider-supplied header, or the TCP peer in a direct deployment | every registry entry |
+| **Automatic origin allowlist** | the provider's published source IP ranges | only providers that publish a list |
 
-The halves are independent on purpose. A provider that publishes no
-range list still yields the real visitor IP — and that is what the
-access log, the `P-Client-Ip` header, the bot verification and the
-per-IP rate limits need. The origin protection is the half that
-needs a range list, and a provider without one is usable with
-**manual** ranges (`site_origin_allow`): the guard is then exactly as
-good as the list the operator pasted.
+A provider without published ranges can still supply the client IP for
+access logs, `P-Client-Ip`, bot verification, and per-IP rate limits.
+To enable origin protection for a site in that case, configure manual
+ranges (`site_origin_allow`).
 
 ### The registry entries
 
-| Key                | Visitor-IP header | Shape | Country | Region | Published ranges |
+| Key                | Client IP header | Shape | Country | Region | Published ranges |
 | ------------------ | ----------------- | ----- | ------- | ------ | ---------------- |
 | `direct`           | — (the TCP peer **is** the visitor) | — | — | — | none |
 | `cloudflare`       | `CF-Connecting-IP` (+ `CF-Connecting-IPv6`) | Single + pseudo-IPv4 | `CF-IPCountry` | `CF-Region-Code` (fallback `CF-Region`) | `https://www.cloudflare.com/ips-v4`, `…/ips-v6` |
@@ -106,11 +95,11 @@ which one:
   request policy;
 * **Akamai** — `True-Client-IP` needs "Send True Client IP Header"
   in the Origin Server behavior. Without it the header does not
-  exist, the authoritative visitor IP is unknown and the access log
+  exist, the authoritative client IP is unknown and the access log
   falls back to the TCP peer;
 * **Aliyun ESA** — `ali-real-client-ip` and `ali-ip-country` are
   added by ESA's *Managed Transform* feature. Without it the headers
-  do not exist, and the visitor IP is unknown.
+  do not exist, and the client IP is unknown.
 
 Four entries carry a caveat the operator has to know:
 
@@ -120,7 +109,7 @@ Four entries carry a caveat the operator has to know:
   (`set req.http.Fastly-Client-IP = client.ip;`), a visitor can send
   any address they like — the access log, the `P-Client-Ip` header,
   the bot verification and the per-IP rate limits all follow it.
-* **CDN77 anonymises the visitor IP.** The address CDN77 reports has
+* **CDN77 anonymizes the client IP.** The address CDN77 reports has
   its last octet zeroed (`192.1.1.1` → `192.1.1.0`); it is not a
   switch that can be turned off. It is the best value CDN77 gives,
   but the per-IP rate limits and the bot verification degrade to a
@@ -146,13 +135,12 @@ copies of each other:
 | Where | What it carries |
 | ----- | --------------- |
 | `ProviderSpec::description` (the registry) | the short summary the dashboard reads (`GET /api/v1/providers`) |
-| `common.provider.<key>.description` (the i18n catalogue) | the operator-facing text, with the CDN-side switches and the caveats above |
+| `common.provider.<key>.description` (the i18n catalog) | the operator-facing description, including CDN settings and caveats |
 
-The registry speaks for the gateway, the catalogue for the operator.
-When a caveat is added, it goes into the catalogue — and into the
-registry description too when it is short enough to fit the summary.
+Document caveats in the i18n catalog. Include them in the registry's API
+summary when they fit.
 
-### The shape of the visitor-IP value
+### Client IP header formats
 
 `ProviderHeaders::client_ip_shape` says how the header's value is to
 be read:
@@ -244,11 +232,9 @@ an error. The same rule applies to the manual ranges an operator
 pastes into the site form: the admin refuses them with a message
 that names the value.
 
-The check lives on the **origin-guard** path only. The rate
-limiter's own IP rules are a different thing: a `0.0.0.0/0`
-blacklist entry there means "block everything", and it stays legal.
-`CidrSet` itself is therefore unchanged — the predicate is a
-separate function next to it.
+This validation applies only to origin protection. Rate-limit IP rules
+still accept a `0.0.0.0/0` block rule to block all IPv4 addresses.
+The validation is separate from `CidrSet`.
 
 ## Inheritance
 
@@ -258,14 +244,14 @@ own value wins; an unset site value inherits the global one.
 | Setting                     | Global (`system_config`) | Per site (`site_providers`) |
 | ---------------------------- | ------------------------ | --------------------------- |
 | Provider                     | `provider`                | `provider` — `NULL` ⇒ inherit |
-| Custom visitor-IP header     | `client_ip_header`        | `client_ip_header` — `NULL` ⇒ inherit |
+| Custom client IP header      | `client_ip_header`        | `client_ip_header` — `NULL` ⇒ inherit |
 | Custom country header        | `client_country_header`   | `country_header` — `NULL` ⇒ inherit |
 | Custom region header         | `client_region_header`    | `region_header` — `NULL` ⇒ inherit |
-| Origin guard                  | `origin_guard_enabled`    | `origin_guard_enabled` — `NULL` ⇒ inherit, `0` ⇒ off, `1` ⇒ on |
+| Origin protection             | `origin_guard_enabled`    | `origin_guard_enabled` — `NULL` ⇒ inherit, `0` ⇒ off, `1` ⇒ on |
 | Manual allow ranges          | —                         | `site_origin_allow` rows |
 
-The guard switch is a **tri-state** on the site side: inherit the
-global default, explicitly off, explicitly on.
+Each site can inherit the global origin protection setting or explicitly
+enable or disable it.
 
 `GlobalProviderConfig::resolve(&SiteProviderOverride)` performs the
 inheritance; `Indexes::build_with_providers` applies it to every
@@ -274,9 +260,9 @@ reload swaps all three together.
 
 ## The origin guard
 
-When the guard is on for a site, a request whose **peer** is not
-inside the site's effective allowlist is answered `403` and is never
-forwarded to the backend.
+When origin protection is enabled and the effective allowlist is nonempty,
+Pangolin returns `403` without forwarding requests from known TCP peers
+outside the allowlist. See [Failure modes](#failure-modes) for exceptions.
 
 The **effective allowlist** is the union of:
 
@@ -332,7 +318,7 @@ providers that saw a rejection — a zero is not an attempt.
 
 ### Failure modes
 
-| Situation | Behaviour |
+| Situation | Behavior |
 | --------- | --------- |
 | The effective allowlist is empty (the provider publishes none and the site has no manual ranges) | The guard does **not** reject — it fails open. An empty list would otherwise reject every request, including the first one after a fresh install. A warning is logged — **one per routing revision**, not one per request — and the site form says so. |
 | The peer address is unknown | The guard does not reject. |
@@ -368,42 +354,38 @@ the guard never locks the operator out.
 1. peer / host / user-agent
 2. ACME HTTP-01 short-circuit            (before the site lookup)
 3. site lookup — one routing revision yields {site, limit config, site provider config}
-4. effective provider  →  snapshot its headers  →  resolve visitor IP + bot verdict
+4. effective provider  →  snapshot its headers  →  resolve client IP + bot verdict
                         →  write the P-* headers
 5. streaming detection
 6. WS / tunnel branch                      (reuses the site from step 3)
-7. origin guard                            → 403
+7. origin protection                       → 403
 8. rate limiter                            → 403 / 429
 9. forward
 ```
 
-The site lookup moved ahead of the visitor-IP resolution because the
-visitor IP has to be resolved with the **site's own provider**. The
-number of site lookups and of revision reads per request does not
-increase: the site, its rate-limit configuration and its provider
-configuration come from one published routing revision, and the
-tunnel branch reuses the site that was looked up.
+The gateway looks up the site before resolving the client IP because the
+resolution uses the **site's effective provider**. A single routing revision
+provides the site, its rate limits, and its provider configuration. The
+tunnel path reuses that site lookup.
 
 Two consequences of step 3 moving earlier, both benign:
 
 * the ACME challenge response no longer carries the `P-*` headers
-  and no longer resolves a visitor IP. ACME responses are answered
+  and no longer resolves a client IP. ACME responses are served
   inside `request_filter` and are not written to the access log (the
   access log is written by `response_filter` and by the two
   short-circuit paths in `crates/ngx/src/proxy.rs`), so no log field
   changes;
-* the tunnel HTTP path keeps its visitor IP, because it now runs
-  after the visitor IP has been resolved.
+* tunneled HTTP requests retain the resolved client IP.
 
 ## The provider and HTTP/3
 
 The gateway's HTTP/3 endpoint serves **only** the sites whose
 effective provider is `direct` (issue #377).
 
-A site behind a front CDN or a load balancer never sees HTTP/3: the
-front end terminates the client's connection itself and talks h1/h2
-to the origin. Offering h3 to such a site would be a **false offer**
-— the client would try, fail and fall back, on every connection.
+A CDN or load balancer in front of Pangolin terminates the client
+connection. Pangolin advertises its own HTTP/3 endpoint only for
+sites it serves directly.
 
 So the QUIC handshake resolves the SNI to the site's effective
 provider — the same inheritance chain as everywhere else, read with
@@ -480,7 +462,7 @@ cadences, and which one a warning gets depends on what it describes:
 
 | Cadence | Used for | Why |
 | ------- | -------- | --- |
-| the first, then every Nth | the rate limiter's rejection log, the origin guard's rejection log | The condition is still happening. The count grows with the traffic, so the operator keeps seeing a problem that has not been fixed. |
+| the first, then every Nth | rate-limit and origin protection rejection logs | Recurring entries show that rejections are continuing without logging every request. |
 | the first at `error`, the following at `warn` | a failed provider-range refresh | The first failure is the one the operator has to act on; the ones after it are the same condition, repeated. |
 | once per routing revision | the empty-allowlist warning, and the refusals (a `file://` backend behind a tunnel, a WebSocket upgrade to a `file://` backend, a backend that refuses the connection) | The condition is a **static configuration error**: one line describes it, and the line re-arms when the operator changes the configuration. "The first, then every 1000th" would still write a line every ten seconds on a 100 rps site — 8.6k lines a day for a condition one line already said. |
 | debug level | the per-request trace of a tun request | The tun log and the access log carry it, so the line costs nothing at the default level. |
@@ -501,9 +483,9 @@ warnings with it.
 
 ## The 403 page
 
-Every `403` the gateway itself produces — the origin guard and the
-IP-blacklist rule — carries the site's own page. A `403` produced by
-the upstream backend is passed through unchanged.
+Gateway-generated `403` responses from origin protection or IP block
+rules use the site's configured page. Pangolin passes through upstream
+`403` responses unchanged.
 
 The model mirrors the custom `429` page:
 
@@ -572,7 +554,7 @@ the class recipes live in [docs/admin/ui-ux.md](../admin/ui-ux.md).
   Akamai "Allow Clients To Set True Client IP Header" switch). They
   are a different origin-protection mechanism.
 * **Gcore.** Its range list is public, but its documentation names no
-  *default* origin request header, so the visitor-IP header cannot be
+  *default* origin request header, so the client IP header cannot be
   confirmed and the provider is not registered.
 * **Per-domain granularity** — one provider and one guard per site,
   covering all of the site's domains.

@@ -1,18 +1,15 @@
 # Reverse-Proxy Design (v8)
 
-> **Status**: this document is the design baseline for the
-> `ngx` ↔ `tun` refactor. Issue [#61](https://github.com/kynocdn/pangolin/issues/61)
-> covers the bug that motivated it; the refactor is the longer-term fix
-> that pulls shared logic out of both binaries.
+> **Status:** design baseline for the `ngx` ↔ `tun` refactor.
+> Issue [#61](https://github.com/kynocdn/pangolin/issues/61) describes
+> the original bug that prompted the refactor.
 >
-> **Since issue #153 the tunnel is a byte splice.** The gateway
-> speaks HTTP to the tun as if the tun were a socket; the tun is a
-> byte relay. The sections below that describe the architecture from
-> before that change say so explicitly.
+> **Since issue #153, the tunnel relays bytes.** The gateway uses the
+> tunnel stream as its upstream socket. The tunnel client does not
+> process HTTP. Sections describing the earlier design are labeled as such.
 
-This doc explains how `ngx` forwards a request to its backend —
-directly or through a tunnel — what the shared abstractions look like,
-and why pingora is the single HTTP client on the data plane.
+This document explains how the gateway uses one Pingora HTTP client
+to forward requests to both direct and tunneled backends.
 
 For the protocol-level details of the tunnel (the byte splice, the
 CONNECT instruction, the two transports, auth, reconnect), see
@@ -23,17 +20,15 @@ CONNECT instruction, the two transports, auth, reconnect), see
 
 ## 1. The mental model
 
-Pangolin runs two binaries that do **not** share a job. The gateway
-proxies; the tun relays bytes.
+The gateway proxies HTTP requests. The tunnel client relays bytes.
 
 | Binary | Traffic source | Acts as |
 |---|---|---|
 | `ngx` | Public clients (browsers, APIs) | Edge reverse proxy |
 | `tun` | `ngx` (over the tunnel) | Byte relay — it never speaks HTTP |
 
-The user-facing contract — *"`dev.yaitoo.cn/<path>` proxies 1:1 to
-the backend"* — must hold whether the path is served directly by
-`ngx` or whether it is tunneled to `tun` and served from there.
+Requests to `dev.yaitoo.cn/<path>` map one-to-one to the backend
+whether `ngx` connects directly or through a tunnel.
 
 ```
 [client] --HTTP--> [ngx]                          edge
@@ -50,9 +45,9 @@ the backend"* — must hold whether the path is served directly by
 **There is exactly one forwarding path.** `ngx` resolves the site,
 applies the proxy policy once, and hands the request to pingora's own
 HTTP client — which writes the request bytes either into a TCP/TLS
-connection to the backend or into a tunnel byte stream. The tun never
-sees a request: it reads a `CONNECT <host>:<port>` line, dials the
-target and copies bytes in both directions.
+connection to the backend or into a tunnel byte stream. The tunnel
+client reads the `CONNECT <host>:<port>` instruction, connects to the
+target, and copies bytes in both directions without parsing HTTP.
 
 The **transport** in front of that path is not part of it. A request
 arrives over HTTP/1.1, over HTTP/2 or over HTTP/3 (issue #377), and

@@ -1524,6 +1524,17 @@ fn install_script_installs_tun_yml_untouched() {
         !sandbox.install_dir.join("ngx.yml").exists(),
         "the tun component must not install ngx.yml"
     );
+    let printed = stdout_of(&output);
+    for instruction in [
+        "Register a tunnel node",
+        "gateway's tunnel address",
+        "registered 'name' and 'token'",
+    ] {
+        assert!(
+            printed.contains(instruction),
+            "the tunnel client setup must explain {instruction}:\n{printed}"
+        );
+    }
 }
 
 // ── the service ─────────────────────────────────────────────────────────────
@@ -2179,8 +2190,8 @@ fn install_script_is_idempotent() {
 
 // ── what the operator is told ───────────────────────────────────────────────
 
-/// The admin interface ships wide open — the installer says so before
-/// it does anything and again in the summary.
+/// The installer identifies the public listener and default credentials
+/// before it downloads anything.
 #[test]
 fn install_script_warns_about_the_admin_interface() {
     if !prerequisites_available() {
@@ -2246,6 +2257,7 @@ fn install_script_prints_the_closing_summary() {
         "9001",
         "pangolin.db",
         "pangolin-tun",
+        "If you need a tunnel",
         "80",
         "443",
         "pangolin",

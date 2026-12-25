@@ -1,35 +1,32 @@
 # Tunnel Design
 
-Pangolin's tunnel lets a `pangolin-tun` client expose a private
-HTTP/HTTPS/WebSocket backend through a public `pangolin-ngx` gateway.
+The `pangolin-tun` tunnel client makes a private HTTP, HTTPS, or
+WebSocket backend reachable through a public `pangolin-ngx` gateway.
 
-Since issue #153 the tunnel is a **splice**: the gateway's pingora
-speaks HTTP to the tun as if the tun were a socket, and the tun is a
-byte relay that connects to the backend and copies bytes. There is
-exactly **one** HTTP path for every backend — direct or tunnelled —
-and the tun client no longer speaks HTTP at all.
+Since issue #153, the tunnel has operated as a byte relay. The gateway's
+Pingora HTTP client treats each tunnel stream as an upstream socket. The
+tunnel client connects to the backend and copies bytes in both directions
+without parsing HTTP. Direct and tunneled backends use the same HTTP
+forwarding path.
 
-For configuration of the tunnel listener and client, see
+For tunnel listener and client settings, see
 [`configuration.md`](../configuration.md).
-For out-of-band DB edit reload, see [`admin/reload-api.md`](../admin/reload-api.md).
+To reload after editing the database outside the admin UI, see
+[`admin/reload-api.md`](../admin/reload-api.md).
 
 ## Where the protocol lives
 
-The tunnel's **wire protocol** and the **tunnel client** are the
-published crate [`pangolin-tun`](https://crates.io/crates/pangolin-tun),
-developed in `github.com/cnlangzi/pangolin-tun`. This repository
-consumes it from crates.io — the same way it consumes `knownbots` and
-`badbots` — so the two ends of the protocol are versioned together
-with the crate and a second implementation of the protocol has
-something published to build against.
+The published [`pangolin-tun`](https://crates.io/crates/pangolin-tun)
+crate defines the **wire protocol** and implements the **tunnel client**.
+It is developed in `github.com/cnlangzi/pangolin-tun` and used here as a
+crates.io dependency. Both ends of the tunnel share the crate's protocol
+version, and other implementations can use it as a reference.
 
-What stays in this repository is the **gateway's** side of the tunnel
-(`crates/ngx/src/tunnel/`) and the **tun's configuration and binary**
-(`crates/tun/`): the accept loops, the token validation, the session
-registry and the pingora L4 connector are the gateway's own code, and
-`tun.yml` is the operator's file. The crate carries the codecs, the
-two transports, the trust-on-first-use pin store and the client
-itself; the `tun` binary hands it typed values and runs it.
+This repository implements the gateway side (`crates/ngx/src/tunnel/`):
+the accept loops, token validation, session registry, and Pingora L4
+connector. The tunnel client binary (`crates/tun/`) reads `tun.yml` and
+passes the parsed settings to the crate. The crate provides the codecs,
+transports, trust-on-first-use pin store, and client implementation.
 
 A contract test (`tests/src/pangolin_tun_dependency.rs`) pins the
 dependency: it fails the build if a second copy of the protocol ever

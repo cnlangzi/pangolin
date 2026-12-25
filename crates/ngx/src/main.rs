@@ -1,4 +1,4 @@
-//! Pangolin gateway (ngx) — public-facing HTTP/WebSocket proxy.
+//! Entry point for the Pangolin reverse proxy.
 //!
 //! Startup architecture (see also `runtime.rs`):
 //!
@@ -108,18 +108,18 @@ pub(crate) const DB_PATH: &str = "pangolin.db";
 
 #[derive(Parser, Debug)]
 #[command(name = "ngx")]
-#[command(about = "Pangolin gateway — public-facing HTTP/WebSocket proxy")]
+#[command(about = env!("CARGO_PKG_DESCRIPTION"))]
 // The release workflow asserts that `--version` reports the tag the
 // binary was built from (see docs/release.md), so the string is the
 // workspace version behind a `v` — the same shape as the release tag
 // and the published archive name.
 #[command(version = concat!("v", env!("CARGO_PKG_VERSION")))]
 struct Args {
-    /// Path to config file (default: ./ngx.yml)
+    /// Path to the gateway configuration file.
     #[arg(short, long, default_value = "ngx.yml")]
     config: PathBuf,
 
-    /// Check the configuration and exit, without serving anything.
+    /// Validate the configuration without starting the gateway.
     ///
     /// The check parses the configuration, opens the database,
     /// verifies the cert dir and builds the SNI callback — the steps
@@ -149,7 +149,7 @@ struct Args {
     #[arg(long, hide = true)]
     generation: bool,
 
-    /// Ask the running gateway to hand over to a new generation.
+    /// Request a graceful reload of the running gateway.
     ///
     /// The command sends `SIGUSR2` to the supervisor and exits; the
     /// handover itself is asynchronous. The gateway has to be running
@@ -157,7 +157,7 @@ struct Args {
     #[arg(long, conflicts_with_all = ["check", "status", "generation"])]
     reload: bool,
 
-    /// Report the state of the running gateway.
+    /// Show the status of the running gateway.
     ///
     /// Prints the supervisor's process number and the generation's
     /// (with its status: `ok` or `draining`).

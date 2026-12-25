@@ -1,16 +1,16 @@
 # Database Schema
 
-Every table the gateway keeps in its SQLite database, field by field.
+Column reference for the gateway's SQLite database.
 
 The schema is created and migrated by [refinery](https://github.com/rust-db/refinery)
 from the SQL files in `crates/pangolin-core/migrations/`. The files are
-embedded into the `pangolin-ngx` binary at compile time and applied in order
-on every start; see [migrations.md](migrations.md) for the mechanism and the
-version history.
+embedded in the `pangolin-ngx` binary at compile time. On startup, the
+gateway applies pending migrations in order. See [migrations.md](migrations.md)
+for the migration process and version history.
 
-Read this document when you need to know what a column means, not what the
-admin UI calls it. The admin UI is the intended way to change this data —
-the tables hold state the gateway reads on every request.
+This reference describes stored values, which may differ from admin UI
+labels. Use the admin UI to change local settings. The gateway derives its
+request-time indexes from the database.
 
 ## Conventions
 
@@ -28,13 +28,11 @@ the tables hold state the gateway reads on every request.
   `sites.name` — is a plain column the code resolves itself. A row whose
   parent is missing is therefore dropped when the routing index is built,
   rather than refused by the database.
-- **Natural keys.** Every table that identifies a thing uses its natural
-  name as the primary key. There are no surrogate `id INTEGER` columns —
-  except in the two singleton tables, where the constant `id = 1` is the
-  whole point (a second row fails a `CHECK` constraint loudly).
-- **JSON-in-TEXT** is used for two things: the per-kind DNS provider
-  credential blob (`dns_providers.config`) and the SAN list of a
-  certificate (`certs.sans`). Both are opaque to SQL.
+- **Natural keys.** Entity tables use natural primary keys. Singleton
+  tables use `id = 1`; a `CHECK` constraint prevents another row.
+- **JSON stored as TEXT.** `dns_providers.config` holds credentials for
+  the provider type, and `certs.sans` holds a certificate's SAN list.
+  Pangolin treats both as opaque values in SQL.
 
 ## The tables at a glance
 
@@ -49,7 +47,7 @@ the tables hold state the gateway reads on every request.
 | [`site_rate_limits`](#site_rate_limits) | One site's rate-limit policy |
 | [`ip_rules`](#ip_rules) | Global / per-site IP allow and block rules |
 | [`site_rate_limit_bots`](#site_rate_limit_bots) | The known bots *not* exempt on a site |
-| [`site_providers`](#site_providers) | Per-site front-CDN override (singleton per site) |
+| [`site_providers`](#site_providers) | Per-site CDN or load balancer override (one row per site) |
 | [`site_origin_allow`](#site_origin_allow) | Manual source ranges allowed to reach the origin |
 | [`provider_ip_lists`](#provider_ip_lists) | The ranges a provider publishes |
 | [`badbots_config`](#badbots_config) | IP-reputation settings (singleton) |
@@ -163,12 +161,12 @@ The global settings, in a singleton row.
 | Column | Type | Purpose |
 | --- | --- | --- |
 | `id` | INTEGER PRIMARY KEY CHECK (id = 1) | Always `1`. The `CHECK` makes a second row an error rather than a silent duplicate. |
-| `provider` | TEXT NOT NULL DEFAULT `'direct'` | Which front CDN or load balancer sits in front of the gateway: `direct` (the TCP peer is the visitor), `cloudflare`, `fastly`, `cloudfront`, `bunny`, `akamai`, `azure_front_door`, `cdn77`, `aliyun`, `aliyun_esa`, `tencent_cdn`, `edgeone` or `custom_lb`. The `CHECK` constraint allows exactly these thirteen (V22 widened it from three). |
+| `provider` | TEXT NOT NULL DEFAULT `'direct'` | `direct` for a direct deployment (the TCP peer address is the client IP), or the CDN or load balancer in front of Pangolin: `cloudflare`, `fastly`, `cloudfront`, `bunny`, `akamai`, `azure_front_door`, `cdn77`, `aliyun`, `aliyun_esa`, `tencent_cdn`, `edgeone`, or `custom_lb`. The `CHECK` constraint allows exactly these thirteen values (up from three in V22). |
 | `pgl_headers_enabled` | INTEGER NOT NULL DEFAULT 1 | Master switch for the four `P-*` gateway headers. When `0` the headers are still stripped from the incoming request but nothing is written back. |
-| `client_ip_header` | TEXT | The header carrying the visitor's IP. Only consulted in `custom_lb` mode. |
-| `client_country_header` | TEXT | The header carrying the visitor's country. Only consulted in `custom_lb` mode. |
-| `client_region_header` | TEXT | The header carrying the visitor's region. Only consulted in `custom_lb` mode. |
-| `origin_guard_enabled` | INTEGER NOT NULL DEFAULT 0 | The global default of the origin guard: whether a site that does not override it refuses requests whose TCP peer is outside its allowlist. |
+| `client_ip_header` | TEXT | Provider header containing the client IP (`custom_lb` only). |
+| `client_country_header` | TEXT | Provider header containing the client country (`custom_lb` only). |
+| `client_region_header` | TEXT | Provider header containing the client region (`custom_lb` only). |
+| `origin_guard_enabled` | INTEGER NOT NULL DEFAULT 0 | Global default for origin protection. A site that inherits this setting uses it to determine whether to reject requests from TCP peers outside its allowlist. |
 | `revision` | INTEGER NOT NULL DEFAULT 1 | The node's own version of the row. It goes up by one when the **content** really changes; a write that changes nothing leaves it alone. |
 | `synced_revision` | INTEGER NOT NULL DEFAULT 0 | The value `revision` had when the dashboard's last write landed. `revision == synced_revision` means the row still holds what the dashboard pushed — every field of this row is one the dashboard manages; `0` means "never synchronised". |
 | `updated_at` | TEXT NOT NULL | RFC-3339 UTC timestamp of the last write. |
@@ -252,7 +250,7 @@ a row whose columns are all `NULL`.
 | `client_ip_header` | TEXT | The header the load balancer sets for the visitor's IP (`custom_lb` only). `NULL` inherits. |
 | `country_header` | TEXT | The header for the visitor's country. `NULL` inherits. |
 | `region_header` | TEXT | The header for the visitor's region. `NULL` inherits. |
-| `origin_guard_enabled` | INTEGER | The origin-guard switch for this site: `NULL` inherits, `0` off, `1` on. |
+| `origin_guard_enabled` | INTEGER | Origin protection for this site: `NULL` inherits the global setting, `0` disables it, and `1` enables it. |
 | `updated_at` | TEXT NOT NULL | RFC-3339 UTC timestamp of the last write. |
 
 ## `site_origin_allow`
@@ -316,18 +314,16 @@ configured and takes a new one to replace it.
 
 ## `api_config`
 
-The dashboard channel's settings, in a singleton row. There is **no
-listen address** any more: since issue #262 the gateway dials **out**
-to the dashboard and exposes no management port. What is here is
-everything the operator may need to change without restarting the
-gateway: the node's own key, the organisation's access token and the
-dashboard's API base address.
+Settings for the optional dashboard channel, stored in a singleton row.
+The gateway connects to the dashboard and exposes no management listener
+(issue #262). Operators can update the node key, the organization's
+access token, and the dashboard API base address without restarting.
 
 | Column | Type | Purpose |
 | --- | --- | --- |
 | `id` | INTEGER PRIMARY KEY CHECK (id = 1) | Always `1`. |
 | `node_key` | TEXT NOT NULL | The node's own key on the channel, **in cleartext**. The gateway generates it (32 bytes, base64url without padding) when the column is empty and keeps it; the dashboard only records it. It travels in the `Authorization` header of every request. The operator does not type one — the operator may only **rotate** it (issue #368). Empty means "the node has no key yet" — the settings page fills it on the operator's first save, and the channel fills it as a fallback if the row was written by hand. |
-| `access_token` | TEXT NOT NULL | The organisation's **enrolment** token, issued by the dashboard. The node presents it on the connect request; the dashboard registers the node key it finds in the `Authorization` header. An already-enrolled node does not depend on it any more. Empty means "not configured". |
+| `access_token` | TEXT NOT NULL | The organization's **enrollment** token, issued by the dashboard. The node sends it on the connect request, and the dashboard registers the node key from `Authorization`. The token is not required after enrollment. Empty means "not configured". |
 | `dash_api` | TEXT NOT NULL | The dashboard's API base address the node dials out to. Empty means "use the built-in default" (`https://dash.kynocdn.com/api/v1/`). |
 | `is_cluster` | INTEGER NOT NULL DEFAULT 0 | The node's **runtime mode** (issue #371): `0` is the standalone mode — the node issues its certificates itself and never dials the dashboard — and `1` is a cluster node: it dials the dashboard, asks for a permit before every issuance and shares the result with the fleet. Any non-zero value is read as `true`. The mode is not a configuration key: the operator changes it on the `/settings` page. |
 | `updated_at` | TEXT NOT NULL | RFC-3339 UTC timestamp of the last write. |
@@ -339,7 +335,7 @@ new name, and nothing has to be written for that.
 The row is seeded on the gateway's first boot with empty credentials — a
 gateway that was never configured does not dial the dashboard at all,
 and serves the traffic as usual. The operator sets the access token
-(or a node key of their own) and the dash API on the node's `/settings`
+(or a node key of their own) and the dashboard API address on the node's `/settings`
 page ("Dashboard" tab).
 
 Both credentials are **credentials**: they are stored as they are
@@ -355,11 +351,9 @@ The **column order** follows the append-only migrations: `V20` drops
 `is_cluster`, so the physical order is `id, dash_api, updated_at,
 node_key, access_token, is_cluster`. The order carries no meaning.
 
-`V21` **derives** the mode from the facts the row already carried: a
-row with a node key or an access token was dialling the dashboard
-before the migration, so it becomes a cluster node; a row without any
-credential never dialled, so it stays standalone. The upgrade changes
-no node's behaviour.
+`V21` derives the mode from the stored credentials. A row with a node key
+or access token becomes a cluster node; a row with neither stays standalone.
+This preserves whether the gateway connects to the dashboard.
 
 The old shared token — the secret both sides used under the v3 channel —
 is **not** carried over: `V20` drops it. The dashboard does not know it

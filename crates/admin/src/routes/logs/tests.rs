@@ -99,9 +99,9 @@ async fn render_bots_with_empty_stats_returns_valid_html() {
         .to_bytes();
     let html = String::from_utf8(body.to_vec()).expect("utf-8");
     // Page shell always renders — even with zero bot traffic.
-    assert!(html.contains("Bot Logs"), "page title missing: {html}");
+    assert!(html.contains("Bot logs"), "page title missing: {html}");
     assert!(
-        html.contains("<title>Bot Logs"),
+        html.contains("<title>Bot logs"),
         "base.html layout not applied: {html}"
     );
     assert!(html.contains("Bots</a>"), "nav Bots link missing: {html}");
@@ -407,11 +407,11 @@ fn bots_page_shows_a_stopped_jsonl_writer() {
         dropped: 0,
     });
     assert!(
-        html.contains("Stopped: automatic repair failed after 5 restart(s)"),
+        html.contains(&Lang::En.tf("common.writer_failed", [("n", 5)])),
         "the failed writer must be visible: {html}"
     );
     assert!(
-        html.contains("Restarted 5 time(s)"),
+        html.contains(&Lang::En.tf("common.writer_restarted", [("n", 5)])),
         "the restart count must be visible: {html}"
     );
 }
@@ -433,7 +433,7 @@ fn bots_page_shows_a_running_jsonl_writer() {
         "the running writer must be visible: {html}"
     );
     assert!(
-        !html.contains("Stopped: automatic repair failed"),
+        !html.contains(">Stopped"),
         "a healthy writer must not render the failure text: {html}"
     );
 }
@@ -451,7 +451,7 @@ fn bots_page_shows_the_dropped_entries() {
         dropped: 12,
     });
     assert!(
-        html.contains("Queue was full; dropped 12 entry(s)"),
+        html.contains(&Lang::En.tf("common.writer_dropped", [("n", 12)])),
         "the dropped entries must be visible: {html}"
     );
 }
@@ -481,11 +481,11 @@ fn bots_page_shows_the_saturation_banner() {
         },
     );
     assert!(
-        html.contains("7 record(s) were dropped"),
+        html.contains("Records omitted from the table and pair count: 7"),
         "the dropped count must be visible: {html}"
     );
     assert!(
-        html.contains("50000-pair cap"),
+        html.contains("50000 bot–host pairs"),
         "the cap must be visible: {html}"
     );
     assert!(
@@ -507,7 +507,7 @@ fn bots_page_hides_the_saturation_banner_without_drops() {
         dropped: 0,
     });
     assert!(
-        !html.contains("record(s) were dropped"),
+        !html.contains("The table reached its limit"),
         "no banner without dropped records: {html}"
     );
 }
@@ -539,7 +539,7 @@ fn bots_page_shows_the_saturation_banner_in_chinese() {
         "the Chinese banner must be rendered: {html}"
     );
     assert!(
-        !html.contains("record(s) were dropped"),
+        !html.contains("The table reached its limit"),
         "the English banner must not leak into the Chinese page: {html}"
     );
 }
@@ -565,11 +565,11 @@ fn referers_page_shows_the_saturation_banner() {
         },
     );
     assert!(
-        html.contains("7 record(s) were dropped process-wide"),
+        html.contains("Records dropped across the gateway: 7"),
         "the dropped count must be visible: {html}"
     );
     assert!(
-        html.contains("50000-pair cap"),
+        html.contains("50000 referrer–host pairs"),
         "the cap must be visible: {html}"
     );
     assert!(
@@ -590,7 +590,7 @@ fn referers_page_hides_the_saturation_banner_without_drops() {
         dropped: 0,
     });
     assert!(
-        !html.contains("record(s) were dropped"),
+        !html.contains("The table reached its limit"),
         "no banner without dropped records: {html}"
     );
 }
@@ -612,7 +612,7 @@ async fn bots_page_shows_the_saturation_banner_for_a_saturated_table() {
         .expect("render_bots should succeed with a saturated table");
     let html = response_html(resp).await;
     assert!(
-        html.contains("record(s) were dropped"),
+        html.contains("Records omitted from the table and pair count: 1"),
         "the saturation must be visible on the page: {html}"
     );
 }
@@ -659,7 +659,7 @@ fn referers_page_shows_a_stopped_jsonl_writer() {
         dropped: 0,
     });
     assert!(
-        html.contains("Stopped: automatic repair failed after 5 restart(s)"),
+        html.contains(&Lang::En.tf("common.writer_failed", [("n", 5)])),
         "the failed writer must be visible: {html}"
     );
 }
@@ -719,7 +719,7 @@ fn logs_template_renders_minimal_shell() {
         },
     };
     let html = tmpl.render().expect("LogsTemplate render");
-    assert!(html.contains("Access Logs"));
+    assert!(html.contains("Access logs"));
     assert!(html.contains("EventSource"));
 }
 
@@ -774,7 +774,7 @@ fn logs_page_shows_a_stopped_jsonl_writer() {
     };
     let html = tmpl.render().expect("LogsTemplate render");
     assert!(
-        html.contains("Stopped: automatic repair failed after 5 restart(s)"),
+        html.contains(&Lang::En.tf("common.writer_failed", [("n", 5)])),
         "the failed writer must be visible: {html}"
     );
 }
@@ -807,7 +807,7 @@ fn tun_logs_template_renders_minimal_shell() {
         lang: Lang::En,
     };
     let html = tmpl.render().expect("TunLogsTemplate render");
-    assert!(html.contains("Tun Logs"));
+    assert!(html.contains("Tunnel logs"));
     assert!(html.contains("/api/logs/tun/stream"));
     assert!(html.contains("EventSource"));
 }
@@ -827,7 +827,7 @@ fn bot_template_renders_minimal_shell() {
         lang: Lang::En,
     };
     let html = tmpl.render().expect("BotLogsTemplate render");
-    assert!(html.contains("Bot Logs"));
+    assert!(html.contains("Bot logs"));
     assert!(html.contains("EventSource"));
     assert!(html.contains("href=\"/logs/bots/history\""));
     assert!(html.contains("href=\"/logs/bots/stats\""));
@@ -901,9 +901,12 @@ async fn render_bots_shows_the_verification_status_panel() {
         "verification panel missing: {html}"
     );
     // The three counts, each labelled.
-    assert!(html.contains("ready"), "ready count missing: {html}");
-    assert!(html.contains("cold"), "cold count missing: {html}");
-    assert!(html.contains("failed"), "failed count missing: {html}");
+    assert!(html.contains("Ready ·"), "ready count missing: {html}");
+    assert!(
+        html.contains("Not downloaded ·"),
+        "cold count missing: {html}"
+    );
+    assert!(html.contains(" Failed"), "failed count missing: {html}");
     // No list was ever downloaded in a test process, so the
     // URL-backed bots are cold — and cold means "this bot's
     // traffic would never reach this page".
@@ -968,7 +971,7 @@ fn verification_panel_lists_failures_and_config_errors_only() {
     );
     // No overflow → no overflow line.
     assert!(
-        !html.contains("RDNS lookups dropped"),
+        !html.contains(Lang::En.t("bots.rdns_dropped_before").as_ref()),
         "overflow line must be hidden at zero: {html}"
     );
 }
@@ -1013,7 +1016,7 @@ fn verification_panel_shows_the_rdns_overflow_only_when_non_zero() {
     let html = render_bots_with_health(health);
 
     assert!(
-        html.contains("RDNS lookups dropped"),
+        html.contains(Lang::En.t("bots.rdns_dropped_before").as_ref()),
         "overflow line missing: {html}"
     );
     assert!(html.contains(">7<"), "overflow count missing: {html}");
@@ -1082,20 +1085,17 @@ fn verification_panel_badges_the_bot_lists_that_are_not_ready() {
         "the not-ready badge missing: {html}"
     );
     assert!(
-        html.contains("bot lists not ready"),
+        html.contains(Lang::En.t("bots.not_ready_label").as_ref()),
         "the badge label missing: {html}"
     );
     // The count is rendered as the badge's own number …
     assert!(
-        html.contains(">2</span> bot lists not ready"),
+        html.contains(&format!(">2</span> {}", Lang::En.t("bots.not_ready_label"))),
         "the badge count missing: {html}"
     );
     // … and the badge states the consequence.
     assert!(
-        html.contains(
-            "A bot whose address list is missing or whose last refresh failed may fail closed: \
-                 its traffic stays out of the log and it gets no rate-limit exemption."
-        ),
+        html.contains("qualify for a rate-limit exemption."),
         "the badge tooltip missing: {html}"
     );
 }
@@ -1111,7 +1111,7 @@ fn verification_panel_badge_counts_a_single_not_ready_bot() {
         "the not-ready badge missing: {html}"
     );
     assert!(
-        html.contains("bot lists not ready"),
+        html.contains(Lang::En.t("bots.not_ready_label").as_ref()),
         "the badge label missing: {html}"
     );
 }
@@ -1119,7 +1119,7 @@ fn verification_panel_badge_counts_a_single_not_ready_bot() {
 /// A failed bot whose cached prefix set is still loaded keeps
 /// verifying — it is *not* fail-closed. It is still counted as
 /// not ready, because its refresh failed and that has to stay
-/// visible; the badge's tooltip says "may fail closed" for
+/// visible; the badge's tooltip says verification may be unavailable for
 /// exactly this case.
 #[test]
 fn verification_panel_badge_counts_a_failed_bot_that_still_holds_its_cache() {
@@ -1165,7 +1165,7 @@ fn verification_panel_omits_the_badge_when_every_list_is_loaded() {
         "no badge when every list is loaded: {html}"
     );
     assert!(
-        !html.contains("bot lists not ready"),
+        !html.contains(Lang::En.t("bots.not_ready_label").as_ref()),
         "no badge when every list is loaded: {html}"
     );
 }
@@ -1181,7 +1181,7 @@ fn verification_panel_omits_the_badge_without_a_verifier() {
         "no badge without a verifier: {html}"
     );
     assert!(
-        !html.contains("bot lists not ready"),
+        !html.contains(Lang::En.t("bots.not_ready_label").as_ref()),
         "no badge without a verifier: {html}"
     );
 }
@@ -1437,8 +1437,8 @@ async fn render_bots_history_with_empty_dir_renders_empty_state() {
     let html = String::from_utf8(body.to_vec()).expect("utf-8");
 
     // Page shell — header + sub-nav.
-    assert!(html.contains("Bot Logs"), "page title missing: {html}");
-    assert!(html.contains("<title>Bot Logs"));
+    assert!(html.contains("Bot logs"), "page title missing: {html}");
+    assert!(html.contains("<title>Bot logs"));
     // Sub-nav: Live link is present but History tab is the active one.
     assert!(html.contains("Live</a>"), "Live sub-nav missing: {html}");
     assert!(
@@ -1710,7 +1710,7 @@ async fn history_page_no_error_banner_on_success() {
         .to_bytes();
     let html = String::from_utf8(body.to_vec()).expect("utf-8");
     assert!(
-        !html.contains("Query failed"),
+        !html.contains(Lang::En.t("bots.query_failed").as_ref()),
         "error banner should not render on success: {html}"
     );
 }
@@ -1809,7 +1809,7 @@ async fn history_stats_page_rolls_up_selected_host() {
         "stats date link must keep the selected host: {html}"
     );
     assert!(
-        html.contains("<title>Bot Logs — Stats"),
+        html.contains("<title>Bot logs — Stats"),
         "stats page must be its own document: {html}"
     );
     assert!(
@@ -2318,15 +2318,16 @@ async fn render_referers_with_empty_stats_returns_valid_html() {
     assert_eq!(resp.status(), http::StatusCode::OK);
 
     let html = response_html(resp).await;
-    assert!(html.contains("Referer Logs"), "page title missing: {html}");
+    assert!(html.contains("Referral logs"), "page title missing: {html}");
     assert!(
-        html.contains("<title>Referer Logs"),
+        html.contains("<title>Referral logs"),
         "base.html layout not applied: {html}"
     );
     assert!(
-        html.contains("Referers</a>"),
-        "nav Referers link missing: {html}"
+        html.contains("Referrals</a>"),
+        "nav Referrals link missing: {html}"
     );
+    assert!(html.contains("<code>Referer</code>"), "HTTP header renamed");
     assert!(!html.contains("__CSRF__"), "csrf placeholder leaked");
     assert!(
         html.contains("Waiting for external referral traffic"),
@@ -2350,7 +2351,7 @@ async fn render_referers_history_with_empty_dir_renders_empty_state() {
     assert_eq!(resp.status(), http::StatusCode::OK);
 
     let html = response_html(resp).await;
-    assert!(html.contains("Referer Logs"), "page title missing: {html}");
+    assert!(html.contains("Referral logs"), "page title missing: {html}");
     assert!(
         html.contains("No JSONL files yet"),
         "empty date sidebar missing: {html}"
@@ -2548,7 +2549,7 @@ async fn referer_pages_never_say_the_feature_is_disabled() {
             "the ordinary page must render, not a disabled notice: {html}"
         );
         assert!(
-            html.contains("Referer Logs"),
+            html.contains("Referral logs"),
             "the ordinary page must render: {html}"
         );
     }
@@ -2986,11 +2987,11 @@ fn referers_summary_fragment_shows_the_saturation_banner() {
     };
     let html = tmpl.render().expect("RefererLogsSummaryView render");
     assert!(
-        html.contains("7 record(s) were dropped process-wide"),
+        html.contains("Records dropped across the gateway: 7"),
         "the dropped count must be visible in the fragment: {html}"
     );
     assert!(
-        html.contains("50000-pair cap"),
+        html.contains("50000 referrer–host pairs"),
         "the cap must be visible in the fragment: {html}"
     );
 }
@@ -3253,7 +3254,7 @@ async fn access_history_page_without_a_file_shows_the_empty_state() {
         "the empty result must show: {html}"
     );
     assert!(
-        !html.contains("Query failed"),
+        !html.contains(Lang::En.t("logs.query_failed").as_ref()),
         "a missing file is not an error: {html}"
     );
 }
@@ -3550,7 +3551,7 @@ async fn access_history_page_shows_no_results_for_an_invalid_status() {
         "an invalid status must not widen the view: {html}"
     );
     assert!(
-        !html.contains("Query failed"),
+        !html.contains(Lang::En.t("logs.query_failed").as_ref()),
         "an invalid status is not an error: {html}"
     );
 }

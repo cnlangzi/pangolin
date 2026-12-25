@@ -1,10 +1,9 @@
-# pangolin-ngx config (auto-loaded because the binary's --config
-# default is `ngx.yml`).
+# Pangolin gateway configuration. The gateway reads `ngx.yml` by
+# default; use `--config` to load a different file.
 #
-# The top level of this file IS the proxy config — there is no
-# `proxy:` wrapper. The `[tunnel]` sub-section is the endpoint that tun
-# clients connect into. Other features (admin UI, ACME certs, logging)
-# each have their own sub-section.
+# Gateway settings are at the top level, with no `proxy:` wrapper.
+# The `tunnel` section configures the listener for tunnel clients.
+# The admin UI, ACME, and logs have separate sections.
 #
 # Every field is optional — all sections have `#[serde(default)]` in
 # crates/pangolin-core/src/config.rs. This file lists every field the
@@ -257,7 +256,7 @@ provider:
   ip_refresh_interval_secs: 3600
 
 # The IP reputation check (issue #141) has NO section here on purpose:
-# it is configured in the database and edited from the dashboard
+# it is configured in the database and edited from the admin UI
 # (`/settings`), because the only credential it carries is a provider
 # API key and a key in this file ends up in backups and in shell
 # history. It is on by default — a throttled client whose address the
@@ -274,8 +273,8 @@ tls:
                         # See TlsConfig docs in crates/pangolin-core/src/config.rs.
   enable_h3: true       # serve HTTP/3 on the **same port number** as
                         # `addr.https`, over UDP.  Only the sites whose provider
-                        # is `direct` are served — a site behind a front CDN or
-                        # load balancer never sees the client.  The endpoint does
+                        # is `direct` are served. A CDN or load balancer in front
+                        # of Pangolin terminates client connections. The endpoint does
                         # not start when `addr.https` carries no port.
   # alt_svc_port: 8443  # the UDP port the **client** reaches, advertised in the
                         # `Alt-Svc` response header.  Unset by default: the

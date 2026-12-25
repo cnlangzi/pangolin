@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Pangolin tunnel node (tun) — connects to ngx, proxies customer traffic"
+description = "Pangolin tunnel client: connects private backends to a Pangolin gateway"
 
 [[bin]]
 name = "tun"

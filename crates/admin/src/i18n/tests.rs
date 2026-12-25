@@ -100,6 +100,29 @@ fn the_chinese_catalog_wins_over_the_english_one() {
 }
 
 #[test]
+fn operator_labels_distinguish_the_local_overview_from_fleet_management() {
+    for (key, english, chinese) in [
+        ("nav.dashboard", "Overview", "概览"),
+        ("settings.tab.dashboard", "Dashboard", "仪表盘"),
+        ("settings.origin_guard", "Origin protection", "源站防护"),
+        ("sites.form.origin_guard", "Origin protection", "源站防护"),
+        (
+            "sites.form.front_cdn",
+            "CDN or load balancer",
+            "CDN 或负载均衡器",
+        ),
+        ("sites.form.backend_url", "Backend", "后端地址"),
+        ("nav.rate_limit", "Rate limiting", "限速"),
+        ("bots.title", "Bot logs", "爬虫日志"),
+        ("referers.title", "Referral logs", "来源日志"),
+        ("certs.list.title", "TLS certificates", "TLS 证书"),
+    ] {
+        assert_eq!(Lang::En.t(key).as_ref(), english, "{key}");
+        assert_eq!(Lang::ZhCn.t(key).as_ref(), chinese, "{key}");
+    }
+}
+
+#[test]
 fn tf_substitutes_named_placeholders() {
     // Normal substitution.
     assert_eq!(Lang::En.tf("time.seconds_ago", [("n", 5)]), "5s ago");
