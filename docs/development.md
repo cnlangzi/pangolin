@@ -458,37 +458,52 @@ other.
 
 ## The CI job graph
 
-The pull-request workflow runs the workspace's test tiers in stages:
-the cheap gate first, and every test exactly once.
+The pull-request workflow has one gate and three jobs that consume
+what it produces: every test exactly once, and the expensive phases
+behind the gate.
 
 ```
-lint ─┬─ build ─┬─ packaging          needs: [build]
-      │         └─ smoke-cross        needs: [build, tests]     ┐ stage 3, in parallel
-      └─ tests ─┴─ e2e                needs: [build, tests]     ┘
+lint-build ─┬─ packaging    needs: [lint-build]
+            ├─ smoke-cross  needs: [lint-build]
+            └─ e2e          needs: [lint-build]
 ```
 
 | Job | Check name | Runs | Test tier |
 | --- | --- | --- | --- |
-| `lint` | Lint (fmt + clippy + test) | `make lint` | unit tier, hermetic tier, client-side tier |
-| `build` | Build (release compile) | `make build` | — |
-| `tests` | Integration tests | `cargo test -p pangolin-core --test allocations` and `cargo test -p ngx --test allocations --test cert_link` | integration-target tier |
+| `lint-build` | Lint + tests + build (gate + release compile) | `make lint`, then `cargo test -p pangolin-core --test allocations` and `cargo test -p ngx --test allocations --test cert_link`, then `make build` | unit tier, hermetic tier, client-side tier, integration-target tier |
+| `packaging` | Packaging (apt + rpm) | the gate's artifact | — |
 | `smoke-cross` | Compile smoke (`<slug>`) | `cargo build` on all four entries, `cargo test -p tun` on the `windows-amd64` one | the tun's unit tests on Windows |
-| `e2e` | E2E tests (Pebble) | the build job's artifact, then `cargo test -p pangolin-integration-tests --features integration --lib` and `cargo test -p ngx --features integration --test acme` | e2e tier, hermetic tier, ACME tier |
-| `packaging` | Packaging (apt + rpm) | unchanged | — |
+| `e2e` | E2E tests (Pebble) | the gate's artifact, then `cargo test -p pangolin-integration-tests --features integration --lib` and `cargo test -p ngx --features integration --test acme` | e2e tier, hermetic tier, ACME tier |
 
-A pull request that fails the lint gate costs the gate and nothing
-else: the other five jobs never start, so a red pull request spends
-no runner-minutes on the macOS/Windows compile smoke, on the e2e suite
-or on the Windows unit tests. The packaging job waits only for the
-artifact it packages, so it runs alongside the third stage instead of
-behind it.
+The `lint-build` gate carries the three phases in the order the pull
+request needs them: the lint phase (`make lint`), the integration-test
+phase and the release compile (`make build`). A lint or an
+integration-test failure stops the release compile, so a red pull
+request never pays for it and never uploads an artifact. The three
+phases share one checkout, one toolchain install and one cargo cache,
+so the release compile starts from the tree the lint phase warmed
+instead of a cold `target/`.
 
-The `tests` job names every integration-test target under
-`crates/<crate>/tests/` explicitly, and `tests/src/ci_jobs.rs` pins
-that: a target no command names would never run, and a target two
-commands name would run twice. The hermetic tier runs twice — in the
-lint job and in the e2e job — because it shares a lib target with the
-e2e tier and cargo cannot select the modules behind a feature.
+A pull request that fails the gate costs the gate and nothing else:
+the other three jobs never start, so a red pull request spends no
+runner-minutes on the macOS/Windows compile smoke, on the e2e suite or
+on the Windows unit tests.
+
+Every Linux job runs on `ubuntu-22.04`: the release compile records
+the glibc floor of the image it ran on (2.35), and the packages
+install that binary on `debian:12` (2.36) and `rockylinux:9` (2.34).
+One image also means one cargo cache family — the keys name the image
+literally, because `runner.runs-on` is not a property of the runner
+context and evaluates to the empty string.
+
+The gate names the integration-test targets under
+`crates/<crate>/tests/` explicitly — every one of them except the
+ACME tier, which needs the Pebble service and stays in the e2e job —
+and `tests/src/ci_jobs.rs` pins that: a target no command names
+would never run, and a target two commands name would run twice. The
+hermetic tier runs twice — in the gate and in the e2e job — because it
+shares a lib target with the e2e tier and cargo cannot select the
+modules behind a feature.
 
 ---
 
@@ -500,10 +515,10 @@ the behavior:
 
 | Tier | Where it lives | What it needs | Where it runs in CI |
 | --- | --- | --- | --- |
-| Unit test | `#[cfg(test)] mod tests;` in the module under test, with the tests in a sibling `tests.rs` (see [Where a unit test lives](#where-a-unit-test-lives)) | nothing — pure-logic functions, parsers, helpers, the shared `pangolin_core::is_streaming_request`-style heuristics | the `lint` job; the tun's unit tests also run in the `smoke-cross` matrix, on Windows |
-| Integration test | `tests/src/<topic>.rs` | in-process only — the `harness.rs` helpers (`init_pangolin_db`, `seed_site`, …) without spawning the binary | the `lint` job for the modules that need no feature, the `e2e` job for the ones behind `integration` |
+| Unit test | `#[cfg(test)] mod tests;` in the module under test, with the tests in a sibling `tests.rs` (see [Where a unit test lives](#where-a-unit-test-lives)) | nothing — pure-logic functions, parsers, helpers, the shared `pangolin_core::is_streaming_request`-style heuristics | the `lint-build` gate; the tun's unit tests also run in the `smoke-cross` matrix, on Windows |
+| Integration test | `tests/src/<topic>.rs` | in-process only — the `harness.rs` helpers (`init_pangolin_db`, `seed_site`, …) without spawning the binary | the `lint-build` gate for the modules that need no feature, the `e2e` job for the ones behind `integration` |
 | E2E test | `real_e2e_*` in `tests/src/` | the real `pangolin-ngx` / `pangolin-tun` binaries, real TCP, real ACME, real filesystem, real signal | the `e2e` job |
-| Client-side test | `tests/js/*.test.js` | node — the admin UI has no browser automation, so the test drives `assets/app.js` itself in a `vm` context with a DOM stub | the `lint` job |
+| Client-side test | `tests/js/*.test.js` | node — the admin UI has no browser automation, so the test drives `assets/app.js` itself in a `vm` context with a DOM stub | the `lint-build` gate |
 
 - The e2e tier is gated behind `--features integration`, so
   day-to-day `cargo test --lib` skips it.
@@ -512,8 +527,8 @@ the behavior:
   missing, so a machine without node can still run `make lint`; CI
   installs node, so the tests are enforced there.
 - The integration-test targets under `crates/<crate>/tests/` are a
-  fifth kind: they run in the `tests` job, which names every one of
-  them. See [The CI job graph](#the-ci-job-graph).
+  fifth kind: they run in the `lint-build` gate, which names every
+  one of them. See [The CI job graph](#the-ci-job-graph).
 
 ### Where a unit test lives
 

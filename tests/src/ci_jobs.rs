@@ -1,11 +1,13 @@
-//! The CI job graph and the test tiers it owns (issue #410).
+//! The CI job graph and the test tiers it owns (issue #415).
 //!
-//! The pull-request workflow runs the workspace's test tiers in
-//! stages: the lint gate first, the Linux phase second, the
-//! cross-platform phase third.  Every integration-test target under
-//! `crates/<crate>/tests/*.rs` has to be claimed by exactly one of
-//! the jobs' cargo commands — a target that no command names would
-//! never run, and a target that two of them name would run twice.
+//! The pull-request workflow has one gate and three jobs that
+//! consume what it produces: the `lint-build` gate carries the lint
+//! phase, the integration-test phase and the release compile in that
+//! order, and `packaging`, `smoke-cross` and `e2e` wait for it.
+//! Every integration-test target under `crates/<crate>/tests/*.rs`
+//! has to be claimed by exactly one of the jobs' cargo commands — a
+//! target that no command names would never run, and a target that
+//! two of them name would run twice.
 //!
 //! These tests need neither the `integration` feature nor a real
 //! binary: they parse the workflow and the Makefile, so they run in
@@ -61,6 +63,37 @@ fn run_of(step: &Value) -> &str {
     step.get("run").and_then(Value::as_str).unwrap_or("")
 }
 
+/// The `uses:` of a step — the empty string when the step has none.
+fn uses_of(step: &Value) -> &str {
+    step.get("uses").and_then(Value::as_str).unwrap_or("")
+}
+
+/// The index of the first step that `matches`.
+///
+/// The steps are located by what they do rather than by their
+/// position, so the assertion that follows is about the order and
+/// not about an index that a reordering would shift.
+fn step_index(steps: &[Value], what: &str, matches: impl Fn(&Value) -> bool) -> usize {
+    steps
+        .iter()
+        .position(matches)
+        .unwrap_or_else(|| panic!("the job has no {what} step"))
+}
+
+/// The value of a `with:` entry, as the workflow writes it.
+///
+/// A YAML number is read back as one — `toolchain: 1.96` is a float
+/// and `node-version: 22` an integer — so the entry is rendered
+/// instead of compared as a string.
+fn with_entry(step: &Value, key: &str) -> Option<String> {
+    let value = step.get("with")?.get(key)?;
+    Some(match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        other => format!("{other:?}"),
+    })
+}
+
 /// The `key:` of a job's cargo cache step.
 fn cache_key_of(job: &Value) -> String {
     job.get("steps")
@@ -103,6 +136,38 @@ fn cache_restore_keys_of(job: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Every cache key of a job: the `key:` of each `actions/cache`
+/// step it has, together with that step's `restore-keys:`.
+///
+/// A job may hold more than one cache step, so the keys are
+/// collected rather than the first one taken.
+fn cache_keys_of(job: &Value) -> Vec<String> {
+    let mut keys = Vec::new();
+    for step in steps_of(job) {
+        if !uses_of(&step).starts_with("actions/cache") {
+            continue;
+        }
+        let Some(with) = step.get("with") else {
+            continue;
+        };
+        if let Some(key) = with.get("key").and_then(Value::as_str) {
+            keys.push(key.to_string());
+        }
+        for restore in with
+            .get("restore-keys")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .lines()
+        {
+            let restore = restore.trim();
+            if !restore.is_empty() {
+                keys.push(restore.to_string());
+            }
+        }
+    }
+    keys
+}
+
 /// The `make` targets the steps of a job invoke.
 ///
 /// The target is the second word of the line, so `make build-css` is
@@ -120,6 +185,21 @@ fn make_targets(job: &Value) -> Vec<String> {
         }
     }
     targets
+}
+
+/// The jobs that name an integration-test target.
+fn claims_of<'a>(
+    commands: &'a [(String, String, String)],
+    package: &str,
+    target: &str,
+) -> Vec<&'a str> {
+    commands
+        .iter()
+        .filter(|(_, named_package, named_target)| {
+            named_package == package && named_target == target
+        })
+        .map(|(job, _, _)| job.as_str())
+        .collect()
 }
 
 /// The `cargo test` commands of the workflow: the job that runs them
@@ -214,25 +294,21 @@ fn recipe_of(makefile: &str, target: &str) -> String {
 
 /// The job graph the workflow has to carry.
 ///
-/// The lint gate comes first, the Linux phase waits for it, and the
-/// cross-platform phase waits for the Linux phase.  The packaging job
-/// waits for the artifact it packages and nothing else.
-const EXPECTED_NEEDS: [(&str, &[&str]); 6] = [
-    ("lint", &[]),
-    ("build", &["lint"]),
-    ("tests", &["lint"]),
-    ("packaging", &["build"]),
-    ("smoke-cross", &["build", "tests"]),
-    ("e2e", &["build", "tests"]),
+/// One gate and three jobs that consume what it produces: the gate
+/// waits for nothing, the other three wait for the gate.
+const EXPECTED_NEEDS: [(&str, &[&str]); 4] = [
+    ("lint-build", &[]),
+    ("packaging", &["lint-build"]),
+    ("smoke-cross", &["lint-build"]),
+    ("e2e", &["lint-build"]),
 ];
 
-/// The job graph is the stages the workflow runs in.
+/// The job graph is one gate and three consumers.
 ///
-/// A pull request that fails the lint gate must not spend runner
-/// minutes on the expensive phases, so every job but the gate waits
-/// for something.
+/// A pull request that fails the gate must not spend runner minutes
+/// on the expensive phases, so every job but the gate waits for it.
 #[test]
-fn the_ci_job_graph_has_the_staged_edges() {
+fn the_ci_job_graph_has_the_gate_edges() {
     let workflow = workflow();
     let actual: BTreeMap<String, Vec<String>> = jobs(&workflow)
         .iter()
@@ -251,25 +327,26 @@ fn the_ci_job_graph_has_the_staged_edges() {
 
     assert_eq!(
         actual, expected,
-        "the job graph changed: the lint gate comes first, the Linux \
-         phase waits for it, the cross-platform phase waits for the \
-         Linux phase, and the packaging job waits for its artifact"
+        "the job graph changed: the `lint-build` gate waits for \
+         nothing, and the packaging, smoke-cross and e2e jobs wait \
+         for the gate"
     );
 }
 
-/// No job may escape the lint gate.
+/// No job may escape the gate.
 #[test]
-fn every_job_but_the_lint_gate_waits_for_something() {
+fn every_job_but_the_gate_waits_for_the_gate() {
     let workflow = workflow();
     for (name, job) in jobs(&workflow) {
-        if name == "lint" {
+        if name == "lint-build" {
             continue;
         }
+        let needs = needs_of(&job);
         assert!(
-            job.get("needs").is_some(),
-            "the `{name}` job declares no `needs`: it would start \
-             before the lint gate and burn runner-minutes on a pull \
-             request that is already red"
+            needs.iter().any(|need| need == "lint-build"),
+            "the `{name}` job does not wait for the `lint-build` \
+             gate: it would start before the gate and burn \
+             runner-minutes on a pull request that is already red"
         );
     }
 }
@@ -359,44 +436,46 @@ fn the_smoke_cross_matrix_keeps_its_four_entries() {
     );
 }
 
-/// The three Ubuntu jobs share one cargo cache family, so the tests
-/// job restores the tree the lint job compiled.
+/// The Linux jobs share one cargo cache family, so the e2e job
+/// restores the tree the gate compiled.
+///
+/// The family names the runner image: a `target/` tree carries the
+/// binaries of the image it was built on, so a tree built on a newer
+/// image must not be restored into an older one.
 #[test]
-fn the_ubuntu_jobs_share_one_cargo_cache_family() {
+fn the_linux_jobs_share_one_cargo_cache_family() {
     let workflow = workflow();
     let jobs = jobs(&workflow);
 
-    for name in ["lint", "tests", "e2e"] {
+    for name in ["lint-build", "e2e"] {
         let key = cache_key_of(jobs.get(name).expect("the job"));
         assert!(
-            key.starts_with("${{ runner.os }}-cargo-1.96-"),
+            key.starts_with("${{ runner.os }}-ubuntu-22.04-cargo-1.96-"),
             "the `{name}` job's cache key `{key}` is not in the \
              shared family"
         );
     }
 
-    let restore = cache_restore_keys_of(jobs.get("tests").expect("the tests job"));
+    let restore = cache_restore_keys_of(jobs.get("e2e").expect("the e2e job"));
     assert!(
         restore
             .iter()
-            .any(|key| key == "${{ runner.os }}-cargo-1.96-"),
-        "the tests job has to restore the tree the lint job compiled, \
-         so its restore-keys carry the lint job's family prefix"
+            .any(|key| key == "${{ runner.os }}-ubuntu-22.04-cargo-1.96-"),
+        "the e2e job has to restore the tree the gate compiled, so \
+         its restore-keys carry the family's prefix"
     );
 }
 
-/// The tests job runs the integration-test targets — and only them.
+/// The gate names the integration-test targets — and only them.
+///
+/// The gate carries the lint phase and the release compile as well,
+/// but the two cargo commands below are the ones that own the
+/// `crates/<crate>/tests/` targets.
 #[test]
-fn the_tests_job_runs_the_integration_targets_and_nothing_else() {
+fn the_gate_names_the_integration_targets_and_nothing_else() {
     let workflow = workflow();
     let jobs = jobs(&workflow);
-    let job = jobs.get("tests").expect("the tests job");
-
-    assert_eq!(
-        job.get("name").and_then(Value::as_str),
-        Some("Integration tests"),
-        "the job that runs the integration-test targets is renamed"
-    );
+    let job = jobs.get("lint-build").expect("the gate job");
 
     let runs: Vec<String> = steps_of(job)
         .iter()
@@ -406,26 +485,316 @@ fn the_tests_job_runs_the_integration_targets_and_nothing_else() {
     assert!(
         runs.iter()
             .any(|run| run == "cargo test -p pangolin-core --test allocations"),
-        "the tests job has to run the core allocation target"
+        "the gate has to run the core allocation target"
     );
     assert!(
         runs.iter()
             .any(|run| run == "cargo test -p ngx --test allocations --test cert_link"),
-        "the tests job has to run the ngx allocation and cert-link targets"
+        "the gate has to run the ngx allocation and cert-link targets"
     );
     assert!(
         !runs
             .iter()
             .any(|run| run.contains("cargo test --workspace")),
-        "the tests job must not run the whole workspace again"
+        "the gate must not run the whole workspace again: the lint \
+         phase already does"
     );
     assert!(
         !runs.iter().any(|run| run.contains("--test acme")),
         "the ACME target belongs to the e2e job"
     );
+
+    // Every integration-test target the e2e job does not name is the
+    // gate's.  The ACME tier is the exception: it needs the Pebble
+    // service the gate does not run, so it stays in the e2e job.
+    let commands = cargo_commands(&workflow);
+    for (package, target) in integration_targets() {
+        let claims = claims_of(&commands, &package, &target);
+        if claims.contains(&"e2e") {
+            continue;
+        }
+        assert_eq!(
+            claims,
+            vec!["lint-build"],
+            "the integration-test target `{package}/{target}` has to \
+             be claimed by the gate"
+        );
+    }
 }
 
-/// The e2e job tests the binaries the build job compiled.
+/// The gate's step order is the gate.
+///
+/// The lint phase runs first, the integration-test phase second and
+/// the release compile last: a failure in either test phase has to
+/// stop the release compile, and only the step order can guarantee
+/// that.
+#[test]
+fn the_gate_carries_the_three_phases_in_order() {
+    let workflow = workflow();
+    let jobs = jobs(&workflow);
+    let job = jobs.get("lint-build").expect("the gate job");
+    let steps = steps_of(job);
+
+    assert!(
+        job.get("needs").is_none(),
+        "the gate declares no `needs`: it is the first job of the \
+         workflow"
+    );
+
+    let checkout = step_index(&steps, "checkout", |step| {
+        uses_of(step).starts_with("actions/checkout")
+    });
+    let dependencies = step_index(&steps, "native-dependency install", |step| {
+        run_of(step).contains("apt-get install -y cmake libssl-dev pkg-config")
+    });
+    let toolchain = step_index(&steps, "toolchain install", |step| {
+        uses_of(step).starts_with("dtolnay/rust-toolchain")
+    });
+    let node = step_index(&steps, "node install", |step| {
+        uses_of(step).starts_with("actions/setup-node")
+    });
+    let cache = step_index(&steps, "cargo cache", |step| {
+        uses_of(step).starts_with("actions/cache")
+    });
+    let lint = step_index(&steps, "lint phase", |step| {
+        run_of(step).trim() == "make lint"
+    });
+    let core_tests = step_index(&steps, "core integration tests", |step| {
+        run_of(step).trim() == "cargo test -p pangolin-core --test allocations"
+    });
+    let ngx_tests = step_index(&steps, "ngx integration tests", |step| {
+        run_of(step).trim() == "cargo test -p ngx --test allocations --test cert_link"
+    });
+    let build = step_index(&steps, "release compile", |step| {
+        run_of(step).trim() == "make build"
+    });
+    let upload = step_index(&steps, "artifact upload", |step| {
+        uses_of(step).starts_with("actions/upload-artifact")
+    });
+
+    let order = [
+        ("the checkout", checkout),
+        ("the native build dependencies", dependencies),
+        ("the Rust toolchain", toolchain),
+        ("node", node),
+        ("the cargo cache", cache),
+        ("the lint phase", lint),
+        ("the core integration tests", core_tests),
+        ("the ngx integration tests", ngx_tests),
+        ("the release compile", build),
+        ("the artifact upload", upload),
+    ];
+
+    for pair in order.windows(2) {
+        assert!(
+            pair[0].1 < pair[1].1,
+            "{} comes after {}: the gate's phases have to run in the \
+             order the job graph relies on",
+            pair[1].0,
+            pair[0].0
+        );
+    }
+
+    assert_eq!(
+        steps.len(),
+        order.len(),
+        "the gate carries exactly the steps of the contract: one \
+         checkout, one toolchain install, one cache and the three \
+         phases"
+    );
+}
+
+/// The gate installs what its phases need before the first cargo
+/// command.
+///
+/// The lint phase needs the native dependencies as well:
+/// `libz-ng-sys` compiles C through cmake and `openssl-sys` is
+/// cgo, so the old lint job relied on the runner image shipping them
+/// preinstalled.
+#[test]
+fn the_gate_installs_its_dependencies_before_the_first_cargo_command() {
+    let workflow = workflow();
+    let jobs = jobs(&workflow);
+    let job = jobs.get("lint-build").expect("the gate job");
+    let steps = steps_of(job);
+
+    let dependencies = step_index(&steps, "native-dependency install", |step| {
+        run_of(step).contains("apt-get install -y cmake libssl-dev pkg-config")
+    });
+    let toolchain = step_index(&steps, "toolchain install", |step| {
+        uses_of(step).starts_with("dtolnay/rust-toolchain")
+    });
+    let node = step_index(&steps, "node install", |step| {
+        uses_of(step).starts_with("actions/setup-node")
+    });
+    let lint = step_index(&steps, "lint phase", |step| {
+        run_of(step).trim() == "make lint"
+    });
+
+    assert!(
+        dependencies < toolchain && toolchain < node && node < lint,
+        "the three install steps have to precede the first cargo \
+         command: the lint phase compiles the workspace"
+    );
+
+    let toolchain_step = &steps[toolchain];
+    assert_eq!(
+        with_entry(toolchain_step, "toolchain").as_deref(),
+        Some("1.96"),
+        "the gate pins the Rust 1.96 toolchain"
+    );
+    assert_eq!(
+        with_entry(toolchain_step, "components").as_deref(),
+        Some("rustfmt, clippy"),
+        "the lint phase needs rustfmt and clippy"
+    );
+
+    let node_step = &steps[node];
+    assert_eq!(
+        with_entry(node_step, "node-version").as_deref(),
+        Some("22"),
+        "the client-side tests run under node 22"
+    );
+}
+
+/// The gate has one cargo cache step, and its key names the runner
+/// image.
+///
+/// The image label is what keeps the family apart: `runner.os` is
+/// `Linux` for every ubuntu image, so a tree built on a newer image
+/// would otherwise be restored into the gate.
+#[test]
+fn the_gate_has_exactly_one_cargo_cache_step() {
+    let workflow = workflow();
+    let jobs = jobs(&workflow);
+    let job = jobs.get("lint-build").expect("the gate job");
+
+    let steps = steps_of(job);
+    let caches: Vec<&Value> = steps
+        .iter()
+        .filter(|step| uses_of(step).starts_with("actions/cache"))
+        .collect();
+
+    assert_eq!(
+        caches.len(),
+        1,
+        "the gate has {} cargo cache steps: one job has one cache \
+         save, and a second step over the same paths is wasted",
+        caches.len()
+    );
+
+    let cache = caches[0];
+    assert_eq!(
+        with_entry(cache, "key").as_deref(),
+        Some(
+            "${{ runner.os }}-ubuntu-22.04-cargo-1.96-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}"
+        ),
+        "the gate's cache key names the image it was built on"
+    );
+    assert_eq!(
+        cache_restore_keys_of(job),
+        vec!["${{ runner.os }}-ubuntu-22.04-cargo-1.96-".to_string()],
+        "the gate's restore-keys are the family's prefix"
+    );
+}
+
+/// The gate uploads the two release binaries, and nothing else.
+#[test]
+fn the_gate_uploads_the_release_binaries() {
+    let workflow = workflow();
+    let jobs = jobs(&workflow);
+    let job = jobs.get("lint-build").expect("the gate job");
+
+    let steps = steps_of(job);
+    let upload = steps
+        .iter()
+        .find(|step| uses_of(step).starts_with("actions/upload-artifact"))
+        .expect("the gate uploads the release binaries");
+
+    assert_eq!(
+        with_entry(upload, "name").as_deref(),
+        Some("pangolin-linux-amd64"),
+        "the artifact keeps its name: the packaging and e2e jobs \
+         download it by name"
+    );
+
+    let paths: Vec<String> = with_entry(upload, "path")
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "bin/pangolin-ngx".to_string(),
+            "bin/pangolin-tun".to_string()
+        ],
+        "the artifact holds the two binaries"
+    );
+
+    assert_eq!(
+        with_entry(upload, "if-no-files-found").as_deref(),
+        Some("error"),
+        "a release compile that produced no binary has to fail the \
+         job rather than upload an empty artifact"
+    );
+}
+
+/// Every Linux job runs on the same image.
+///
+/// The release compile records the glibc floor of the image it ran
+/// on, and the packages install that binary on older hosts, so the
+/// image is not a detail the jobs may differ on.
+#[test]
+fn every_linux_job_runs_on_the_same_image() {
+    let workflow = workflow();
+    let jobs = jobs(&workflow);
+
+    for name in ["lint-build", "packaging", "e2e"] {
+        assert_eq!(
+            jobs.get(name)
+                .expect("the job")
+                .get("runs-on")
+                .and_then(Value::as_str),
+            Some("ubuntu-22.04"),
+            "the `{name}` job has to run on ubuntu-22.04: every \
+             Linux job shares one image and one cargo cache family"
+        );
+    }
+
+    assert_eq!(
+        jobs.get("smoke-cross")
+            .expect("the smoke-cross job")
+            .get("runs-on")
+            .and_then(Value::as_str),
+        Some("${{ matrix.runs-on }}"),
+        "the smoke-cross job runs on the matrix's image"
+    );
+}
+
+/// No cache key may name the runner image through an expression.
+///
+/// `runner.runs-on` is not a property of the runner context — it
+/// evaluates to the empty string — so a key that carries it names no
+/// image at all, and the isolation between the trees was accidental.
+#[test]
+fn no_cache_key_names_the_runner_image_expression() {
+    let workflow = workflow();
+
+    for (name, job) in jobs(&workflow) {
+        for key in cache_keys_of(&job) {
+            assert!(
+                !key.contains("runner.runs-on"),
+                "the `{name}` job's cache key `{key}` names the \
+                 runner image through `runner.runs-on`, which is not \
+                 a property of the runner context"
+            );
+        }
+    }
+}
+
+/// The e2e job tests the binaries the gate compiled.
 #[test]
 fn the_e2e_job_downloads_the_binaries_it_tests() {
     let workflow = workflow();
@@ -450,7 +819,7 @@ fn the_e2e_job_downloads_the_binaries_it_tests() {
             .and_then(|with| with.get("name"))
             .and_then(Value::as_str),
         Some("pangolin-linux-amd64"),
-        "the e2e job downloads the build job's artifact"
+        "the e2e job downloads the gate's artifact"
     );
     assert_eq!(
         download
