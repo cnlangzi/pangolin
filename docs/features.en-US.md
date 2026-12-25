@@ -313,7 +313,8 @@ retry an issuance; the `/tun` page manages the tunnel nodes and their
 ### The edge cache
 
 The gateway caches **static assets** in two tiers: a **64 MB memory tier** in
-front of a **1 GB disk tier**. It is on by default.
+front of a **1 GB disk tier**. It is on by default. The two byte budgets are
+binary — 64 MiB and 1 GiB; see [configuration.md](./configuration.md).
 
 - Only the static-asset extensions are stored (`cache.types`).
 - The hotness threshold is the **second** request: that is when an object is
