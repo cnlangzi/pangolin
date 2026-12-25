@@ -4466,8 +4466,16 @@ async fn sites_edit_bot_table_is_not_covered_by_a_sticky_column() {
     let doc = Html::parse_document(&body);
 
     // No sticky column any more — so nothing can float over the table.
+    // The check is scoped to the form: the pinned sidebar beside it
+    // carries `lg:sticky` of its own (the pinned shell, see
+    // docs/admin/ui-ux.md), and that is not the column this test is
+    // about.
+    let form = doc
+        .select(&Selector::parse("[data-backend-form]").unwrap())
+        .next()
+        .expect("the site form must have a form element");
     assert_eq!(
-        doc.select(&Selector::parse(r#"[class*="lg:sticky"]"#).unwrap())
+        form.select(&Selector::parse(r#"[class*="lg:sticky"]"#).unwrap())
             .count(),
         0,
         "the site form must not carry a sticky column: {body}"
@@ -7271,9 +7279,17 @@ async fn the_bot_table_lives_in_a_panel_of_its_own() {
             .is_none(),
         "the bot table must live in the bots panel"
     );
-    // No sticky column any more: the panels replaced it.
+    // No sticky column any more: the panels replaced it. The check is
+    // scoped to the form — the pinned sidebar beside it carries
+    // `lg:sticky` of its own (the pinned shell, see
+    // docs/admin/ui-ux.md), and that is not the column this test is
+    // about.
+    let form = doc
+        .select(&Selector::parse("[data-backend-form]").unwrap())
+        .next()
+        .expect("the site form must have a form element");
     assert!(
-        doc.select(&Selector::parse(r#"[class*="lg:sticky"]"#).unwrap())
+        form.select(&Selector::parse(r#"[class*="lg:sticky"]"#).unwrap())
             .next()
             .is_none(),
         "the site form must not keep the sticky column"
