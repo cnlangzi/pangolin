@@ -2,16 +2,16 @@
 
 [English](./packaging.en-US.md)
 
-Linux 上的推荐安装方式：Pangolin 有一个自己的 apt / yum 仓库，包在仓库里签名，`apt upgrade` / `dnf upgrade` 跟着版本走。
+Linux 上推荐使用 Pangolin 的签名软件包仓库。先为对应的发行版添加仓库，再用 `apt` 或 `dnf` 安装和升级。
 
 ```bash
 sudo apt install pangolin-ngx     # Debian / Ubuntu
 sudo dnf install pangolin-ngx     # RHEL / Rocky / Alma
 ```
 
-不想用包管理器的话，还有两条路：[一键安装脚本](./getting-started.md#一键安装)（`curl … | sudo sh`，macOS 的唯一路径）和[手动装归档](./getting-started.md#手动安装)。三条路装出来的东西是一样的，区别只在谁替你管理升级。
+Linux 和 macOS 也可以用[一键安装脚本](./getting-started.md#一键安装)（`curl … | sudo sh`）或[手动安装发布归档](./getting-started.md#手动安装)。这两种方式都需要自行管理升级。
 
-另外还有[容器镜像](./getting-started.md#用容器镜像安装) —— 另一种分发形态，跑的是和这个包一模一样的二进制和配置：`ghcr.io/kynocdn/pangolin-ngx`（网关）、`ghcr.io/kynocdn/pangolin-tun`（隧道节点），`docker pull ghcr.io/kynocdn/pangolin-ngx:v0.3.0`。
+[容器镜像](./getting-started.md#用容器镜像安装)使用软件包中的二进制和配置：`ghcr.io/kynocdn/pangolin-ngx` 是网关，`ghcr.io/kynocdn/pangolin-tun` 是隧道客户端。例如 `docker pull ghcr.io/kynocdn/pangolin-ngx:v0.3.0`。
 
 ## 装之前
 
@@ -59,19 +59,19 @@ sudo apt update
 sudo apt install pangolin-ngx
 ```
 
-装完**不会自动启动** —— 服务只是被 enable 了，留在下一个开机启动。改完配置再起：
+软件包会启用网关服务以便开机启动，但不会立即启动。先修改 `/etc/pangolin/ngx.yml`，更换管理密码、收窄管理界面监听地址并填写 ACME 联系邮箱。见[上线前必改](./getting-started.md#上线前必改)。
 
 ```bash
 sudo systemctl start pangolin-ngx
 ```
 
-隧道节点是另一个包：
+在能访问内网后端的主机上单独安装隧道客户端：
 
 ```bash
 sudo apt install pangolin-tun
 ```
 
-`pangolin-tun` 连 enable 都不做 —— 它必须先在网关的管理界面里建好 `(name, token)` 行，否则握手被拒，服务起来就是重启循环。
+安装后不会启用 `pangolin-tun` 服务。请先在网关管理界面注册隧道节点，把匹配的 `(name, token)` 凭证填入 `/etc/pangolin/tun.yml`，再启动服务。
 
 ## RHEL / Rocky / Alma
 
@@ -95,6 +95,11 @@ EOF
 
 ```bash
 sudo dnf install pangolin-ngx
+```
+
+启动网关前，先编辑 `/etc/pangolin/ngx.yml`。见[上线前必改](./getting-started.md#上线前必改)。
+
+```bash
 sudo systemctl start pangolin-ngx
 ```
 
@@ -114,7 +119,7 @@ uid                      Pangolin Archive Key <noreply@github.com>
 
 **指纹：`8F203336C20190AAB01D4C362181D83D66108B18`**
 
-这把钥匙只用来签 apt / rpm 的仓库元数据，跟任何个人钥匙没有关系，也不签发布归档。轮换流程见 [release 流程](./release.md#包与仓库)。
+这把归档密钥用于签署 apt 和 RPM 仓库元数据及仓库中的 RPM 包，不用于签署发布归档，也不属于任何个人。轮换流程见[发布流程](./release.md#packages-and-the-repository)。
 
 ## 包里有什么
 
@@ -123,42 +128,34 @@ uid                      Pangolin Archive Key <noreply@github.com>
 | 包 | 装什么 |
 | --- | --- |
 | `pangolin-ngx` | 网关：`/usr/bin/pangolin-ngx`、systemd unit、`/etc/pangolin/ngx.yml` |
-| `pangolin-tun` | 隧道节点：`/usr/bin/pangolin-tun`、systemd unit、`/etc/pangolin/tun.yml` |
+| `pangolin-tun` | 隧道客户端：`/usr/bin/pangolin-tun`、systemd unit、`/etc/pangolin/tun.yml` |
 
 网关的运行期目录：
 
 | 路径 | 权限 / 属主 | 装什么 |
 | --- | --- | --- |
 | `/var/lib/pangolin/` | 0750 pangolin:pangolin | `pangolin.db`（SQLite）、`certs/`（ACME 证书） |
-| `/var/log/pangolin/bots/` | 0750 pangolin:pangolin | 爬虫日志 JSONL |
+| `/var/log/pangolin/bots/` | 0750 pangolin:pangolin | Bot 日志 JSONL |
 | `/var/log/pangolin/referers/` | 0750 pangolin:pangolin | 引荐日志 JSONL |
 | `/var/log/pangolin/access/` | 0750 pangolin:pangolin | 访问日志 JSONL |
 | `/var/cache/pangolin/bots/` | 0750 pangolin:pangolin | knownbots 的地址列表缓存 |
 | `/var/cache/pangolin/cache/` | 0750 pangolin:pangolin | 边缘缓存的磁盘层（静态资源缓存，见 [design/cache.md](design/cache.md)） |
 | `/etc/tmpfiles.d/pangolin.conf` | 0644 root:root | 创建三个日志目录；保留期由网关自己管（`system_config` 行上的保留天数，issue #406） |
 
-隧道节点的运行期目录是 `/var/lib/pangolin-tun/`（TOFU 指纹和 QUIC 失败记录）。隧道节点不落盘日志 —— 日志走 stderr 进 journald，所以没有 tmpfiles 规则。
+隧道客户端将首次连接信任的指纹和 QUIC 失败记录保存在 `/var/lib/pangolin-tun/`。日志写入 stderr，由 systemd 收入日志系统，不单独写日志文件。
 
 **运行期状态一律不在包里。** 包里只有二进制、unit、配置模板和空目录骨架 —— 数据库、证书、日志都是服务自己写的。包管理器拥有它们的话，每次升级都会被覆盖掉。
 
-两个包的路径集合不相交：源站机只装 `pangolin-tun` 就行，不会跟它自己的 nginx 抢 80/443。
-
-**网关的入站端口：80/TCP、443/TCP 和 443/UDP。** 443 的 UDP 端口是 HTTP/3 端点 —— 它和 HTTPS 监听器**共用同一个端口号**（一个走 UDP、一个走 TCP），所以放行 443 的防火墙规则要**同时**放行 TCP 和 UDP。只放行 TCP 的话 HTTP/3 握手会失败，客户端回落到 HTTP/2 和 HTTP/1.1（功能正常，只是少了 h3）。隧道节点的 9001 端口同理：QUIC 走 UDP 9001，WebSocket/TCP 回退走 TCP 9001。
+只需要隧道的内网后端主机只需安装 `pangolin-tun`。隧道客户端向外发起连接，不监听 80 或 443。网关默认用 TCP 80 提供 HTTP、用 TCP 443 提供 HTTPS，直接部署站点的 HTTP/3 使用 UDP 443。网关的隧道监听器默认使用 UDP 9001 提供 QUIC，并使用 TCP 9001 提供 WebSocket/TCP 回退。端口开放条件见[上线前必改](./getting-started.md#上线前必改)。
 
 ### 配置文件是 conffile
 
-`/etc/pangolin/ngx.yml` 和 `/etc/pangolin/tun.yml` 是 `config|noreplace` 类型的 conffile：
+软件包将 `/etc/pangolin/ngx.yml` 和 `/etc/pangolin/tun.yml` 标记为配置文件（软件包定义中的 `config|noreplace`）。如果包管理器提示用新模板替换，请保留本地配置，并单独检查新模板。
 
-- 你改过的内容在升级时**原样保留**；
-- 升级不弹交互提示（`noreplace`）；
-- 删掉了就在升级时按包里的模板重新装回去。
-
-> **隧道节点的配置格式变过一次。** `tun.yml` 原来是扁平的
+> **从旧版隧道客户端配置升级。** `tun.yml` 原来是扁平的
 > `server:` / `token:` / `name:`，现在是 `gateways:` 列表（一个网关
-> 一项）。conffile 在升级时**原样保留**，所以升级后的机器上还是旧
-> 的扁平文件 —— 新二进制读不了它（`missing field gateways`）。
-> postinstall 会认出这个格式、把隧道节点**停下**（不重启，免得它
-> 一直重启循环），并在日志里把要改的三行打出来。改完再
+> 一项）。新版二进制无法读取保留下来的旧格式（`missing field gateways`）。
+> 升级时，postinstall 检测到该格式就会停止隧道客户端，并列出需要迁移的字段。改完再
 > `systemctl start pangolin-tun`。迁移的完整说明见
 > [`configuration.md`](./configuration.md#migrating-from-the-flat-format)。
 
@@ -171,7 +168,7 @@ uid                      Pangolin Archive Key <noreply@github.com>
 | `v0.3.0` | `0.3.0-1` | `0.3.0-1`（Version 0.3.0 / Release 1） |
 | `v1.2.3-rc1` | `1.2.3~rc1-1` | `1.2.3~rc1-1` |
 
-带预发布后缀的 tag 用 `~`：`~` 在 Debian 的版本序里排在正式版**前面**，所以 `1.2.3~rc1-1 < 1.2.3-1`，`apt upgrade` 才会把机器升到预发布版上。
+预发布版本使用 `~`，因此排序早于对应的正式版本：`1.2.3~rc1-1 < 1.2.3-1`。
 
 二进制自己的 `--version` 输出的是另一个来源 —— `v0.3.0` 形态，来自编译进二进制的 workspace 版本。两者对得上，但不是同一个字符串。
 
@@ -191,7 +188,7 @@ sudo apt update && sudo apt upgrade        # Debian / Ubuntu
 sudo dnf upgrade                           # RHEL / Rocky / Alma
 ```
 
-升级会换掉二进制和 unit，配置文件原样保留。**已经在跑**的服务会被重启（`systemctl try-restart`）—— 没在跑的服务不会被启动，所以升级不会替你抢下 80/443。想自己挑时间重启：
+升级会替换二进制和 systemd unit。正常情况下，`systemctl try-restart` 重启已运行的服务，不启动已停止的服务。正在运行的隧道客户端若使用旧的扁平配置，会被停止以便迁移。要手动重启网关：
 
 ```bash
 sudo systemctl restart pangolin-ngx
@@ -212,7 +209,7 @@ sudo dnf remove pangolin-ngx               # RHEL / Rocky / Alma
 sudo rm -rf /var/lib/pangolin
 ```
 
-配置文件（`/etc/pangolin/ngx.yml`，里面是管理密码和 ACME 账户）在普通的卸载里也会留下 —— 这是 conffile 的规矩，改过的配置要能扛住重装。`purge` 才会把它一起删掉：
+在 Debian 和 Ubuntu 上，`apt remove` 会保留 `/etc/pangolin/ngx.yml`。要一并删除该配置，请用 `purge`：
 
 ```bash
 sudo apt purge pangolin-ngx      # Debian / Ubuntu
@@ -222,7 +219,7 @@ sudo apt purge pangolin-ngx      # Debian / Ubuntu
 
 用归档或[一键安装脚本](./getting-started.md#一键安装)装过的旧版本，数据在 `/usr/local/pangolin/`。包用的是另一套路径（`/usr/bin`、`/etc/pangolin`、`/var/lib`），**两边没有任何一个路径是重合的**。
 
-装包的时候 `postinstall` 会检测到旧安装并打印警告，但**不会自动搬数据、不会自动删旧目录、也不会让安装失败** —— 自动搬运行期数据是不可逆的破坏性动作，得你自己来。
+安装后的 `postinstall` 脚本会在发现旧安装时打印警告，但不会迁移或删除数据，也不会中断安装。
 
 手工步骤：
 
@@ -271,11 +268,11 @@ curl -fsSL https://kynocdn.github.io/pangolin/pangolin-archive-keyring.gpg \
 sudo apt update
 ```
 
-指纹对不上就是仓库换了钥匙 —— 见[公钥指纹](#公钥指纹)。
+指纹不匹配时，先确认项目是否轮换了密钥，再决定是否信任下载的公钥。见[公钥指纹](#公钥指纹)。
 
 ### `apt update` 报 `Release file expired`
 
-仓库不设 `Valid-Until`：它按发布更新，不按时间过期。看到这个报错说明本地的 `Release` 是旧的 —— `sudo apt update` 重新取一次。
+Pangolin 仓库不发布 `Valid-Until`。先检查报错指的是哪个源，必要时更正后重新执行 `sudo apt update`。当前 Pangolin 源地址见[升级](#升级)。
 
 ### `apt install` 说 `libc6 (>= 2.34) ... but your version of libc6 is older`
 
@@ -283,7 +280,7 @@ sudo apt update
 
 ### `dnf install` 报 `package ... requires glibc >= 2.34`
 
-同上。
+系统的 glibc 低于软件包要求的版本。见[支持的发行版](#支持的发行版)。
 
 ### 装完了服务起不来
 
@@ -292,11 +289,9 @@ sudo systemctl status pangolin-ngx
 sudo journalctl -u pangolin-ngx -n 50
 ```
 
-最常见的三种：
+如果日志提示地址已被占用，可能已有其他服务监听 80 或 443。可以用 `sudo ss -tlnp | grep ':80'` 查看监听 80 端口的进程。
 
-1. **80 / 443 被别的服务占了** —— 包不会自动起服务，所以冲突只会在你手动 `start` 的时候才出现。`sudo ss -tlnp | grep ':80'` 看看是谁。
-2. **`admin.password` 还是默认值** —— 网关不会对这个告警，但管理界面暴露在 `0.0.0.0:9081` 上是实打实的风险。改 `/etc/pangolin/ngx.yml`。
-3. **`acme.email` 是空的** —— 它是 ACME 账户注册时用的联系地址，填一个真邮箱。
+对外提供服务前，还要在 `/etc/pangolin/ngx.yml` 更换默认的 `admin.password`，收窄 `admin.addr`（默认 `0.0.0.0:9081`），并将 `acme.email` 改为可收信的地址。这些是生产配置要求，不是端口冲突的原因。
 
 ### 隧道节点反复重启
 
@@ -304,11 +299,11 @@ sudo journalctl -u pangolin-ngx -n 50
 sudo journalctl -u pangolin-tun -n 50
 ```
 
-握手被网关拒绝 —— 管理界面里还没有对应的 `(name, token)` 行。建好之后再 `systemctl start pangolin-tun`。
+如果网关拒绝握手，检查管理界面的隧道节点凭证是否与客户端配置的 `(name, token)` 一致。更正后执行 `systemctl start pangolin-tun`。
 
 ### `sudo apt install pangolin-ngx` 说 `trying to overwrite ... which is also in package`
 
-机器上有旧的手工安装（`/usr/local/pangolin`）。那套东西不是 dpkg 管的，dpkg 不会去动它 —— 先按[迁移步骤](#从-usr-localpangolin-迁移)处理掉旧的，再装包。
+这个报错会列出已经拥有该文件的另一个软件包。重试前先检查报错中的包名和路径。`/usr/local/pangolin` 下的手工安装本身不会造成软件包所有权冲突；如果同时存在这种安装，另见[迁移步骤](#从-usrlocalpangolin-迁移)。
 
 ### 想确认装的是哪一版
 

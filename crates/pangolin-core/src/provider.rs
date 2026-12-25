@@ -1,29 +1,23 @@
-//! The provider registry — what sits in front of pangolin.
+//! Registry of CDNs and load balancers that can sit in front of Pangolin.
 //!
-//! A **provider** is a front-end CDN or load balancer that forwards
-//! the visitor's request to pangolin. The registry is the single
-//! place that knows about them: for each provider it holds the
-//! first-level headers the visitor IP / geo are read from **and** the
-//! source of the provider's published source-IP ranges.
+//! Each entry defines the headers Pangolin uses for the client IP and
+//! location, plus the source of the provider's published IP ranges, if any.
 //!
-//! Keeping both halves in one registry is the point: a site's header
-//! source and its range source can never disagree, and adding the
-//! next front CDN is one-place work rather than an edit spread over
-//! the header resolver, the settings page and a per-provider fetch
-//! loop.
+//! Keeping both in one entry prevents a site from using one provider's IP
+//! headers and another provider's ranges.
 //!
 //! ## The two layers
 //!
 //! | Layer | What it is |
 //! | ----- | ---------- |
 //! | [`ProviderSpec`] | the static, registry-owned description of a provider |
-//! | [`SiteProviderConfig`] | the effective configuration of **one site**: which provider is in front of it, the custom header names (for `custom_lb`), the origin-guard switch and the site's manual allow ranges |
+//! | [`SiteProviderConfig`] | the effective settings for one site: provider, custom header names (for `custom_lb`), origin protection, and manually entered IP ranges |
 //!
 //! A site without a `site_providers` row inherits the global defaults
 //! (`system_config`); a site with one overrides them field by field.
 //! [`GlobalProviderConfig::resolve`] performs that inheritance.
 //!
-//! ## The origin guard
+//! ## Origin protection
 //!
 //! The guard accepts a request only when the **TCP peer** is inside the
 //! site's effective allowlist — the provider's published ranges ∪ the
@@ -34,15 +28,12 @@
 //!
 //! ## The two capabilities
 //!
-//! A registry entry buys an operator two **independent** capabilities:
+//! A registry entry defines two independent sets of inputs:
 //!
-//! * the **real visitor IP** — the header the CDN sets. Every
-//!   provider has one, and the resolver reads it generically: the
-//!   registry names the header and the *shape* of its value (see
-//!   [`ClientIpShape`]), so there is no per-provider branch anywhere;
-//! * the **origin protection** — the CDN's published source-IP
-//!   ranges. Only the providers that publish a list have it; the
-//!   others are guarded with the site's manual ranges.
+//! * **Client IP resolution:** the header name and value format (see
+//!   [`ClientIpShape`]). In `direct` mode the resolver uses the peer IP.
+//! * **Origin protection:** provider IP ranges, when published. A site
+//!   can also use its own ranges.
 //!
 //! The two halves never depend on each other: a provider without a
 //! published list still yields the real visitor IP, and a provider
@@ -244,7 +235,7 @@ pub enum ClientIpShape {
     ChainLast,
 }
 
-/// The first-level headers a provider sets.
+/// The request headers a provider sets.
 ///
 /// `None` means "this provider does not set that value". For
 /// `custom_lb` every name is operator-configured and therefore comes
@@ -345,7 +336,7 @@ pub struct ProviderSpec {
     /// description`); the two are deliberately different texts, not
     /// two copies of one.
     pub description: &'static str,
-    /// The first-level headers this provider sets.
+    /// The request headers this provider sets.
     pub headers: ProviderHeaders,
     /// Where the provider's published source-IP ranges come from.
     /// `None` → the provider publishes no list; only manual ranges
@@ -357,8 +348,8 @@ pub struct ProviderSpec {
 const DIRECT_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::Direct,
     label: "Direct",
-    description: "The TCP peer address is the visitor. No header lookup. Use when \
-                  pangolin is reached directly (no CDN / LB).",
+    description: "Use the connecting IP as the client IP. Choose this when clients \
+                  connect directly to Pangolin without a CDN or load balancer.",
     headers: ProviderHeaders {
         client_ip: None,
         client_ipv6: None,
@@ -375,8 +366,8 @@ const DIRECT_SPEC: ProviderSpec = ProviderSpec {
 const CLOUDFLARE_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::Cloudflare,
     label: "Cloudflare",
-    description: "Read the CF-Connecting-IP header. Cloudflare also publishes the \
-                  source-IP ranges its edges connect from, which the origin guard uses.",
+    description: "Use CF-Connecting-IP for the client IP. Origin protection uses \
+                  Cloudflare's published edge IP ranges.",
     headers: ProviderHeaders {
         client_ip: Some("CF-Connecting-IP"),
         client_ipv6: Some("CF-Connecting-IPv6"),
@@ -405,12 +396,10 @@ const CLOUDFLARE_SPEC: ProviderSpec = ProviderSpec {
 const FASTLY_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::Fastly,
     label: "Fastly",
-    description: "Read the Fastly-Client-IP header. Fastly does not protect that \
-                  header from modification at the edge, so a client that sets it is \
-                  believed — set it in VCL (set req.http.Fastly-Client-IP = \
-                  client.ip;) unless the service already does. Fastly also publishes \
-                  the source-IP ranges its edges connect from, which the origin guard \
-                  uses.",
+    description: "Use Fastly-Client-IP for the client IP. Set it in VCL \
+                  (set req.http.Fastly-Client-IP = client.ip;) unless your service \
+                  already overwrites client-supplied values. Origin protection uses \
+                  Fastly's published edge IP ranges.",
     headers: ProviderHeaders {
         client_ip: Some("Fastly-Client-IP"),
         client_ipv6: None,
@@ -448,13 +437,10 @@ const FASTLY_SPEC: ProviderSpec = ProviderSpec {
 const CLOUDFRONT_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::CloudFront,
     label: "CloudFront",
-    description: "Read the last entry of the X-Forwarded-For header: CloudFront \
-                  appends the address it saw to the chain, so the last entry is the \
-                  one a visitor cannot forge. A proxy hop between CloudFront and \
-                  the origin — Origin Shield, for instance — appends its own \
-                  address to the end of the chain, and the last entry is then that \
-                  hop's. CloudFront also publishes the source-IP ranges its edges \
-                  connect from.",
+    description: "Use the last address in X-Forwarded-For. CloudFront appends the \
+                  client IP. An intermediate proxy such as Origin Shield can move \
+                  a different address into the last position. Origin protection \
+                  uses CloudFront's published origin-facing IP ranges.",
     headers: ProviderHeaders {
         client_ip: Some("X-Forwarded-For"),
         client_ipv6: None,
@@ -492,8 +478,8 @@ const CLOUDFRONT_SPEC: ProviderSpec = ProviderSpec {
 const BUNNY_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::Bunny,
     label: "Bunny",
-    description: "Read the X-Real-IP header. Bunny also publishes the source-IP \
-                  ranges its edges connect from, which the origin guard uses.",
+    description: "Use X-Real-IP for the client IP. Origin protection uses Bunny's \
+                  published edge IP ranges.",
     headers: ProviderHeaders {
         client_ip: Some("X-Real-IP"),
         client_ipv6: None,
@@ -522,9 +508,9 @@ const BUNNY_SPEC: ProviderSpec = ProviderSpec {
 const AKAMAI_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::Akamai,
     label: "Akamai",
-    description: "Read the True-Client-IP header, which the origin behavior has to \
-                  send explicitly. Akamai publishes a source-IP range list, but it \
-                  applies to the products that support the Origin IP ACL feature.",
+    description: "Use True-Client-IP for the client IP. Enable Send True Client IP \
+                  Header in the Origin Server behavior. Akamai's published IP ranges \
+                  apply only to products that support Origin IP ACL.",
     headers: ProviderHeaders {
         client_ip: Some("True-Client-IP"),
         client_ipv6: None,
@@ -553,10 +539,9 @@ const AKAMAI_SPEC: ProviderSpec = ProviderSpec {
 const AZURE_FRONT_DOOR_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::AzureFrontDoor,
     label: "Azure Front Door",
-    description: "Read the X-Azure-SocketIP header — the socket address of the \
-                  connection, which the client cannot overwrite. Azure Front Door \
-                  publishes the source-IP ranges of its backends; they are fetched \
-                  from Microsoft's own service-tag endpoint.",
+    description: "Use X-Azure-SocketIP for the IP address of the connection to \
+                  Azure Front Door. Origin protection uses the AzureFrontDoor.Backend \
+                  ranges from Microsoft's service-tag endpoint.",
     headers: ProviderHeaders {
         client_ip: Some("X-Azure-SocketIP"),
         client_ipv6: None,
@@ -594,10 +579,9 @@ const AZURE_FRONT_DOOR_SPEC: ProviderSpec = ProviderSpec {
 const CDN77_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::Cdn77,
     label: "CDN77",
-    description: "Read the X-Real-IP header. CDN77 anonymizes the visitor's \
-                  address — it zeroes the last octet — so the per-IP rate limits \
-                  degrade to a /24. CDN77 also publishes the source-IP ranges its \
-                  edges connect from.",
+    description: "Use X-Real-IP for the client IP. CDN77 zeros the last IPv4 octet, \
+                  so rate limits apply per /24 rather than per individual IP. \
+                  Origin protection uses CDN77's published edge IP ranges.",
     headers: ProviderHeaders {
         client_ip: Some("X-Real-IP"),
         client_ipv6: None,
@@ -627,9 +611,8 @@ const CDN77_SPEC: ProviderSpec = ProviderSpec {
 const ALIYUN_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::Aliyun,
     label: "Aliyun CDN",
-    description: "Read the Ali-Cdn-Real-Ip header. Aliyun publishes no public \
-                  source-IP range list, so the origin guard uses the site's manual \
-                  ranges only.",
+    description: "Use Ali-Cdn-Real-Ip for the client IP. Origin protection uses \
+                  only the IP ranges you enter for the site.",
     headers: ProviderHeaders {
         client_ip: Some("Ali-Cdn-Real-Ip"),
         client_ipv6: None,
@@ -646,11 +629,9 @@ const ALIYUN_SPEC: ProviderSpec = ProviderSpec {
 const ALIYUN_ESA_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::AliyunEsa,
     label: "Aliyun ESA",
-    description: "Read the ali-real-client-ip header. ESA adds it — and the \
-                  ali-ip-country header — through its Managed Transform feature, so \
-                  it only exists once that is enabled. Aliyun ESA publishes no \
-                  public source-IP range list, so the origin guard uses the site's \
-                  manual ranges only.",
+    description: "Enable Managed Transform to use ali-real-client-ip for the client \
+                  IP and ali-ip-country for the country. Origin protection uses \
+                  only the IP ranges you enter for the site.",
     headers: ProviderHeaders {
         client_ip: Some("ali-real-client-ip"),
         client_ipv6: None,
@@ -667,13 +648,10 @@ const ALIYUN_ESA_SPEC: ProviderSpec = ProviderSpec {
 const TENCENT_CDN_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::TencentCdn,
     label: "Tencent CDN",
-    description: "Read the last entry of the X-Forwarded-For header: Tencent CDN \
-                  appends the visitor's address to the chain, so the last entry is \
-                  the one a visitor cannot forge. A middle hop between the CDN and \
-                  the origin — the 中间源, for instance — appends its own address to \
-                  the end of the chain, and the last entry is then that hop's. \
-                  Tencent publishes no public source-IP range list, so the origin \
-                  guard uses the site's manual ranges only.",
+    description: "Use the last address in X-Forwarded-For. Tencent CDN appends the \
+                  client IP, but an intermediate proxy (中间源) can move a different \
+                  address into the last position. Origin protection uses only \
+                  the IP ranges you enter for the site.",
     headers: ProviderHeaders {
         client_ip: Some("X-Forwarded-For"),
         client_ipv6: None,
@@ -690,9 +668,8 @@ const TENCENT_CDN_SPEC: ProviderSpec = ProviderSpec {
 const EDGEONE_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::EdgeOne,
     label: "EdgeOne",
-    description: "Read the EO-Connecting-IP header — the address of the client that \
-                  opened the connection. EdgeOne publishes no public source-IP \
-                  range list, so the origin guard uses the site's manual ranges only.",
+    description: "Use EO-Connecting-IP for the client IP. Origin protection uses \
+                  only the IP ranges you enter for the site.",
     headers: ProviderHeaders {
         client_ip: Some("EO-Connecting-IP"),
         client_ipv6: None,
@@ -709,9 +686,9 @@ const EDGEONE_SPEC: ProviderSpec = ProviderSpec {
 const CUSTOM_LB_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::CustomLb,
     label: "Custom LB",
-    description: "Read the header names configured below — one per value. An unset \
-                  name yields an empty value. The load balancer publishes no range \
-                  list, so the origin guard uses the site's manual ranges only.",
+    description: "Configure one header name per value. Leave the header name blank \
+                  to leave its value unset. Origin protection uses only the IP \
+                  ranges you enter for the site.",
     headers: ProviderHeaders {
         client_ip: None,
         client_ipv6: None,
@@ -858,7 +835,7 @@ impl SiteProviderConfig {
         spec(self.provider)
     }
 
-    /// The first-level header names this configuration consults.
+    /// The request header names this configuration consults.
     ///
     /// The fixed names come from the registry (see [`crate::provider::spec`]);
     /// only `custom_lb` uses the operator-configured names.

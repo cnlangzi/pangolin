@@ -1,13 +1,15 @@
 # Database Migrations
 
-Pangolin uses [refinery](https://github.com/rust-db/refinery) to manage SQLite schema migrations. Migrations are embedded into the `pangolin-ngx` binary at compile time and run automatically on startup.
+Pangolin uses [refinery](https://github.com/rust-db/refinery) to manage its
+SQLite schema. The `pangolin-ngx` binary embeds the migrations at build
+time and runs pending migrations on startup.
 
 ## How migrations work
 
 - **Location**: `crates/pangolin-core/migrations/`
 - **Naming**: `V{version}__{description}.sql` (e.g., `V1__initial_schema.sql`, `V2__merge_tokens_into_tun.sql`)
-- **Tracking**: Applied migrations are recorded in the `refinery_schema_history` table with a checksum
-- **Startup**: `pangolin-ngx` runs pending migrations on every start; already-applied migrations are skipped
+- **Tracking**: `refinery_schema_history` records each applied migration and its checksum.
+- **Startup**: `pangolin-ngx` runs pending migrations and skips those already applied.
 
 ## Migration files
 
@@ -19,19 +21,18 @@ crates/pangolin-core/migrations/
 └── V2__merge_tokens_into_tun.sql
 ```
 
-Version numbers must be sequential integers. The description (after `__`) is human-readable and appears in the history table.
+Use sequential integer versions. The text after `__` is the description
+recorded in the history table.
 
 ## Common scenarios
 
 ### Fresh database (development)
 
-When you run `pangolin-ngx` for the first time:
+On first startup, `pangolin-ngx`:
 
-1. It creates `pangolin.db` (in the current working directory)
-2. Runs all migrations in order (V1, V2, ...)
-3. Records each in `refinery_schema_history`
-
-No manual intervention needed.
+1. Creates `pangolin.db` in the current working directory.
+2. Runs all migrations in order (V1, V2, and so on).
+3. Records each migration in `refinery_schema_history`.
 
 ### Adding a new migration
 
@@ -85,7 +86,7 @@ The binary will recreate the database with the current migrations.
    sqlite3 pangolin.db "SELECT version, description, checksum FROM refinery_schema_history;"
    ```
 
-2. If the change was intentional and backwards-compatible:
+2. If the change was intentional and backward-compatible:
    - Create a **new** migration (V{N+1}) with the additional changes
    - Never modify an applied migration
 
@@ -111,12 +112,11 @@ The binary will recreate the database with the current migrations.
 
 ### Rolling back a migration
 
-**Refinery does not support automatic rollback.** Once a migration runs, it is permanent.
+**Refinery does not roll back migrations automatically.** To reverse an
+applied change:
 
-If you need to undo a migration:
-
-1. Write a **new** migration (V{N+1}) that reverses the change
-2. Test it carefully — `DROP COLUMN` loses data irreversibly
+1. Write a **new** migration (V{N+1}) that reverses the schema change.
+2. Test it on a copy of the database. `DROP COLUMN` permanently removes the column's data.
 
 Example:
 

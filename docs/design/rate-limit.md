@@ -1,15 +1,14 @@
 # Per-site rate limiting and IP rules
 
-Issue #117. The gateway sits in front of customer sites that are
-crawled by bots: some are legitimate search-engine crawlers (verified
-by the `knownbots` registry), others are unverified scrapers that walk
-a whole site — including parameterised URLs — as fast as they can.
-Before this change every request that resolved to a site was forwarded.
+Per-site rate limits protect backends from HTTP request floods and other
+application-layer abuse, including aggressive scraping of URLs with query
+parameters. Verified search crawlers and other bots in `knownbots` are
+exempt by default; operators can apply limits to selected verified bots
+on each site (issue #117).
 
-This document describes the design: the data structures, the windows,
-the enforcement order and the failure behaviour. The traffic
-side-channel (`docs/design/traffic.md`) *measures* traffic; the rate
-limiter *acts* on it.
+This document covers the counting windows, enforcement order, and failure
+behavior. [Traffic metrics](traffic.md) measure requests; the rate limiter
+enforces policy.
 
 ## Goals
 
@@ -22,7 +21,7 @@ limiter *acts* on it.
   [Static assets](#static-assets)).
 - IP allow / block rules, scoped globally or to one site, matching
   single addresses and CIDR ranges.
-- Hard enforcement (429 / 403), no artificial delay.
+- Reject over-limit or blocked requests (`429` or `403`) without adding a delay.
 - Verified known bots are exempt from every limit, unless the site
   lists them as subject to its limits.
 
@@ -55,7 +54,7 @@ limiter *acts* on it.
 | Static asset | A target whose path ends in one of the extensions listed in [Static assets](#static-assets) — an image, a script, a stylesheet, a font, a media file or an archive. |
 | Rule | An IP blacklist or whitelist entry — a single IP or a CIDR range — scoped globally or to one site. |
 | Whitelist / blacklist | A whitelist match exempts a client from all counting and limiting; a blacklist match rejects the request outright. |
-| Geo | The visitor's country and region, as reported by the provider's first-level headers. |
+| Geo | The client's country and region, as reported by the provider's headers. |
 | First blocked | The moment of the first rejection of a client on a site. |
 
 ## Storage
@@ -448,7 +447,7 @@ request is neither counted nor limited.
 ### The client's geo
 
 The gateway already resolves the visitor's country and region from the
-provider's first-level headers (`CF-IPCountry` and `CF-Region-Code`,
+provider's headers (`CF-IPCountry` and `CF-Region-Code`,
 with `CF-Region` as the fallback, for `cloudflare`; the
 operator-configured `client_country_header` / `client_region_header`
 names for `custom_lb`) to build the `P-Client-Country` /

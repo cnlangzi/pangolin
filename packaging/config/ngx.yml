@@ -3,12 +3,9 @@
 # This file is a dpkg/rpm *conffile* (`config|noreplace`): your edits
 # survive an upgrade untouched, and the package never overwrites them.
 #
-# It is NOT the repository's development `ngx.yml`. That one carries
-# relative paths, the non-privileged development ports (8000/8443) and
-# a few retired keys; this one carries the paths and the ports the
-# packaged service actually runs with. Every path here is absolute —
-# a relative path would follow the service's working directory
-# (`/var/lib/pangolin`) instead of meaning what it says.
+# This file uses production ports and absolute paths. Unlike the
+# development template, it is intended for the packaged service, whose
+# working directory is `/var/lib/pangolin`.
 #
 # ⚠  Before you put this gateway on the public internet:
 #
@@ -17,8 +14,7 @@
 #   * `admin.addr` — `0.0.0.0:9081` exposes the admin UI to every
 #     network the host can reach. Narrow it to `127.0.0.1:9081` (and
 #     use an SSH tunnel) or to an internal address.
-#   * `acme.email` — the address the ACME account is registered
-#     with. It is empty here; put a real mailbox in.
+#   * `acme.email` — set the contact email for the ACME account.
 #   * `tunnel.addr` — the tunnel endpoint is NOT in this file, so it
 #     keeps its built-in default, `0.0.0.0:9001`: the gateway accepts
 #     tunnel clients on every interface. Add a `tunnel:` section with
@@ -36,11 +32,10 @@ addr:
 tls:
   # HTTP/2 is advertised over ALPN.
   enable_h2: true
-  # HTTP/3 (QUIC) is served on the **same port number** as
-  # `addr.https`, over UDP — make sure UDP 443 is reachable, or the
-  # gateway stays on HTTP/1.1 and HTTP/2.  Only the sites whose
-  # provider is `direct` are served; a site behind a front CDN or load
-  # balancer never sees the client.
+  # For sites using the `direct` provider, the gateway serves HTTP/3
+  # over UDP on the same port number as `addr.https`. Allow UDP 443
+  # for the default HTTPS port. A CDN in front of Pangolin terminates
+  # its own client-facing HTTP/3 connections.
   enable_h3: true
   # The UDP port the **client** reaches, advertised in the `Alt-Svc`
   # response header.  Unset by default: the gateway cannot know which

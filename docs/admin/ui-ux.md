@@ -89,7 +89,7 @@ Every full page is:
 | --- | --- | --- |
 | **List** | `/sites`, `/domains`, `/dns`, `/tun`, `/certs` | a table (desktop) and a card list (mobile), a header with the "add" action |
 | **Form** | `/sites/new`, `/domains/new`, `/dns/new`, `/tun/new`, `/certs/new` | the form header, the error summary, the form body (§4) |
-| **Dashboard** | `/`, `/traffic`, `/ratelimit` | a grid of widgets, each polled or static |
+| **Summary** | `/` (Overview), `/traffic` (Traffic), `/ratelimit` (Rate limiting) | a grid of widgets, each polled or static |
 | **Log** | `/logs`, `/logs/access/history`, `/logs/access/stats`, `/logs/bots`, `/logs/referers`, `/logs/tun` | live counters plus a table or a stream |
 
 This document describes the **form** pages in full. The other types
@@ -300,7 +300,7 @@ Every state the operator can be in has a shape of its own.
 | **Warning** (a secret in cleartext, a stale list) | an amber note with a `border-l-4 border-amber-500` |
 | **Success** (a save, a rotation) | an emerald note with a `border-l-4 border-emerald-500` |
 | **Notice** (a completed action) | the same emerald note, announced with `role="status"` |
-| **Live state** (the writer's health, the dashboard channel) | a polled widget; the poll's cadence is the behaviour's business, not the page's |
+| **Live state** (the writer's health, the Dashboard connection) | a polled widget; the polling interval belongs to the feature, not the page |
 
 - A message that belongs to a **field** sits with the field. A message
   that belongs to the **page** sits in the summary. A message that
@@ -639,8 +639,8 @@ from Rust.
   when the two catalogs disagree about the key set, and when a
   template carries English prose that did not come from the catalog.
 
-See [the i18n guide](i18n.md) for the key shape, the area list, the
-fallback rules and the language switcher.
+See [the i18n guide](i18n.md) for the glossary, writing rules, and how
+the catalog works.
 
 ## 11. The change checklist
 
@@ -674,7 +674,7 @@ extended.
 | --- | --- | --- |
 | The `@apply` component classes (`.btn*`, `.card`, `.input`, `.alert*`, `.table*`, `.badge*`, `.nav-link*`, `.spinner`, `.status-*`, `.checkbox`, `.radio`, `.textarea`, `.select`) | `assets/tailwindcss.css` (marked `@deprecated`) | **only delete, never add.** A new component is a utility (§7) |
 
-The list pages, the dashboards and the log pages still use the legacy
+The list, summary, and log pages still use the legacy
 classes. That is the **deviation**, not the rule: they are migrated
 when they are touched, and the migration is a pull request of its own.
 The six form pages carry none of them.

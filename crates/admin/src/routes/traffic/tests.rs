@@ -35,7 +35,7 @@ async fn traffic_page_renders_title() {
     assert!(html.contains("Traffic"), "page title: {html}");
     assert!(html.contains("/api/traffic/kpis"), "{html}");
     assert!(
-        html.contains("In-memory") || html.contains("in-memory"),
+        html.contains("Traffic counters reset on restart."),
         "{html}"
     );
 }

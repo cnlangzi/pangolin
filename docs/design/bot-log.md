@@ -1,10 +1,10 @@
-# Bot Log Side-Channel
+# Bot logs
 
-JSONL persistence + dedicated SSE stream + per-(bot, host) counters for every
-crawler, AI scraper, social link-unfurler, and monitoring probe that hits the
-gateway. The general `AccessLogEntry` pipeline keeps doing what it does (in-memory
-ring buffer + SSE fan-out for `/logs`); this feature adds a **side-channel** that
-fires only for recognised bots.
+Bot logs record requests from verified search crawlers, AI scrapers, social
+link preview bots, and monitoring probes. Pangolin writes the entries to
+daily JSONL files, streams them over a dedicated SSE endpoint, and counts
+requests by bot and host. The existing `AccessLogEntry` pipeline still
+feeds the in-memory ring buffer and SSE stream for `/logs`.
 
 For the corresponding config keys, see
 [`configuration.md`](../configuration.md#bot-log-side-channel).
@@ -13,10 +13,10 @@ For the corresponding config keys, see
 
 | Goal | Notes |
 | ---- | ----- |
-| Give SEO / DevRel teams a queryable record of "who hit what, when, with which UA" | JSONL is the wire format; `jq` and DuckDB pick it up natively |
-| Persist across process restarts | In-memory ring buffers do not — the JSONL file does |
-| Stay zero-cost for non-bot traffic | The detector short-circuits on every `None` UA / `None` bot identity result |
-| Not regress the existing access log | `AccessLogEntry` is unchanged except for the optional `user_agent` and `referer` fields (back-compat via `#[serde(default, skip_serializing_if = "Option::is_none")]`) |
+| Query requests by bot, path, time, and user agent | JSONL can be queried with `jq` or DuckDB |
+| Retain records across process restarts | JSONL files persist; ring buffers do not |
+| Minimize overhead for non-bot traffic | The detector returns early when the user agent or bot identity is `None` |
+| Preserve the access log contract | `AccessLogEntry` adds only the optional `user_agent` and `referer` fields (`#[serde(default, skip_serializing_if = "Option::is_none")]`) |
 
 ## Non-goals
 
@@ -122,7 +122,7 @@ JSONL writer + ring buffer + (stage-3) history reader.
 The writer *mechanism* — the queue, the coalescing window, the daily
 rotation, the fdatasync timer, the overflow policy — lives in
 `crates/pangolin-core/src/jsonl.rs` (`JsonlWriter<T>`), which the
-referer log and the access log (issue #385) share. This section
+referral log and the access log (issue #385) share. This section
 describes what is specific to the bot channel.
 
 - `BotLogEntry` — flat JSONL row, `Clone + Serialize + Deserialize`.
@@ -460,13 +460,11 @@ A row carries one more **optional** key: `referer`, the `Referer` header
 the crawler sent, verbatim. The key is absent from a row whose request
 carried no `Referer` header (issue #228).
 
-**The row is forensic, not sanitised.** A crawler can put anything into
-`Referer` — userinfo (`https://user:secret@…`), tokens in the query
-string, whatever it likes. The raw value is kept on purpose (the analyst
-decides what to keep), so **`log.bot.dir` holds secret-bearing material**
-and wants restricted permissions and the same retention care as a
-credential store. The referer log's own rows are the sanitised
-counterpart — see [`referer-log.md`](./referer-log.md).
+**Bot log entries are not sanitized.** The raw `Referer` value may contain
+user info such as `https://user:secret@…` or tokens in the query string.
+Apply the same access and retention controls to `log.bot.dir` that you
+would to a credential store. The [referral log](./referer-log.md) stores
+sanitized URLs.
 
 ## Admin surface
 
@@ -648,7 +646,7 @@ duckdb -c "
 | Unit | `admin::routes::logs::tests::*` (issue #136) | The `/logs/bots` page renders the verification panel with its three counts; a failed bot shows its kind + message; a config error shows its path + reason; a healthy bot is not listed; `All IP lists loaded` when nothing needs attention; the `RDNS lookups dropped` line only when the count is non-zero |
 | Unit | `admin::routes::logs::tests::*` (issue #158) | The panel header badges the bot address lists that are not ready — `data-not-ready="<count>"`, the count itself and the "may fail closed" tooltip; a failed bot that still holds its cached prefix set is counted too, and the row still reports the cached prefixes; the badge is absent when every list is loaded, when no verifier is attached, and when only an operator config file is broken |
 | Unit | `supervisor::tests::*` (issue #219) | A panicked task is restarted — the panic surfaces as a `JoinError` and the supervisor survives it; a task that always panics spends the budget after five restarts and leaves the side channel dead (`gave_up`), with the window's restart count published for the panel; a stable run resets the rolling window; a shutdown stops the supervisor from restarting; a clean exit is not restarted; an aborted supervisor takes the writer task with it |
-| Unit | `app::tests::*` (issue #219) | The writer health reports a running writer, and an unavailable one when the referer log is disabled; the graceful shutdown stops the supervisor; a writer that panicked keeps writing the day's file after the restart, and the panel sees the restart |
+| Unit | `app::tests::*` (issue #219) | Writer health reports a running writer and reports it as unavailable when the referral log is disabled; graceful shutdown stops the supervisor; after a panic and restart, the writer resumes writing to the day's file and the panel reports the restart |
 | Unit | `admin::routes::logs::tests::*` (issue #219) | The `/logs/bots` and `/logs/referers` pages show the writer's state — "Running" while it is alive, "Stopped: automatic repair failed after N restart(s)" once the budget is spent, and the "Queue was full; dropped N entry(s)" line when the hot path had to drop rows |
 | Unit | `admin::routes::logs::tests::*` (issue #225) | The polled summary fragment reflects the hits recorded **after** the page was rendered — the page and the fragment cannot show two different truths; the page embeds the fragment verbatim (byte-identical markup) and carries the polling attributes (`hx-get` / `hx-trigger="every 30s"` / `hx-swap="innerHTML"`); the fragment is served `Cache-Control: no-store` and marks its own response, so the page can refuse to swap anything else in; the page repaints the "Last seen" column and restores the table's horizontal scroll after every swap |
 | Unit | `bot_stats::tests::*` (issue #225) | `snapshot_top_n` returns the head of the full snapshot — the same rows in the same order — with the summary of the whole table; the row order is total, so a re-read after the table changed does not reshuffle the rows the hit count and the host cannot separate |

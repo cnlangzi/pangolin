@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Pangolin gateway (ngx) — public-facing HTTP/WebSocket proxy"
+description = "Pangolin gateway: a self-hosted reverse proxy with verified bot logs and per-site rate limiting"
 
 [lib]
 name = "ngx"

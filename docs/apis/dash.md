@@ -1,44 +1,37 @@
 # The management API (`/api/v1/`)
 
-The management API is the **second** interface of a gateway, next to
-the admin UI. It exists so a central dashboard can manage a fleet of
-nodes without anybody logging into the node's browser interface.
+The management API lets an optional central dashboard manage a fleet of
+Pangolin gateways. It is separate from each gateway's local admin UI.
 
-- **direction** — the node dials **out**. Since issue #262 the gateway
-  exposes **no** management port: it opens a subscription to the
-  dashboard and executes the commands that arrive on it. A gateway
-  behind a NAT — or on a private network — is reachable, because it is
-  the one that opens the connection.
-- **namespace** — `/api/v1/`. A command outside the namespace is a
+- **Direction:** The gateway opens an outbound subscription to the
+  dashboard and executes commands it receives on that subscription
+  (issue #262). It exposes no management port and can connect from a
+  private network or behind NAT.
+- **Namespace:** `/api/v1/`. Commands outside this namespace return
   `404`; the admin UI's routes are not reachable through the channel.
-- **authentication** — its own, and in **both** directions: the node
-  presents its **node key** as the bearer credential, and the
+- **Authentication:** Each side authenticates separately from the admin UI.
+  The node presents its **node key** as the bearer credential, and the
   dashboard signs every response with its Ed25519 key.
-- **transport** — the node verifies the dashboard's certificate
-  against the system's own certificate store; there is no "skip
-  verification" path. The **address** may be plain `http` — see
+- **Transport:** With HTTPS, the node verifies the dashboard's certificate
+  against the system trust store. Verification cannot be disabled.
+  The address may also use `http`; see
   [the channel](#the-channel).
 
-This document is the **specification**: it is what the dashboard side
-implements against. The reference implementation lives in
-`crates/api/` — `crates/api/src/client.rs` is the client the
-dashboard side mirrors — and the end-to-end suite
-(`tests/src/api_e2e.rs`) pins the behaviour described here against a
-mock dashboard.
+This document is the dashboard integration specification. The reference
+client is in `crates/api/src/client.rs`. The end-to-end suite
+(`tests/src/api_e2e.rs`) verifies the contract against a mock dashboard.
 
 **The protocol version is v4.** The v4 protocol is a **breaking
-change**: the endpoints were renamed, the node's requests carry no
-signature any more, and the node enrols itself with an access token.
+change**: it renames the endpoints, removes signatures from node
+requests, and uses an access token to enroll the node.
 A v3 dashboard and a v4 node do not interoperate — see
 [the versions](#the-versions).
 
-[The onboarding guide](#the-onboarding-guide) at the end is the
-companion: how to bring a node onto the channel, how to sign what you
-send it and what to do when it refuses. The guide explains how to use
-the specification above — it does not restate it.
+[The onboarding guide](#the-onboarding-guide) explains node enrollment,
+response signing, and troubleshooting.
 
-The admin listener's own `/api/*` surface is a different thing and
-lives in its own document: [admin.md](admin.md).
+The [admin API reference](admin.md) covers the separate `/api/*`
+endpoints on the admin listener.
 
 ## Contents
 
@@ -61,22 +54,20 @@ lives in its own document: [admin.md](admin.md).
 
 ## The channel
 
-Two endpoints, both relative to the **dash API** — the dashboard's API
-base address, `https://dash.kynocdn.com/api/v1/` by default:
+The channel uses two endpoints relative to the dashboard API base
+address, which defaults to `https://dash.kynocdn.com/api/v1/`:
 
-| endpoint | direction | what |
+| Endpoint | Direction | Purpose |
 | --- | --- | --- |
 | `GET {dash_api}connect` | node → dashboard | the **subscription**: an SSE stream of commands |
 | `POST {dash_api}result` | node → dashboard | the **result** of one command |
 
-The base address ends with a slash; a base without one is normalised
+The base address ends with a slash; a base without one is normalized
 (`{base}/connect`, not `{base}connect` replacing the last segment).
 
-The address must be an absolute `http` or `https` URL. The protocol
-does **not** insist on TLS: the address is the operator's to fill in,
-and a self-hosted deployment — or a test environment — often has no
-certificate at all. A scheme that is neither is a typo, and a typo is
-refused at the door.
+The address must be an absolute `http` or `https` URL. HTTP is
+supported for self-hosted deployments and test environments without TLS.
+Other URL schemes are rejected.
 
 **The cost of a plain-HTTP address**: the node key and the access
 token travel in clear text on such a link, so a third party on the
@@ -88,12 +79,10 @@ an on-path attacker can also inject commands and read every result
 the node posts back. Production deployments should use HTTPS, or
 terminate TLS in a reverse proxy in front of the dashboard.
 
-The node's settings page says so where the operator fills the address
-in: a plain-HTTP address that leaves the machine carries a warning.
+The admin UI warns when the dashboard address uses HTTP and is not local.
 
-There is **nothing else**: the gateway binds no port for the dashboard,
-and the command channel shares nothing with the admin UI — no cookie,
-no session, no CSRF.
+The gateway does not listen for dashboard connections. The command channel
+does not share the admin UI's cookies, session, or CSRF tokens.
 
 ### The connect request
 
@@ -112,7 +101,7 @@ Accept: text/event-stream
 | `Authorization` | `Bearer` followed by the node's **node key**. The scheme is case-insensitive; the key must not be empty and must be visible ASCII — it travels in this header. |
 | `X-Pangolin-Node-Ts` | The request's Unix timestamp in seconds, decimal. |
 | `X-Pangolin-Node-Nonce` | 32 hex characters (16 random bytes). A nonce is used **once**. |
-| `X-Pangolin-Access-Token` | The organisation's **access token** — the enrolment token. **Optional**: the header is present only when the node has an access token configured, and it rides on **every** connect request for as long as it is configured. The dashboard consults it only for a node key it does not know yet. |
+| `X-Pangolin-Access-Token` | The organization's **enrollment token**. Optional: the node sends it on every connect request while it is configured. The dashboard uses it only for unrecognized node keys. |
 | `X-Pangolin-Node-Hostname` | The node's hostname — readable information only. It takes part in no check. |
 | `Accept` | `text/event-stream`. |
 
@@ -194,9 +183,9 @@ different jobs:
 | credential | who makes it | what it is |
 | --- | --- | --- |
 | **node key** | the **node** | the node's identity on the channel and its credential: 32 bytes of cryptographic randomness, base64url without padding (43 characters). It travels in the `Authorization` header of every request. The dashboard only **records** it — it never generates it and never hands it down. |
-| **access token** | the **dashboard** | the organisation's enrolment token. The node presents it on the connect request; the dashboard registers the node key it finds in the `Authorization` header. |
+| **access token** | the **dashboard** | The organization's enrollment token. The node sends it on the connect request, and the dashboard registers the node key from `Authorization`. |
 
-The **enrolment** works like this:
+Enrollment works as follows:
 
 ```
 the node's connect request
@@ -692,7 +681,7 @@ list of manual source ranges.
 A **default route** in `origin_allow` — `0.0.0.0/0` or `::/0` — is
 refused with `422 cidr_default_route` and the field `origin_allow`:
 it matches every address, so it is not a range but "allow the whole
-internet", and the origin guard's allowlist must never hold one.
+internet", and the origin protection allowlist must never include one.
 `PUT /api/v1/site_origin_allow/{site}` refuses the same value with
 the **same code** and the field `cidrs` — the code is the branch key
 a dashboard acts on, the field names the input of the request that
@@ -1100,17 +1089,16 @@ later.
 
 ## The logs
 
-The API serves the logs **raw**: the analysis belongs to the
-dashboard.
+The API returns raw log data. The dashboard handles analysis.
 
-| method | path | answers |
+| Method | Path | Response |
 | --- | --- | --- |
 | `GET` | `/api/v1/logs/bot/dates` | `["2026-01-02", "2026-01-01"]` — the dates a file exists for, newest first |
 | `GET` | `/api/v1/logs/bot/raw?date=YYYY-MM-DD` | the raw `bot-YYYY-MM-DD.jsonl`, byte for byte, as `text/plain` |
-| `GET` | `/api/v1/logs/referer/dates` | the same, for the referer log |
+| `GET` | `/api/v1/logs/referer/dates` | the dates with referral log files, newest first |
 | `GET` | `/api/v1/logs/referer/raw?date=YYYY-MM-DD` | the raw `referer-YYYY-MM-DD.jsonl` |
 | `GET` | `/api/v1/logs/access` | the in-memory access log, one JSON object per entry |
-| `GET` | `/api/v1/logs/tun` | the in-memory tun log, one JSON object per row, oldest first |
+| `GET` | `/api/v1/logs/tun` | the in-memory tunnel log, one JSON object per entry, oldest first |
 
 Each object of `/api/v1/logs/access` carries an optional `referer` key — the
 `Referer` header the client sent, verbatim. The key is absent for a request
@@ -1118,9 +1106,9 @@ that carried no `Referer` header (issue #228). The value is the raw header,
 so it may carry userinfo or query tokens: the payload is secret-bearing
 material, like the rest of the access log.
 
-Each object of `/api/v1/logs/tun` is one row of the tun log (issue #293): a
-request that went through a tunnel, a tunnel-layer failure, or a tunnel node
-coming or going. `kind` is `request`, `error` or `event`; `error_kind` is the
+Each object from `/api/v1/logs/tun` represents a tunneled request, a
+tunnel-layer failure, or a tunnel node lifecycle event (issue #293).
+`kind` is `request`, `error` or `event`; `error_kind` is the
 machine-readable classification of a failure, and `error` is its reason. The
 optional keys are **absent** when they do not apply — a lifecycle event
 carries no request fields. The rows are volatile: a restart of the gateway
@@ -1130,9 +1118,8 @@ A `date` that is not `YYYY-MM-DD` is a `422 date_invalid`; a file
 that does not exist is a `404 bot_log_not_found` (or
 `referer_log_not_found`).
 
-The raw log is **binary** as far as the channel is concerned: it travels
-base64-encoded in the result's `body`, so a byte-for-byte read is
-guaranteed.
+The channel treats raw log files as binary and base64-encodes them in
+the result's `body` to preserve the original bytes.
 
 ## The limits
 
@@ -1228,7 +1215,7 @@ The channel's settings live in the `api_config` table, not in
 | --- | --- |
 | `id` | Always 1 — the table is a singleton. |
 | `node_key` | The node's own key, **in cleartext**. Empty means "the node has no key yet". |
-| `access_token` | The organisation's enrolment token, **in cleartext**. Empty means "not configured". |
+| `access_token` | The organization's enrollment token, **in cleartext**. Empty means "not configured". |
 | `dash_api` | The dashboard's API base address. Empty means "the built-in default". |
 | `is_cluster` | The node's runtime mode: `0` is standalone, `1` is a cluster node (issue #371). |
 | `updated_at` | RFC-3339 timestamp of the last change. |
@@ -1236,7 +1223,7 @@ The channel's settings live in the `api_config` table, not in
 The id this node is known by is **not** a column: since issue #364 it
 is the machine's hostname, read at runtime.
 
-The operator sets the runtime mode, the access token and the dash API
+The operator sets the runtime mode, access token, and dashboard API address
 on the node's `/settings` page (the "Dashboard" tab). The page also
 shows the node id and the two credentials — **masked**: the operator
 has to be able to read the node's identity and the token the
@@ -1322,7 +1309,7 @@ What changed:
 | canonical prefix | `PANGOLIN-API-V1` | `PANGOLIN-API-V2` |
 | the token | stored as a digest | stored in cleartext (the node signs with it) |
 | the switch | `api_config.enabled` | none |
-| `GET /api/v1/instance` | reported the dashboard's address | reports the dash API |
+| `GET /api/v1/instance` | reported the dashboard's address | reports the dashboard API base address |
 
 The **resource shapes, the error envelope, the write semantics and the
 validators did not change** — a dashboard that knows the v1 resources

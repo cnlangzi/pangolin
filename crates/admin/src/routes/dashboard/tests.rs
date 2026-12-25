@@ -31,7 +31,7 @@ async fn the_dashboard_shows_the_blocked_clients_panel() {
     assert!(html.contains("Blocked clients"), "{html}");
     assert!(html.contains("/api/ratelimit/blocked"), "{html}");
     assert!(
-        html.contains("No client has been blocked"),
+        html.contains(Lang::En.t("dashboard.blocked.empty").as_ref()),
         "the empty state must be rendered: {html}"
     );
 }

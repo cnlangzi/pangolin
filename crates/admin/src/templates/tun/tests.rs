@@ -87,7 +87,7 @@ fn the_list_page_shows_the_live_sessions_twice() {
     assert_eq!(html.matches(">Active</span>").count(), 2, "{html}");
     assert_eq!(html.matches(">Standby</span>").count(), 2, "{html}");
     // The node's session count.
-    assert!(html.contains("2 live session(s)"), "{html}");
+    assert!(html.contains("Live sessions: 2"), "{html}");
 }
 
 /// The two layouts say the same thing: the fragment the page
@@ -169,7 +169,7 @@ fn a_node_without_a_session_shows_nothing() {
     }
     .render()
     .expect("the fragment renders");
-    assert!(html.contains("No live tunnel session."), "{html}");
+    assert!(html.contains("No live sessions."), "{html}");
 }
 
 /// The list page shows the kind's label, the gateway's wording and

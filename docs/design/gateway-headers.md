@@ -2,7 +2,7 @@
 
 > **Status:** implemented (issue #115)
 > **Code:** `crates/pangolin-core/src/pgl.rs`, `crates/pangolin-core/src/client_ip.rs`,
-> `crates/ngx/src/proxy.rs`, the `pangolin-tun` crate (the tun-side client)
+> `crates/ngx/src/proxy.rs`, and the `pangolin-tun` crate (the tunnel client)
 
 > **⚠ Breaking change (issue #131):** `P-Known-Bot` no longer carries
 > `1` / `0`. It carries the verified bot's **registry id**
@@ -17,16 +17,16 @@
 > if ($http_p_known_bot != "") { … }
 > ```
 >
-> The header is still always present, so "the header is there" is not
-> a usable test — it is there for every request.
+> When gateway headers are enabled, check the value rather than the
+> presence of the header.
 
-Every request pangolin forwards to a backend carries the same four
-gateway-computed headers:
+When enabled, Pangolin adds the same four gateway headers to every
+request it forwards:
 
 | Header              | Value                                    | Source |
 | ------------------- | ---------------------------------------- | ------ |
-| `P-Known-Bot`       | the verified bot's registry id, or empty | knownbots verification (User-Agent + IP ownership) |
-| `P-Client-Ip`       | the visitor's IP (normalized), or empty   | the authoritative client IP |
+| `P-Known-Bot`       | the verified bot's registry ID, or empty | knownbots verification (User-Agent + IP ownership) |
+| `P-Client-Ip`       | the normalized client IP, or empty       | the authoritative client IP |
 | `P-Client-Country`  | country code, or empty                    | `CF-IPCountry` / the configured key |
 | `P-Client-Region`   | region code, or empty                     | `CF-Region-Code` / `CF-Region` / the configured key |
 
@@ -37,17 +37,18 @@ path.
 
 ## The problem this solves
 
-Before this change a backend had to re-derive "who is the visitor"
-from whatever the CDN / LB happened to forward (`CF-Connecting-IP`,
-`X-Real-IP`, `X-Forwarded-For`, …):
+These headers give backends a consistent way to read the client IP,
+verified bot identity, country, and region. Previously, backends had to
+interpret provider-specific headers such as `CF-Connecting-IP`,
+`X-Real-IP`, and `X-Forwarded-For`:
 
 * `X-Real-IP` carried the **TCP peer** — behind Cloudflare that is
   a Cloudflare edge node, never the visitor.
-* The visitor's real IP was resolved for the access log but never
+* The gateway resolved the client IP for the access log but never
   forwarded, so the backend saw the proxy hop.
-* Bot identity was visible only in pangolin's own bot log.
+* Bot identity was visible only in Pangolin's bot logs.
 * Geo data (country / region) was never forwarded at all.
-* The visitor's IP was resolved more than once per request, with
+* The client IP was resolved more than once per request, with
   different results on different paths.
 
 ## Contract
@@ -70,11 +71,9 @@ from whatever the CDN / LB happened to forward (`CF-Connecting-IP`,
 
 ## Where the values are computed
 
-All four headers are computed on the **ngx** side, in
-`AppProxy::request_filter`, because that is the only place that has
-both the CDN's first-level headers and the knownbots verifier. The
-tun side never recomputes them — it forwards them verbatim, so both
-transports see identical values.
+The gateway computes all four headers in `AppProxy::request_filter`,
+where both the provider headers and the knownbots verifier are available.
+The tunnel client relays the values unchanged over either transport.
 
 ```
 client ──▶ [CDN / LB] ──▶ ngx ──────────────▶ backend        (direct)
@@ -131,11 +130,10 @@ in `P-Client-Ip` would be wrong. The **access log** still falls back
 to the peer, so operators can correlate with the CDN / LB logs; with
 no peer at all the log carries the literal `unknown`.
 
-Registry-declared address: the provider names the header the
-visitor's address comes in **and the shape of its value**.
+The registry defines each provider's client IP header and its value format:
 
-* `Single` — the whole value is one address. A value that happens to
-  be a comma-separated chain parses nothing.
+* `Single` — the entire value must parse as one address. A comma-separated
+  list is invalid.
 * `ChainLast` — the value is a comma-separated chain and the
   **rightmost** entry that parses as an address is the visitor's. A
   CDN that appends the address it saw on the connection puts the
@@ -147,8 +145,8 @@ the primary header holds a synthetic address in `240.0.0.0/4` *and*
 a parseable `CF-Connecting-IPv6` exists, the IPv6 wins — the IPv4 is
 synthetic.
 
-A first-level header whose value is not a parseable IP is treated as
-**absent** — the access log never carries a non-IP string.
+A provider header that does not yield a valid IP address is treated as
+absent. The access log does not record the invalid value.
 
 ## `P-Known-Bot`
 
@@ -192,15 +190,15 @@ the rate limiter matches against the very same string (see
 
 ## Configuration
 
-The `system_config` singleton carries the knobs (admin UI:
+The `system_config` singleton stores these settings (admin UI:
 `/settings`; admin API: `GET` / `POST /api/system/config`):
 
 | Key                     | Default | Meaning |
 | ----------------------- | ------- | ------- |
 | `pgl_headers_enabled`   | `true`  | master switch; when false the four headers are not added (their names are still stripped) |
-| `client_ip_header`      | unset   | first-level header carrying the visitor's IP (`custom_lb` only) |
-| `client_country_header` | unset   | first-level header carrying the country code (`custom_lb` only) |
-| `client_region_header`  | unset   | first-level header carrying the region code (`custom_lb` only) |
+| `client_ip_header`      | unset   | provider header containing the client IP (`custom_lb` only) |
+| `client_country_header` | unset   | provider header containing the country code (`custom_lb` only) |
+| `client_region_header`  | unset   | provider header containing the region code (`custom_lb` only) |
 
 The three keys are **independent**: a configured key is read, an
 unconfigured key yields an empty value. There is no cross-field
@@ -244,9 +242,9 @@ peer to the tun.)
 | `cloudflare`, `CF-Connecting-IP: 203.0.113.7` | `203.0.113.7` | empty | empty |
 | `cloudfront`, `X-Forwarded-For: 198.51.100.1, 203.0.113.7` | `203.0.113.7` (the last entry) | empty | empty |
 | `custom_lb`, key unset / header absent / value not an IP | empty (log shows the peer) | empty | empty |
-| bot UA + bot IP, RDNS cache cold | visitor IP | empty (fail closed) | — |
-| bot UA + bot IP, verified | visitor IP | the registry id (`googlebot`) | — |
-| bot log disabled | visitor IP | empty | — |
+| bot UA + bot IP, RDNS cache cold | client IP | empty (fail closed) | — |
+| bot UA + bot IP, verified | client IP | the registry ID (`googlebot`) | — |
+| bot log disabled | client IP | empty | — |
 | `pgl_headers_enabled=false` | header absent (name still stripped) | absent | absent |
 | client sends `P-Client-Ip: 9.9.9.9` | the resolved value | the verified value | the resolved value |
 | `file://` backend | — (pangolin serves the file) | — | — |

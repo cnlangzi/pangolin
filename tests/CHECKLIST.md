@@ -1,7 +1,7 @@
-# Pangolin Integration Tests — CHECKLIST
+# Pangolin integration test checklist
 
 > Last updated: 2026-06-07
-> Status: 65/65 core + E2E integration tests done ✅; 4 real-binary e2e tests added ✅
+> Status as of that date: 65 of 65 core and end-to-end integration tests complete; four end-to-end tests added that run the binaries.
 > Run with: `cargo test --features integration --workspace`
 > Real-binary tests require: `make build` (or `cargo build --release -p ngx -p tun`)
 
@@ -43,7 +43,7 @@
 ### Admin API DB layer (6)
 - [x] `admin_sites_crud` — insert/list/update/delete sites
 - [x] `admin_domains_crud` — insert/list/delete domains
-- [x] `admin_tun_crud` — insert/list/delete tun nodes
+- [x] `admin_tun_crud` — insert, list, and delete tunnel nodes
 - [x] `admin_tokens_crud` — insert/list/enable/disable/delete tokens
 - [x] `admin_certs_crud` — insert/list/delete certs
 - [x] `admin_reload_indexes` — upsert → Indexes rebuild → lookup works

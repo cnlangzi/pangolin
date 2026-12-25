@@ -545,7 +545,7 @@ async fn access_log_admin_page_renders() {
         "page must reference /api/logs/stream: {body}"
     );
     assert!(
-        body.contains("Access Logs") || body.contains("access log"),
+        body.contains("<title>Access logs"),
         "page must be titled as an access log viewer: {body}"
     );
 }

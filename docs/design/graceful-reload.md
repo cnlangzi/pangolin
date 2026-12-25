@@ -1,18 +1,15 @@
 # Graceful reload
 
-Replacing the gateway's binary or its configuration without a
-downtime window needs four things, and this document describes the
-four the gateway has today:
+The gateway can replace its binary or reload its configuration without
+interrupting public traffic. Four mechanisms support the handover:
 
-1. **two processes can hold the same port at the same time** —
-   `SO_REUSEPORT` on every listener but the admin one (issue #233,
-   issue #261),
-2. **the operator can tell whether the new configuration is usable
-   before the switch** — `pangolin-ngx --check` (issue #233),
-3. **the operator can address the running process by its number** —
-   the PID file (issue #233),
-4. **a handover that replaces the running process without a gap** —
-   the supervisor and the drain (issue #234).
+1. `SO_REUSEPORT` lets two processes bind the same port on every
+   listener except the admin listener (issues #233 and #261).
+2. `pangolin-ngx --check` validates the new configuration before the
+   switch (issue #233).
+3. The PID file identifies the running process (issue #233).
+4. The supervisor starts the replacement process and drains the
+   outgoing one (issue #234).
 
 For the configuration keys, see
 [`configuration.md`](../configuration.md) → `[pid]` and `[reload]`.

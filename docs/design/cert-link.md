@@ -1,22 +1,18 @@
-# Cert Link: Pre-Computed Domain → Cert, In-Memory Cache
+# In-memory domain-to-certificate index
 
-> **Status**: this document describes the cert-resolution path used by
-> the SNI callback in `pangolin-ngx`. Branch `fix/cert_www` ships it.
-> It replaces the v1 "exact filename match on the filesystem" lookup
-> with a derived-view cache that supports single-level wildcard
-> fallback.
+> **Status:** implemented in `fix/cert_www`. The `pangolin-ngx` SNI
+> callback uses a derived in-memory index with single-level wildcard
+> fallback instead of requiring an exact filename match.
 
 The v1 SNI callback looked up `cert_dir/{sni}` and `cert_dir/{sni}+rsa`
-on the filesystem — exact match only. A user with a wildcard cert for
-`*.example.com` could not serve `api.example.com` (or `www.example.com`,
-or anything else not in the exact cert filename) because the lookup
-returned no file and the handshake died with an `unrecognized_name`
-alert. Certbot / Caddy do this fallback for free, so users reasonably
-expected pangolin to do the same.
+on the filesystem. The lookup could not match a wildcard certificate
+for `*.example.com` to an SNI name such as `api.example.com`. If no
+exact file matched, the handshake failed with an `unrecognized_name`
+alert.
 
-This doc explains how the new `CertLinkCache` resolves the link at
-write time, exposes it at read time, and stays in sync with the
-underlying `domains` and `certs` tables without a DB schema change.
+`CertLinkCache` resolves domain-to-certificate mappings at write time
+and serves them at handshake time. It stays in sync with `domains`
+and `certs` without changing the database schema.
 
 For the broader TLS listener / SNI callback design, see
 [`reverse-proxy.md`](reverse-proxy.md). For the autocert blob layout

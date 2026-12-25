@@ -1,39 +1,29 @@
-# SSE / Streaming Reconnect — Stateless half-close contract
+# SSE and streaming reconnects: stateless half-close contract
 
-> **Status**: shipped. Defines the contract pangolin provides
-> for SSE / long-lived chunked responses when a client disconnects and
-> (later) reconnects.
->
-> **Note (issue #153)**: the tunnel is a byte splice now, so the
-> gateway streams the response with pingora's own HTTP client on
-> **both** the direct and the tunnelled path — the separate tun-side
-> streaming path this doc used to describe is gone. The *contract*
-> (a client disconnect must reach the backend promptly) is
-> unchanged and still holds; the mechanism is now the tunnel
-> stream's close reaching the tun's relay.
+> **Status:** implemented. This contract covers client disconnects and
+> reconnects during SSE and long-lived chunked responses.
 
-This doc captures the behaviour **pangolin does and does not provide** for
-SSE-style streams. For the transport-level details (the byte splice,
-the CONNECT instruction, the two transports), see
-[`tunnel.md`](tunnel.md). For the
-direct-path streaming flow (pingora-native, no buffering), see
+Since issue #153, Pangolin uses the same Pingora HTTP client for direct
+and tunneled streaming responses. A client disconnect must reach the
+backend promptly on both paths. For tunneled requests, closing the
+tunnel stream notifies the tunnel client's relay.
+
+See [`tunnel.md`](tunnel.md) for the byte relay, CONNECT instruction,
+and transports. For direct streaming without proxy buffering, see
 [`reverse-proxy.md`](reverse-proxy.md).
 
 ## Context
 
-`pangolin-ngx` forwards SSE / long-lived streaming responses (the
-`is_streaming_header` heuristic) on **both** delivery paths — direct
-and tunnelled. On either path the response body is forwarded by
-pingora's own HTTP client: it writes the bytes it reads from the
-backend straight to the client, as they arrive. There is no buffering
-layer in between and no body-forwarding loop of our own.
+`pangolin-ngx` identifies SSE and other long-lived streaming responses
+using `is_streaming_header`. On both delivery paths, Pingora forwards
+response bytes as they arrive. Pangolin adds no buffering layer or
+separate body-forwarding loop.
 
-When a client browser disconnects mid-stream, pingora drops the
-upstream connection. On the tunnelled path that upstream connection
-*is* a tunnel byte stream, so dropping it closes the stream; the tun
-reads the end of the request and its relay tears the backend
-connection down — see "The tunnel stream's close reaches the tun's
-relay" below for the two shapes that teardown takes.
+When a client disconnects midstream, Pingora drops the upstream connection.
+On the tunneled path, this closes the tunnel byte stream. The tunnel
+client sees the end of the request and closes the backend connection.
+See "The tunnel stream's close reaches the tun's relay" for how the two
+transports handle closure.
 
 **Before the splice rewrite (issue #153)** the tun held the response:
 it buffered the whole body before forwarding it and ran its own

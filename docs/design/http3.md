@@ -7,19 +7,18 @@
 
 ## The problem
 
-The gateway's public listeners are TCP only: `addr.http` is plain
-HTTP/1.1, `addr.https` is OpenSSL's TLS with an SNI callback and a
-dynamic ALPN that picks `h2` or `http/1.1`. A client that speaks
-HTTP/3 — `curl --http3`, a QUIC-native client, a mobile SDK — cannot
-use the gateway at all.
+Before HTTP/3 support, the gateway's public listeners accepted only TCP.
+`addr.http` served plaintext HTTP/1.1, and `addr.https` used OpenSSL with
+an SNI callback and dynamic ALPN to select `h2` or `http/1.1`. Clients
+could not connect to the gateway over QUIC.
 
 pingora 0.9.1, the published release the tree depends on, has **no
-HTTP/3**: `pingora-proxy` ships `proxy_h1.rs` and `proxy_h2.rs` and
-nothing else. The tree does not fork pingora (AGENTS.md rule 7), and
-pingora upstream is dormant, so a patch is not an option either.
+HTTP/3**: `pingora-proxy` ships `proxy_h1.rs` and `proxy_h2.rs`.
+Pangolin uses published releases and does not maintain a Pingora fork
+(AGENTS.md rule 7).
 
-What pingora *does* offer is a public seam for a downstream that is
-neither h1 nor h2:
+Pangolin uses Pingora's public custom-session interface to integrate a
+different downstream transport:
 
 | API | Where |
 | --- | ----- |
@@ -27,10 +26,10 @@ neither h1 nor h2:
 | `HttpServerApp::process_new_http(&Arc<Self>, ServerSession, &ShutdownWatch)` | `pingora-core/src/apps/mod.rs` |
 | `custom::server::Session` | `pingora-core/src/protocols/http/custom/server.rs` |
 
-`process_new_http` is the executor's own entry point for a request:
-the same `AppProxy`, the same upstream client, the same forwarding
-decision as an h1 or an h2 request. The h3 module is a **transport**,
-not a second proxy (invariant 1 and invariant 2).
+`process_new_http` sends HTTP/3 requests through the same `AppProxy`,
+upstream client, and forwarding policy as HTTP/1.1 and HTTP/2. The HTTP/3
+module adds a transport without creating a separate proxy path
+(invariants 1 and 2).
 
 ## The shape
 
@@ -102,10 +101,9 @@ the connection open, so the QUIC idle timeout never fires.
 
 ## The provider gate
 
-A site behind a front CDN or a load balancer never sees HTTP/3: the
-front end terminates the client's connection itself and talks h1/h2
-to the origin. Offering h3 to such a site would be a **false offer**
-— the client would try, fail and fall back, on every connection.
+When a CDN or load balancer terminates the client's HTTP/3 connection,
+it forwards the request to Pangolin over HTTP/1.1 or HTTP/2. Pangolin
+advertises its own HTTP/3 endpoint only for sites it serves directly.
 
 So the QUIC handshake resolves the SNI to the site's **effective**
 provider (`App::provider_for_host`, the same inheritance chain the
@@ -242,15 +240,14 @@ start (issue #377, R5).
 
 `alt_svc_port` is unset by default, and an unset value means the
 gateway advertises **no** `Alt-Svc` header at all. The gateway cannot
-know which port the client sees — a front load balancer may have
-rewritten it — and advertising a wrong port would make every client
+know which port the client sees — a load balancer may have
+rewritten it — and advertising a wrong port would make clients
 try a dead endpoint before it falls back to TCP. The operator says
 which port it is.
 
-The `Alt-Svc` header is written only for a site the client talks to
-**directly** (the same provider gate as the handshake): a site behind
-a front CDN never sees the client, so an `Alt-Svc` would send it to a
-port the front end does not serve.
+Pangolin writes `Alt-Svc` only for sites using the `direct` provider,
+the same check as for the QUIC handshake. Behind a CDN, HTTP/3
+advertisement belongs to the CDN's client-facing connection.
 
 It is written only when the endpoint is **actually bound**, too: the
 operator's port and the configuration's switch say nothing about

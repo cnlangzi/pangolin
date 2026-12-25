@@ -1753,7 +1753,7 @@ async fn real_e2e_two_sessions_of_one_tunnel_node_coexist() {
     );
     // Two sessions of the one node.
     assert!(
-        body.contains("2 live session(s)"),
+        body.contains("Live sessions: 2"),
         "the node holds two sessions: {body}"
     );
     // The tunnel node is online — it holds a live session.
@@ -1869,7 +1869,7 @@ async fn real_e2e_the_operator_can_select_the_active_session() {
     );
     let body = resp.text().await.expect("read body");
     assert!(
-        body.contains("The tunnel session is gone."),
+        body.contains("The tunnel session no longer exists."),
         "the operator is told what happened: {body}"
     );
 }
@@ -1981,7 +1981,7 @@ async fn real_e2e_the_operator_can_disconnect_the_active_session() {
         .await
         .expect("read body");
     assert!(
-        body.contains("1 live session(s)"),
+        body.contains("Live sessions: 1"),
         "the node keeps its other session: {body}"
     );
     assert!(

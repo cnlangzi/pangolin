@@ -543,11 +543,11 @@ async fn referer_admin_pages_render_for_an_authenticated_admin() {
         assert_eq!(resp.status().as_u16(), 200, "{path} must render");
         let body = resp.text().await.expect("body");
         assert!(
-            body.contains("Referer Logs"),
+            body.contains("<title>Referral logs"),
             "{path} is missing the page title: {body}"
         );
         assert!(
-            body.contains(">Referers</a>"),
+            body.contains(">Referrals</a>"),
             "{path} is missing the nav entry: {body}"
         );
     }

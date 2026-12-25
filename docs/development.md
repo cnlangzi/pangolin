@@ -1,16 +1,14 @@
 # Development
 
-How to build, run and test Pangolin locally. The rules that bind a
-change live in [`AGENTS.md`](../AGENTS.md); this document carries the
-mechanics they point at.
+This guide covers building, running, and testing Pangolin locally. See
+[`AGENTS.md`](../AGENTS.md) for contribution requirements.
 
 ---
 
 ## The make targets
 
-Everything the project builds or runs goes through the `Makefile` at
-the repository root. `make help` prints the full list; these are the
-ones a change usually needs.
+The repository's `Makefile` provides the common build, run, and test
+commands. Run `make help` for the full list.
 
 | Target | What it does |
 | --- | --- |
@@ -18,17 +16,17 @@ ones a change usually needs.
 | `make build-ngx` | Release build of the gateway only |
 | `make build-tun` | Release build of the tunnel client only |
 | `make build-css` | Minified `assets/app.css` (Tailwind CLI) |
-| `make build-ui` | Unminified `assets/app.css` — the dev convenience |
-| `make dev-ui` | The same, in watch mode |
+| `make build-ui` | Unminified `assets/app.css` for development |
+| `make dev-ui` | Build development CSS in watch mode |
 | `make build-dist` | Docker build, exported to `build/output/` |
 | `make container-build` | The two runtime images (`pangolin-ngx:local`, `pangolin-tun:local`), assembled from the release binaries |
-| `make lint` | `fmt-check` + `clippy` + `test` + `test-js` — the gate CI runs |
+| `make lint` | Run the CI checks: `fmt-check`, `clippy`, `test`, and `test-js` |
 | `make test` | Unit tests (`cargo test --workspace --lib --bins`) |
 | `make test-js` | The client-side tests for `assets/app.js` (node) |
-| `make test-e2e` | The whole end-to-end suite (builds the binaries first) |
+| `make test-e2e` | Build the binaries and run the full end-to-end suite |
 | `make bench` | Reproducible data-plane load-test baseline (needs `oha` or `wrk`; see [Load testing](#load-testing)) |
 | `make cargo-mirror` | Install the crates.io mirror block into the host cargo config |
-| `make cargo-mirror-off` | Remove it again |
+| `make cargo-mirror-off` | Remove the mirror block from the host Cargo configuration |
 | `make start-ngx` / `make start-tun` | Build and run the binary in the foreground |
 | `make install-ngx` / `make install-tun` | Install and (re)start the systemd unit (needs sudo) |
 | `make purge-ui-cache` | Wipe the host cache of the tailwindcss / esbuild CLIs |
@@ -353,7 +351,7 @@ end-to-end check.
 
 Every release publishes two container images to GitHub Container
 Registry: `ghcr.io/kynocdn/pangolin-ngx` (the gateway) and
-`ghcr.io/kynocdn/pangolin-tun` (the tunnel node). Their definition
+`ghcr.io/kynocdn/pangolin-tun` (the tunnel client). Their definition
 is `packaging/container/runtime.dockerfile`, and the release workflow
 builds and pushes them.
 
@@ -460,10 +458,9 @@ other.
 
 ## The four test tiers
 
-Code without a test is a code path that will silently rot. Every
-non-trivial change ships with at least one test that would have failed
-before the change and passes after it. Pick the tier that matches what
-the change needs:
+Every nontrivial code change needs a regression test that fails before
+the change and passes afterward. Choose the narrowest tier that covers
+the behavior:
 
 | Tier | Where it lives | What it needs |
 | --- | --- | --- |
@@ -527,16 +524,12 @@ so another module's tests reach it only when the method is `pub(crate)`
 (or `pub(super)`) — the same treatment the test-only helper *modules*
 get, e.g. `pub(crate) mod tests;` in `crates/ngx/src/runtime.rs`.
 
-Name the test so the regression it pins is obvious from the function
-name — `real_e2e_direct_sse_streams_through` is better than
-`sse_test_3`. When you find a bug, the fix commit and the regression
-test go in the same PR; the test description explains *what* the bug
-was and *why* the test would have caught it, so the next person reading
-the diff knows what the test is for without running it.
+Name tests for the behavior they protect, such as
+`real_e2e_direct_sse_streams_through`. Include a bug fix and its regression
+test in the same PR, and explain what failed and how the test detects it.
 
-If a fix is genuinely untestable (e.g. it depends on a kernel quirk you
-can't reproduce in CI), say so in the PR description — don't silently
-ship an unverified change.
+If you cannot test a fix—for example, because CI cannot reproduce a
+kernel-specific condition—explain the limitation in the PR description.
 
 ---
 

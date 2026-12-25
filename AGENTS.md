@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Pangolin is a reverse-proxy gateway: this repository builds the
+Pangolin is a self-hosted reverse proxy. This repository builds the
 `pangolin-ngx` process, the `pangolin-tun` tunnel client and the admin
 UI. Every rule below binds the change you are making — check it before
 you edit. [README.md](./README.md) is the project overview;
@@ -8,28 +8,22 @@ you edit. [README.md](./README.md) is the project overview;
 
 ## Glossary
 
-Six words carry the project's vocabulary. Use them consistently across
-the code, the documentation and the UI.
+Use these terms consistently across code, documentation, and the admin UI.
 
 - **Pangolin** — a running gateway: the `pangolin-ngx` process. This
   is what an operator runs and what a fleet consists of. Lives in
   `crates/ngx/`, `crates/pangolin-core/` and `crates/tun/`.
-- **admin** — the node's own browser interface: the operator-facing
-  UI, served on the `admin.addr` port, with a cookie session and
-  CSRF. Lives in `crates/admin/`.
-- **dashboard** — the central product that manages a fleet of
-  gateways. It is the only legitimate caller of the API. The
-  connection to it is configured on the node's `/settings` page.
-- **API** — the dashboard-facing management interface of one node: a
-  JSON API under `/api/v1/`, on its own listener, with its own
-  authentication. Lives in `crates/api/`, specified in
-  [docs/apis/dash.md](docs/apis/dash.md).
-- **tun** — the tunnel client: the `pangolin-tun` process that opens
-  the tunnel to a gateway. Lives in `crates/tun/` and in the
-  `tun` table.
-- **tunnel node** — one tun instance connected to a gateway: a row
-  of the `tun` table. Lives in `crates/pangolin-core/src/types.rs`
-  (`Tun`) and `crates/pangolin-core/src/db.rs`.
+- **admin UI** — the gateway's local browser interface, served on
+  `admin.addr` and authenticated by a cookie session with CSRF protection.
+  Lives in `crates/admin/`.
+- **dashboard** — the optional central fleet manager. The gateway connects
+  to it from `/settings`. The local admin UI's home page is **Overview**.
+- **management API** — the dashboard-facing `/api/v1/` JSON interface on
+  the gateway-initiated channel. See [Dashboard API](docs/apis/dash.md).
+- **tunnel client** — `pangolin-tun`, the process that connects to the
+  gateway. Lives in `crates/tun/`.
+- **tunnel node** — a client registration on a gateway, represented by
+  a row in the `tun` table whether the client is online or offline.
 
 ## Design principles
 
@@ -38,11 +32,11 @@ breaks a contract an operator already depends on.
 
 | # | Invariant | Design documents |
 | --- | --- | --- |
-| 1 | **One forwarding path.** A direct backend and a tun backend go through the same pingora machinery; the tun is a byte splice and does not speak HTTP. | [tunnel](docs/design/tunnel.md), [reverse-proxy](docs/design/reverse-proxy.md) |
+| 1 | **One forwarding path.** Direct and tunneled backends use the same Pingora forwarding path. The tunnel relays bytes without interpreting HTTP. | [tunnel](docs/design/tunnel.md), [reverse-proxy](docs/design/reverse-proxy.md) |
 | 2 | **One HTTP client on the data plane.** pingora carries every forwarded request; `reqwest` in the gateway is control plane (the DNS provider API, the provider range fetch), and the DNS-01 TXT check goes through hickory-resolver. | [reverse-proxy](docs/design/reverse-proxy.md) |
 | 3 | **Configuration in YAML, state in SQLite, only derived data in memory.** The indexes over domains, limits, providers, certs and tuns are rebuilt after the admin writes them; a new process-local cache has to say how it reconciles with the database. | [routing-and-index](docs/design/routing-and-index.md) |
-| 4 | **admin and the command channel are two surfaces with two authentication schemes.** admin is the node's own browser interface (cookie session plus CSRF); the dashboard-facing API is an **outbound** channel — the node dials out, so the gateway exposes no management port — with its own two-way signatures; the dashboard is not a caller of admin and the two must not share a session. | [api](docs/apis/dash.md) |
-| 5 | **Side channels do not take part in the forwarding decision.** The access log, bot log, referer log and traffic counters are in-memory ring buffers plus side files; their failure must not affect request forwarding. | [access-log](docs/design/access-log.md), [bot-log](docs/design/bot-log.md), [referer-log](docs/design/referer-log.md), [traffic](docs/design/traffic.md) |
+| 4 | **The admin UI and management API have separate authentication.** The admin UI uses a cookie session and CSRF protection. The gateway initiates the dashboard connection, which uses two-way signatures and needs no inbound management listener. The dashboard does not use or share a session with the admin UI. | [api](docs/apis/dash.md) |
+| 5 | **Observability does not control forwarding.** Failures in access logs, bot logs, referral logs, or traffic counters must not affect request forwarding. | [access-log](docs/design/access-log.md), [bot-log](docs/design/bot-log.md), [referer-log](docs/design/referer-log.md), [traffic](docs/design/traffic.md) |
 | 6 | **Failures stay local.** A tun going offline, a site that fails to resolve, a missing certificate, a provider list that fails to download — none of them may take the gateway down. | [rate-limit](docs/design/rate-limit.md), [cert-link](docs/design/cert-link.md), [provider](docs/design/provider.md) |
 | 7 | **What is published is a contract.** The tun wire protocol, the API contract, the configuration keys and the database schema are interfaces that have shipped; changing them is a breaking change that needs a version and a migration note. | [tunnel](docs/design/tunnel.md), [api](docs/apis/dash.md), [migrations](docs/migrations.md) |
 

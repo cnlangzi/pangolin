@@ -1,11 +1,8 @@
-# Access Log: SSE Real-Time Push + Per-Day JSONL
+# Access logs: live stream and daily JSONL
 
-Live, in-process, admin-only access log viewer for `pangolin-ngx`, plus the
-per-day JSONL file every proxied request leaves behind. The viewer replaces
-the "grep the proxy log" workflow for ad-hoc operational triage with a tab in
-the admin UI that streams every proxied request as it completes; the file
-answers the question the live view cannot — "who was hitting the gateway
-yesterday?".
+The `pangolin-ngx` admin UI streams access log entries as proxied requests
+complete. The live view uses in-memory data for troubleshooting; the daily
+JSONL files preserve the records for later analysis.
 
 For the corresponding config keys, see
 [`configuration.md`](../configuration.md#access-log).
@@ -14,10 +11,10 @@ For the corresponding config keys, see
 
 | Goal | Notes |
 | ---- | ----- |
-| Operator can see "what's hitting the proxy right now" without leaving the browser | Drives the design toward a dashboard tab rather than a CLI |
-| The record survives a restart | Since issue #385 every proxied request also leaves one line in `access-YYYY-MM-DD.jsonl`. The in-memory views stay volatile — the file is the record. |
-| Survives an admin opening the page a few minutes after the events | Bounded ring buffer replay on connect |
-| Auth is mandatory | Anonymous browsers must not be able to subscribe (or to enumerate traffic). Same admin-cookie check as the rest of the dashboard. |
+| Inspect current proxy traffic in the browser | The live view is part of the admin UI |
+| Retain records across restarts | Every proxied request also adds one line to `access-YYYY-MM-DD.jsonl` (issue #385); the in-memory view does not persist |
+| Show recent requests when an operator opens the page | Replay the bounded ring buffer on connect |
+| Require authentication | The stream uses the same session cookie check as the rest of the admin UI |
 | Bounded memory | Two configurable caps — ring buffer (per-entry cost) and broadcast channel (per-subscriber cost) |
 
 ## Non-goals
@@ -139,15 +136,13 @@ whatever the client sent. The proxy does not parse the value: the
 analysis happens off the proxy path, and it is the analyst's job to
 decide what to keep.
 
-**The entry is forensic, not sanitised.** A client can put anything into
-`Referer` — userinfo (`https://user:secret@…`), tokens in the query
-string. The raw value is kept on purpose, so the ring buffer, the SSE
-stream and `GET /api/v1/logs/access` carry secret-bearing material and
-want the same access care as a credential store. The referer log's own
-rows are the sanitised counterpart — see
-[`referer-log.md`](./referer-log.md).
+**Access log entries are not sanitized.** The raw `Referer` value may
+contain user info such as `https://user:secret@…` or tokens in the query
+string. The ring buffer, SSE stream, and `GET /api/v1/logs/access`
+therefore need access controls comparable to a credential store's.
+The [referral log](./referer-log.md) stores sanitized URLs.
 
-**Do not join this log against the referer log on `referer`.** The two
+**Do not join this log to the referral log on `referer`.** The two
 logs store different strings under that name, and this entry carries no
 `referer_host` to join on either — see
 [`referer-log.md`](./referer-log.md) for the correlation key.
@@ -203,7 +198,7 @@ leave the file empty for everything but the bots.
 ### The writer
 
 The access log's writer is the same program as the bot log's and the
-referer log's, with a different row type: the mechanism lives in
+referral log's, with a different row type: the mechanism lives in
 `crates/pangolin-core/src/jsonl.rs` (`JsonlWriter<T>`) and the three
 channels share it.
 
@@ -338,7 +333,7 @@ Both sit behind the same admin-session check as the rest of the
 dashboard: an anonymous request is redirected to `/login`. The live
 page stays at `/logs`; the two new pages hang off it through a
 `Live | History | Stats` sub-nav, exactly like the bot log's and the
-referer log's.
+referral log's.
 
 The readers live in `crates/pangolin-core/src/access_log.rs` — the
 writer's module, so the row type and the file-name convention have one
@@ -425,7 +420,7 @@ for instead of the browser falling back to "All sites".
 site's own domain literals (exact FQDNs and wildcard literals) — and
 resolves a host through `pangolin_core::index::site_of_host`, the very
 rule the router uses. The query-time decision and the request-time
-routing decision therefore cannot drift. The referer log's
+routing decision therefore cannot drift. The referral log's
 `RefererSiteFilter` is a type alias of the same type, so there is one
 scope implementation, not two.
 
@@ -682,7 +677,7 @@ misconfigured key must not take the gateway down.
   access log's side of the shared JSONL writer (issue #385), and the
   read-only history / stats readers of the day files (issue #403).
 - `crates/pangolin-core/src/jsonl.rs` — `JsonlWriter<T>`, the writer
-  mechanism the bot log, the referer log and the access log share.
+  mechanism shared by the bot, referral, and access logs.
 - `crates/pangolin-core/src/log_broadcast.rs` — `LogBroadcast`, the
   channel wrapper that keeps the request path off the channel's lock
   while nobody is subscribed.

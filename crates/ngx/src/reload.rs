@@ -61,6 +61,10 @@
 //! the **old** binary again and the handover would change nothing.
 //! The path in `argv[0]` is where the new binary lands.
 
+// The socket-inode set is read from `/proc/self/fd`, which only exists
+// on Linux; the import carries the same gate so the other platforms do
+// not see an unused import.
+#[cfg(target_os = "linux")]
 use std::collections::HashSet;
 use std::io;
 use std::os::fd::RawFd;

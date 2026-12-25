@@ -1,14 +1,12 @@
 # Configuration
 
-Pangolin ships two binaries — `pangolin-ngx` (the gateway) and
-`pangolin-tun` (the tunnel client) — each with its own YAML config
-file. The two files describe two independent processes and share no
-fields.
+Pangolin has two independently configured processes: `pangolin-ngx` (the
+gateway) and `pangolin-tun` (the tunnel client). Each reads its own YAML file.
 
 | Binary   | Config file   | Top-level purpose                                       |
 | -------- | ------------- | ------------------------------------------------------- |
-| `ngx`    | `ngx.yml`     | Reverse-proxy listen sockets + orthogonal features       |
-| `tun`    | `tun.yml`     | The gateways to connect to (address, token, node name) + log routing |
+| `ngx`    | `ngx.yml`     | Gateway listeners and feature settings |
+| `tun`    | `tun.yml`     | Gateway connections (address, token, and tunnel node name) and logging |
 
 ## File lookup
 
@@ -21,11 +19,10 @@ system-wide default location**.
 
 ## Checking the configuration before a restart
 
-`pangolin-ngx` takes a second flag, `--check`: it runs the
-validation steps of the real startup — parse the configuration, parse
-the listen addresses, open the database, verify the cert dir,
-reconcile the certificates on disk, build the SNI callback — and then
-stops. It binds no port, starts no service and writes no PID file.
+`pangolin-ngx --check` runs startup validation and exits. It parses the
+configuration and listener addresses, opens the database, checks the
+certificate directory, reconciles the certificates on disk, and builds the
+SNI callback. It does not bind ports, start services, or write a PID file.
 
 ```console
 $ pangolin-ngx --config /etc/pangolin/ngx.yml --check
@@ -33,27 +30,23 @@ $ echo $?
 0
 ```
 
-A successful check prints nothing at all; a failing one exits
-non-zero and names the problem on stderr. The check is **not**
-read-only: it opens the database (which applies the pending
-migrations and resets the certificate rows a dead process left in
-`Issuing`) and reconciles the certificates on disk into the `certs`
-table, exactly as a real start would.
+A successful check produces no output. On failure it exits with a nonzero
+status and reports the error on stderr. The check is **not read-only**:
+it applies pending migrations, resets certificate rows left in `Issuing`
+by a stopped process, and reconciles certificates on disk with `certs`,
+just as startup does.
 
-Two things to know: the database is the `pangolin.db` in the
-**current working directory**, so run the check from the directory
-the service runs in (`/var/lib/pangolin` for the package); and the
-check writes to the database, so do not run it against a live
-gateway's. See
+The check opens `pangolin.db` in the **current working directory**. Run it
+from the service's working directory (`/var/lib/pangolin` for a packaged
+installation), but do not run it against a live gateway's database. See
 [design/graceful-reload.md](design/graceful-reload.md#pangolin-ngx---check).
 
 ## Environment variable override
 
-Both config files are loaded with `figment`, which means the YAML
-file is the base and any matching env var wins on top. Use this to
-keep secrets out of the file (run a tun on a separate host with the
-gateway list in a `TUN_GATEWAYS` env var) and to vary per-deploy
-values (listen ports, log levels) without editing the file.
+Both processes load YAML through `figment`. Matching environment variables
+override file values. Use them to keep secrets out of the file, such as
+by setting `TUN_GATEWAYS` on a tunnel client host, or to set listener
+ports and log levels per deployment.
 
 Env-var name → config key mapping:
 
@@ -99,9 +92,8 @@ NGX_TUNNEL__ADDR=0.0.0.0:9001 ./pangolin-ngx
 ### Why no `${VAR}` in the YAML
 
 Older pangolin versions scanned the raw YAML text for `${VAR}` and
-expanded it before parsing. That worked most of the time but blew
-up if a comment happened to contain `${EXAMPLE}` as documentation
-— the loader would try to look up `EXAMPLE` and fail. The
+expanded it before parsing. Even `${EXAMPLE}` in a comment caused the
+loader to look up `EXAMPLE` and fail if it was unset. The
 `figment` loader only ever operates on parsed values, so the YAML
 text is never re-scanned and comments are inert. Use the `NGX_*` /
 `TUN_*` env-var names instead.
@@ -396,7 +388,7 @@ gateway itself keeps running.
 | `bot.dir`              | `path`   | `./logs/bots` | no | Output directory for `bot-YYYY-MM-DD.jsonl`. Created lazily on first write. Rotation is **daily at UTC 00:00**; no size-based rotation in v1. The gateway deletes the files itself — `log_bot_retention_days` on the `system_config` row says how many days are kept (30 by default, `0` = forever, issue #406). |
 | `bot.cache_dir`        | `path`   | `./logs/bots/cache` | no | knownbots cache root: per-bot `ips.txt` (downloaded CIDRs) and `rdns.txt` (successful PTR results). A `conf.d/` sub-directory may hold extra bot YAMLs; each one states the crawler's `category` (`search_engine` / `ai_bot` / `social` / `monitoring` / `ads_bot`) — one that cannot be parsed, or that names no category, is **skipped and reported** on `/logs/bots` (the gateway still starts). |
 | `bot.refresh_interval_secs` | `u64` | `86400` | no | Seconds between successful official IP-list refreshes. On refresh failure the scheduler retries with exponential backoff (5s → 5min) instead of waiting a full interval. `0` still runs one startup refresh, then sleeps for a very long time. |
-| `referer.enabled`        | —        | —       | no       | **Retired** (issue #227). The referer log side-channel is always on. A config that still carries the key parses fine and logs a warning naming it; the environment form (`NGX_LOG__REFERER__ENABLED`) is ignored without one. See [design/referer-log.md](design/referer-log.md#the-referer-log-is-always-on). |
+| `referer.enabled`        | —        | —       | no       | **Retired** (issue #227). Referral logging is always enabled. The gateway accepts this YAML key and logs a warning; it ignores `NGX_LOG__REFERER__ENABLED` without warning. See [design/referer-log.md](design/referer-log.md#the-referer-log-is-always-on). |
 | `referer.recent`         | `usize`  | `200`   | no       | Capacity of the in-memory ring buffer for `/logs/referers` late-join replay. Set to `0` to disable replay (the live SSE + JSONL still work). |
 | `referer.capacity`       | `usize`  | `1000`  | no       | Capacity of the dedicated `tokio::sync::broadcast` channel for referral rows. A lagged subscriber sees `: lagged N events` on `/api/logs/referers/stream`. |
 | `referer.dir`            | `path`   | `./logs/referers` | no | Output directory for `referer-YYYY-MM-DD.jsonl`. Created lazily on first write. Rotation is **daily at UTC 00:00**; no size-based rotation in v1. The gateway deletes the files itself — `log_referer_retention_days` on the `system_config` row says how many days are kept (30 by default, `0` = forever, issue #406). |
@@ -440,17 +432,15 @@ gateway itself keeps running.
 > official/custom CIDR → cached RDNS (with FCrDNS on cold lookup).
 > See [design/bot-log.md](design/bot-log.md).
 
-> **Referer log side-channel.** Each request's `Referer` header is
-> read on the hot path, but only a **top-level document navigation**
+> **Referral logs.** The gateway reads the `Referer` header on the
+> request path, but only a **top-level document navigation**
 > (`Sec-Fetch-Dest: document`, or an `Accept` header containing
-> `text/html` when that header is absent) is eligible — a page view
-> pulls a couple of dozen subresources, each carrying the same
-> `Referer` header, so counting requests would inflate the figure
-> roughly twentyfold. A referral is recorded when the referrer's
+> `text/html` when `Sec-Fetch-Dest` is absent) is eligible. This avoids
+> counting subresource requests as separate referrals. A referral is recorded when the referrer's
 > owning **site** differs from the site serving the request; a link
 > between two domains of the same site is internal and is not
-> recorded. A referral to another site of ours is recorded as an
-> ordinary external referral — it is not labelled as ours.
+> recorded. Referrals between different configured sites are recorded as
+> ordinary external referrals.
 >
 > Each row stores the referring URL without its query string,
 > fragment and userinfo, plus the lowercased referrer host (the
@@ -459,13 +449,13 @@ gateway itself keeps running.
 > domain re-groups its history. See
 > [design/referer-log.md](design/referer-log.md).
 
-> **Tun log side-channel (issue #293).** What the **tunnel** did: the
-> requests that went through a tun (answered or not), the tunnel-layer
-> failures with their machine-readable classification (`not_online`,
+> **Tunnel logs (issue #293).** These record tunneled requests (whether
+> or not they received a response), failures with machine-readable
+> classifications (`not_online`,
 > `connect_timeout`, `stream_open_failed`, `backend_refused`,
 > `stream_broken`, `unsupported_backend`, `upstream_error`), and the
-> tunnel nodes coming and going. Memory only — there is no `dir` key
-> and no file is written; a restart clears the rows. The admin UI's
+> tunnel node lifecycle events. The log is in memory only: there is no
+> `dir` key, no file, and no data after a restart. The admin UI's
 > `/logs/tun` page tails `GET /api/logs/tun/stream`, and the dashboard
 > reads the same snapshot through `GET /api/v1/logs/tun`. See
 > [design/tun-log.md](design/tun-log.md).
@@ -556,20 +546,18 @@ process model, the handover and what it costs.
 
 ### `system_config` table (DB) — provider + gateway headers
 
-Some knobs are **not** in `ngx.yml`: they describe what sits *in
-front of* pangolin (a CDN / load balancer), they change at runtime,
-and they are edited from the admin UI (`/settings`) or the admin
-API (`GET` / `POST /api/system/config`) — not by restarting the
-binary. They live in the `system_config` singleton row.
+Provider and gateway header settings are stored in the `system_config`
+singleton row, not in `ngx.yml`. Change them at runtime in the admin UI
+(`/settings`) or through the admin API (`GET` / `POST /api/system/config`).
 
 | Field                  | Type              | Default      | Notes |
 | ---------------------- | ----------------- | ------------ | ----- |
-| `provider`             | `direct` \| `cloudflare` \| `fastly` \| `cloudfront` \| `bunny` \| `akamai` \| `azure_front_door` \| `cdn77` \| `aliyun` \| `aliyun_esa` \| `tencent_cdn` \| `edgeone` \| `custom_lb` | `direct` | The front CDN / load balancer in front of the deployment. It decides both how the visitor's IP is resolved and where the published source-IP ranges come from. `direct` → the TCP peer is the visitor. Every other provider but `custom_lb` names its own header in the registry — see [design/provider.md](design/provider.md) for the table. `custom_lb` → the header names configured below. The column was named `frontend_mode` before V10; the values `direct`, `cloudflare` and `custom_lb` are unchanged, and V22 added the ten that came with it. |
+| `provider`             | `direct` \| `cloudflare` \| `fastly` \| `cloudfront` \| `bunny` \| `akamai` \| `azure_front_door` \| `cdn77` \| `aliyun` \| `aliyun_esa` \| `tencent_cdn` \| `edgeone` \| `custom_lb` | `direct` | The deployment topology and, when applicable, the CDN or load balancer. This setting determines how Pangolin resolves the client IP and where it fetches published source IP ranges. A `direct` deployment uses the TCP peer address. `custom_lb` uses the headers configured below. Other providers use the headers in the [provider registry](design/provider.md). V10 renamed `frontend_mode` to `provider`; V22 added ten values without changing `direct`, `cloudflare`, or `custom_lb`. |
 | `pgl_headers_enabled`  | `bool`            | `true`       | Master switch for the four `P-*` gateway headers (`P-Known-Bot`, `P-Client-Ip`, `P-Client-Country`, `P-Client-Region`). When off, the headers are not added — their names are still stripped from the incoming request, so a client can never impersonate them. |
-| `client_ip_header`     | `string \| null`  | `null`       | The first-level header carrying the visitor's IP. Used in `custom_lb` mode only. |
-| `client_country_header`| `string \| null`  | `null`       | The first-level header carrying the country code. Used in `custom_lb` mode only. |
-| `client_region_header` | `string \| null`  | `null`       | The first-level header carrying the region code. Used in `custom_lb` mode only. |
-| `origin_guard_enabled` | `bool`            | `false`      | The global default of the origin guard: whether a site that does not override it refuses requests whose TCP peer is outside its allowlist. |
+| `client_ip_header`     | `string \| null`  | `null`       | Provider header containing the client IP (`custom_lb` only). |
+| `client_country_header`| `string \| null`  | `null`       | Provider header containing the country code (`custom_lb` only). |
+| `client_region_header` | `string \| null`  | `null`       | Provider header containing the region code (`custom_lb` only). |
+| `origin_guard_enabled` | `bool`            | `false`      | Global default for origin protection. A site that inherits this setting uses it to determine whether to reject requests from TCP peers outside its allowlist. |
 
 The three header keys are independent: a configured key is read, an
 unconfigured key yields an empty value. They apply to `custom_lb`
@@ -591,10 +579,10 @@ override it; an unset site value inherits the global one.
 | ---------------------- | ----------------- | ------- | ----- |
 | `site_name`            | `string`          | —       | Primary key — the `sites.name` the row belongs to. |
 | `provider`             | `string \| null`  | `NULL`  | The site's provider. `NULL` → inherit the global one. |
-| `client_ip_header`     | `string \| null`  | `NULL`  | The site's own visitor-IP header name (`custom_lb` only). `NULL` → inherit the global name. |
+| `client_ip_header`     | `string \| null`  | `NULL`  | The site's client IP header name (`custom_lb` only). `NULL` → inherit the global name. |
 | `country_header`       | `string \| null`  | `NULL`  | The site's own country header name. `NULL` → inherit. |
 | `region_header`        | `string \| null`  | `NULL`  | The site's own region header name. `NULL` → inherit. |
-| `origin_guard_enabled` | `0` \| `1` \| `NULL` | `NULL` | The site's origin-guard switch. `NULL` → inherit the global default, `0` → off, `1` → on. |
+| `origin_guard_enabled` | `0` \| `1` \| `NULL` | `NULL` | Origin protection for the site. `NULL` → inherit the global default, `0` → off, `1` → on. |
 
 #### `site_origin_allow` table
 
@@ -603,8 +591,8 @@ override it; an unset site value inherits the global one.
 | `site_name` | `string` | The site the ranges belong to. |
 | `cidr`      | `string` | An address (`1.2.3.4`) or a CIDR range (`10.0.0.0/8`), in its canonical text form. |
 
-The manual ranges are **unioned** with the provider's published ones:
-the effective allowlist of a site is both.
+The site's effective allowlist combines its manual ranges and its
+provider's published ranges.
 
 #### `provider_ip_lists` table
 
@@ -625,13 +613,12 @@ The published ranges of every provider, one row per
 #### `site_rate_limits.custom_403_body`
 
 The per-site custom `403` page (raw HTML), next to the existing
-`custom_429_body`. Used for every `403` the gateway itself produces
-— the origin guard and the IP-blacklist rule. A `403` produced by the
-upstream backend is passed through unchanged. A blank body means the
-built-in default page.
+`custom_429_body`. Pangolin uses it for `403` responses from origin
+protection or IP block rules. Upstream `403` responses pass through
+unchanged. A blank body uses the built-in page.
 
-The provider model, the origin guard, the background fetch and the
-request-path order are documented in
+The provider model, origin protection, range refresh, and request
+processing order are documented in
 [design/provider.md](design/provider.md).
 
 ### `badbots_config` table (DB) — IP reputation

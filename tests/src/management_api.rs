@@ -168,7 +168,7 @@ async fn a_site_without_a_backend_is_refused() {
     assert_eq!(error_code(&json), "backend_invalid");
     assert_eq!(
         json["error"]["message"],
-        "Backend is required — fill in the host:port (or file path) field"
+        "Enter the backend as host:port or a file path."
     );
     assert_eq!(json["error"]["field"], "backend");
 }

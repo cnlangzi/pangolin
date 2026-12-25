@@ -1,23 +1,20 @@
-# The Edge Cache
+# Edge cache
 
-A response cache for static assets in `pangolin-ngx`: a memory tier in
-front of a disk tier, behind a hotness threshold. It is built on
-pingora 0.9.1's own cache engine (`pingora-cache`), so the state
-machine, the `Cache-Control` parser, the single-flight lock, the
-conditional requests and the stale windows are pingora's — this
-document is about the two decisions the engine cannot make for us:
-**which** responses are cacheable, and **where** they are kept.
+The `pangolin-ngx` edge cache stores frequently requested static assets
+in memory or on disk. Pingora 0.9.1's cache engine (`pingora-cache`)
+handles the state machine, `Cache-Control` parsing, request coalescing,
+conditional requests, and stale windows. This document describes which
+responses Pangolin caches and how it chooses a storage tier.
 
 ## Goals
 
 - A static asset that is requested twice is served from the cache the
   second time — the origin does not see the second request.
-- Only the **hot** files are stored. A file one visitor downloads once
-  a year costs a cache entry, an eviction and a write for nothing.
-- Small files are preferred over large ones: a small file earns its
-  bytes back far more often.
-- The cache **never** fails a request. A cache that cannot store or
-  read something lets the request go to the origin.
+- Cache only frequently requested files to avoid unnecessary writes and
+  evictions.
+- Prefer small files to make better use of cache capacity.
+- A cache read or write failure does not fail the request; requests the
+  cache cannot serve go to the upstream backend.
 
 ## Non-goals
 
@@ -35,19 +32,16 @@ document is about the two decisions the engine cannot make for us:
 > **The response of a static asset that the cache serves is the same
 > for every visitor.**
 
-Everything below follows from that sentence. The cache stores one
-answer per (path, encoding) and hands it to whoever asks, so the
-answer must not depend on who is asking. That is why:
+The cache stores one response per path and encoding. That response
+must not depend on the client:
 
 - a request that carries a `Cookie` or an `Authorization` header
   **bypasses** the cache — it is not stored and not served from it;
 - the cache does not vary on anything but the encoding;
-- the `cache.types` whitelist is the guard that says "the answer of
-  this path does not depend on the visitor".
+- `cache.types` must list only extensions served without personalization.
 
-An operator who puts a personalized response behind a whitelisted
-extension breaks the contract, and the cache will serve one visitor's
-answer to another.
+If an allowed extension serves a personalized response, the cache can
+serve that response to another client.
 
 ## What is cacheable
 
@@ -557,7 +551,7 @@ dashboard.
 ## Where the cache sits in the request
 
 ```
-request_filter        site lookup, rate limit, origin guard
+request_filter        site lookup, rate limit, origin protection
         │
         ▼
 proxy_cache
@@ -572,7 +566,7 @@ proxy_cache
 proxy_to_upstream       the origin, for a miss
 ```
 
-The site lookup, the rate limit and the origin guard run **before**
+Site lookup, rate limiting, and origin protection run **before**
 the cache, so a cache hit goes through the same three gates as a miss
 does. That is the same order the gateway has always had, and it is
 what an operator expects: the cache does not become a way around the

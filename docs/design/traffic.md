@@ -1,28 +1,29 @@
-# In-Memory Traffic Stats
+# In-memory traffic metrics
 
-Process-local Network / Request counters for `pangolin-ngx`. No
-persistence — restart clears everything. Complements the per-request
-[`/logs`](access-log.md) stream with aggregates.
+`pangolin-ngx` aggregates network and request metrics in memory.
+The metrics complement the per-request [`/logs`](access-log.md) stream
+and reset when the gateway restarts.
 
 ## Goals
 
-- Operator can see current RPS, body bytes, status mix, p95, and
-  per-host tables without leaving the admin UI.
-- Stats **must not delay the proxy**. A full side-channel drops the
-  sample; the request still completes.
+- Show current requests per second, body bytes, status distribution,
+  p95 latency, and per-host traffic in the admin UI.
+- Collect metrics without delaying forwarding. If the metrics channel
+  is full, the sample is dropped and the request still completes.
 - Cover every HTTP request pingora finishes — including the
   `request_filter` short-circuits (unknown host, ACME, `file://`) —
-  via `ProxyHttp::logging`. A tunnelled request is **not** a
+  via `ProxyHttp::logging`. A tunneled request is **not** a
   short-circuit: it travels through pingora's upstream path like a
   direct one and is recorded with the `Tunnel` route.
 
 ## Non-goals
 
-- Persistence / JSONL / cross-restart.
+- Persistence, including JSONL export or retention across restarts.
 - Prometheus text exposition (same atomics can feed it later).
 - GeoIP, unique visitors, top client IP.
 - TLS handshake failures (they never reach HTTP `logging`).
-- tun-process-local stats (tunnel is a *route* dimension on ngx).
+- Metrics inside the tunnel client process. The gateway records tunnels
+  as a route dimension.
 
 ## Architecture
 

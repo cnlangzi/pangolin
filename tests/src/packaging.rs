@@ -658,6 +658,31 @@ fn the_packaged_units_stay_in_sync_with_the_ansible_units() {
     }
 }
 
+/// Package search results should tell operators which component to install
+/// without requiring them to recognize the `ngx` and `tun` suffixes.
+#[test]
+fn rendered_package_descriptions_distinguish_the_proxy_and_tunnel_client() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    for (package, terms) in [
+        ("pangolin-ngx", ["self-hosted reverse proxy", "bot logs"]),
+        ("pangolin-tun", ["tunnel client", "private backends"]),
+    ] {
+        let out = dir.path().join(format!("{package}.yaml"));
+        let manifest: Value =
+            serde_yaml::from_str(&render_nfpm(package, "amd64", &out)).expect("rendered YAML");
+        let description = manifest
+            .get("description")
+            .and_then(Value::as_str)
+            .expect("package description");
+        for term in terms {
+            assert!(
+                description.contains(term),
+                "{package} should mention {term}"
+            );
+        }
+    }
+}
+
 // ── the file lists ──────────────────────────────────────────────────────────
 
 /// The file list of each package is exactly the documented one.

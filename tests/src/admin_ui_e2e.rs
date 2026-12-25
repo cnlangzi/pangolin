@@ -1501,7 +1501,7 @@ async fn domains_edit_nonexistent_dns_provider_rejected() {
     );
     let body = resp.text().await.unwrap();
     assert!(
-        body.contains("does not exist"),
+        body.contains("Add it under DNS first."),
         "error should mention missing provider, got: {}",
         body
     );
@@ -1609,7 +1609,7 @@ async fn certs_list_page_renders() {
     assert_eq!(resp.status().as_u16(), 200);
     let body = resp.text().await.unwrap();
     assert!(
-        body.contains("Certs") || body.contains("Certificates"),
+        body.contains("<title>TLS certificates"),
         "page should contain cert heading"
     );
 }
@@ -1663,8 +1663,8 @@ async fn tunnels_list_renders_with_new_button() {
     let body = resp.text().await.unwrap();
     assert!(body.contains("Tunnel") || body.contains("tunnel"));
     assert!(
-        body.contains("New tunnel"),
-        "tunnels page should expose a 'New tunnel' link"
+        body.contains(r#"href="/tun/new""#) && body.contains("Register tunnel node"),
+        "tunnels page should expose a registration link"
     );
 }
 
@@ -1884,7 +1884,7 @@ async fn tunnels_edit_page_prefilled() {
     let resp = client.get("/tun/edit?name=edit-me-node").await.unwrap();
     assert_eq!(resp.status().as_u16(), 200);
     let body = resp.text().await.unwrap();
-    assert!(body.contains("Edit tunnel"));
+    assert!(body.contains("<title>Edit tunnel node"));
     // Name should be shown as read-only display (not an input)
     assert!(body.contains("edit-me-node"));
     client
@@ -2133,7 +2133,7 @@ async fn nav_active_state_per_page() {
         ("/sites", "Sites"),
         ("/domains", "Domains"),
         ("/tun", "Tunnels"),
-        ("/certs", "Certs"),
+        ("/certs", "TLS certificates"),
     ];
 
     for (path, label) in &pages {
@@ -2406,7 +2406,7 @@ async fn site_domains_new_modal_preselected() {
         "Expected preselected site name to be carried in a hidden field"
     );
     assert!(
-        !body.contains("Select a site..."),
+        !body.contains("Select a site…"),
         "Site field should be locked (no dropdown) when invoked from a site sub-page"
     );
 }
@@ -2449,8 +2449,8 @@ async fn sites_create_preserves_form_values_on_error() {
     // The user-friendly summary error must be present, and the form
     // must pre-fill the name input with the value the user typed.
     assert!(
-        body.contains("Backend is required"),
-        "summary error should mention 'Backend is required'"
+        body.contains("Enter the backend as host:port or a file path."),
+        "the validation error should explain how to enter the backend"
     );
     // The name input must carry `value="preserved-name"` so the user
     // doesn't have to re-type it.
@@ -2734,7 +2734,7 @@ async fn sites_edit_and_update() {
         .await
         .unwrap();
     let bad_body = bad_resp.text().await.unwrap();
-    assert!(bad_body.contains("Backend is required"));
+    assert!(bad_body.contains("Enter the backend as host:port or a file path."));
     // The previous (good) backend must still be in the page (proves we
     // re-fetched the existing value rather than blanking it).
     assert!(
@@ -5225,8 +5225,8 @@ async fn admin_ui_site_domain_and_tunnel_pages_render_chinese() {
     for (needle, what) in [
         ("路由方式", "route-mode label"),
         ("跟随域名", "host-mode option"),
-        ("源站防护", "origin guard"),
-        ("前置 CDN", "front CDN block"),
+        ("源站防护", "origin protection"),
+        ("CDN 或负载均衡器", "CDN or load balancer block"),
     ] {
         assert!(
             body.contains(needle),
@@ -5259,7 +5259,7 @@ async fn admin_ui_site_domain_and_tunnel_pages_render_chinese() {
         "the Chinese DNS-provider label must be rendered: {body}"
     );
     assert!(
-        !body.contains("ACME challenge kind"),
+        !body.contains("ACME challenge type"),
         "the English challenge-kind label must be gone: {body}"
     );
 
@@ -5554,7 +5554,7 @@ async fn admin_ui_cert_dns_ratelimit_and_settings_pages_render_chinese() {
         "the English client-IP card title must be gone: {body}"
     );
     assert!(
-        !body.contains("Origin guard"),
+        !body.contains("Origin protection"),
         "the English origin-guard card title must be gone: {body}"
     );
 }
@@ -5678,11 +5678,11 @@ async fn admin_ui_access_and_bot_log_pages_render_chinese() {
         );
     }
     assert!(
-        !body.contains("Access Logs"),
+        !body.contains("Access logs"),
         "the English page title must be gone: {body}"
     );
     assert!(
-        !body.contains("Waiting for events"),
+        !body.contains("Waiting for requests"),
         "the English empty state must be gone: {body}"
     );
     // The sub-nav of the access log links the three views.
@@ -5726,7 +5726,7 @@ async fn admin_ui_access_and_bot_log_pages_render_chinese() {
         );
     }
     assert!(
-        !body.contains("Distinct hosts"),
+        !body.contains("Unique hosts"),
         "the English card title must be gone: {body}"
     );
 
@@ -5745,7 +5745,7 @@ async fn admin_ui_access_and_bot_log_pages_render_chinese() {
         );
     }
     assert!(
-        !body.contains("Bot Logs"),
+        !body.contains("Bot logs"),
         "the English page title must be gone: {body}"
     );
     assert!(
@@ -5790,7 +5790,7 @@ async fn admin_ui_access_and_bot_log_pages_render_chinese() {
         );
     }
     assert!(
-        !body.contains("One day and one host"),
+        !body.contains("Review verified bot traffic"),
         "the English subtitle must be gone: {body}"
     );
 }
@@ -5841,7 +5841,7 @@ async fn admin_ui_bots_summary_endpoint_serves_the_polled_fragment() {
     let body = resp.text().await.unwrap();
     for (needle, what) in [
         ("Total bot requests", "the total-requests card"),
-        ("Distinct (bot × host) pairs", "the distinct-pairs card"),
+        ("Unique bot–host pairs", "the distinct-pairs card"),
         ("Top bot", "the top-bot card"),
     ] {
         assert!(
@@ -5907,7 +5907,7 @@ async fn admin_ui_referer_log_and_traffic_pages_render_chinese() {
         );
     }
     assert!(
-        !body.contains("Referer Logs"),
+        !body.contains("Referral logs"),
         "the English page title must be gone: {body}"
     );
     // The sub-nav is pinned in markup, not as a bare word: the page
@@ -5962,7 +5962,7 @@ async fn admin_ui_referer_log_and_traffic_pages_render_chinese() {
         );
     }
     assert!(
-        !body.contains("One day and one site"),
+        !body.contains("See where visitors came from"),
         "the English subtitle must be gone: {body}"
     );
 
@@ -5972,7 +5972,7 @@ async fn admin_ui_referer_log_and_traffic_pages_render_chinese() {
         (">流量</h1>", "the page title"),
         ("内存中的网络与请求统计", "the subtitle"),
         ("重置计数", "the reset button"),
-        ("出站流量", "the body-out card"),
+        ("响应正文流量", "the body-out card"),
         ("错误率", "the error-rate card"),
         ("处理中请求", "the in-flight card"),
         (
@@ -6140,10 +6140,7 @@ async fn admin_ui_referers_summary_endpoint_keeps_the_site_scope() {
     // The three cards are there, in the operator's language.
     for (needle, what) in [
         ("Total referral hits", "the total-hits card"),
-        (
-            "Distinct (referrer × host) pairs",
-            "the distinct-pairs card",
-        ),
+        ("Unique referrer–host pairs", "the distinct-pairs card"),
         ("Top referrer", "the top-referrer card"),
     ] {
         assert!(
