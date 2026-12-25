@@ -1,6 +1,14 @@
+<div align="center">
+
+<img src="./assets/logo.png" alt="Pangolin" width="128" height="128">
+
 # Pangolin：带爬虫日志的自托管反向代理
 
-[English](./README.md) · [GitHub：kynocdn/pangolin](https://github.com/kynocdn/pangolin)
+**Pangolin by KynoCDN**
+
+</div>
+
+[English](./README.md)
 
 Pangolin 是开源的自托管反向代理。一台网关可以按域名将请求转发到不同后端，自动申请 TLS 证书，并通过浏览器管理多个站点。网关既能直接对公网提供服务，也能部署在 Cloudflare、其他 CDN 或负载均衡器之后。
 

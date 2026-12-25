@@ -1,6 +1,14 @@
+<div align="center">
+
+<img src="./assets/logo.png" alt="Pangolin" width="128" height="128">
+
 # Pangolin: self-hosted reverse proxy with crawler logs
 
-[中文](./README.zh-CN.md) · [kynocdn/pangolin on GitHub](https://github.com/kynocdn/pangolin)
+**Pangolin by KynoCDN**
+
+</div>
+
+[中文](./README.zh-CN.md)
 
 Pangolin is an open-source reverse proxy for hosting multiple websites on your own infrastructure. Route domains to local or remote backends, issue TLS certificates automatically, and manage sites from a browser-based admin UI. Deploy it as your public reverse proxy or behind Cloudflare, another CDN, or a load balancer.
 
