@@ -127,6 +127,10 @@ const IDENTICAL_OK: &[(&str, &str)] = &[
     // the series.
     ("traffic.p50", "the percentile label, part of one notation"),
     ("traffic.p99", "the percentile label, part of one notation"),
+    // The name of the WebSocket protocol. The traffic table labels the
+    // connection with it, and the protocol is spelled the same way in
+    // every language.
+    ("traffic.conn_websocket", "the protocol's own name"),
 ];
 
 /// The literal strings that may appear in a template in English.

@@ -32,7 +32,7 @@ In the admin UI, add a site with a backend such as `http://127.0.0.1:8080`, asso
 ### Other installation options
 
 - [APT and RPM packages](./docs/packaging.en-US.md) for Debian, Ubuntu, and RHEL-family distributions. Configure the gateway before starting the service.
-- [Container images](./docs/getting-started.en-US.md#install-with-a-container-image) for `linux/amd64` and `linux/arm64`: `ghcr.io/kynocdn/pangolin-ngx` and `ghcr.io/kynocdn/pangolin-tun`.
+- [Container images](./docs/getting-started.en-US.md#install-with-a-container-image) for `linux/amd64` and `linux/arm64`: `docker pull ghcr.io/kynocdn/pangolin-ngx` and `docker pull ghcr.io/kynocdn/pangolin-tun`.
 - [Release archives](https://github.com/kynocdn/pangolin/releases) for Linux and macOS. The Windows archive contains the tunnel client only.
 - [Build from source](./docs/getting-started.en-US.md#build-from-source) with Rust 1.96.
 

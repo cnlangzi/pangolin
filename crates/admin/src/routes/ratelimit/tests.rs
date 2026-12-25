@@ -365,7 +365,7 @@ async fn the_over_limit_table_shows_the_bot_name_and_the_lookup_hooks() {
     // The tooltip says that the address leaves the operator's
     // browser (R11).
     assert!(
-        cell.contains("sends this address to ipwhois.app / ipinfo.io"),
+        cell.contains("sends this address to ipwhois.app or ipinfo.io"),
         "{cell}"
     );
 }
