@@ -16,10 +16,15 @@ drawer's rows their 44-pixel touch target; `xl:py-0 xl:h-9` gives the
 desktop row 36 pixels — the logo's height — so the bar stays 60 pixels
 tall and the six sticky offsets keep their values.
 
+Every entry is `whitespace-nowrap` and `shrink-0`: a label that
+wrapped put the bar on two rows, and the sticky offsets stopped
+describing the layout.
+
 The active entry is white over a 2-pixel accent underline and carries
-`aria-current="page"`. Every entry is `whitespace-nowrap` and
-`shrink-0`: a label that wrapped put the bar on two rows, and the
-sticky offsets stopped describing the layout.
+`aria-current="page"`. The class string is written out per entry:
+askama 0.16 cannot call a macro from an included fragment, and a macro
+that the layout itself called would put the list in the layout twice —
+the drift the fragment exists to prevent.
 #}
 <a href="/" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "dashboard" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "dashboard" %} aria-current="page"{% endif %}>{{ lang.t("nav.dashboard") }}</a>
 <a href="/sites" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "sites" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "sites" %} aria-current="page"{% endif %}>{{ lang.t("nav.sites") }}</a>
@@ -41,10 +46,10 @@ sticky offsets stopped describing the layout.
     </svg>
   </summary>
   <div class="static xl:absolute z-40 right-0 mt-1 w-48 rounded-lg border border-slate-700 bg-slate-800 shadow-lg py-1">
-    <a href="/logs" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-700 {% if active_nav == "logs" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "logs" %} aria-current="page"{% endif %}>{{ lang.t("logs.title") }}</a>
-    <a href="/logs/bots" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-700 {% if active_nav == "logs-bots" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "logs-bots" %} aria-current="page"{% endif %}>{{ lang.t("bots.title") }}</a>
-    <a href="/logs/referers" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-700 {% if active_nav == "logs-referers" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "logs-referers" %} aria-current="page"{% endif %}>{{ lang.t("referers.title") }}</a>
-    <a href="/logs/tun" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-700 {% if active_nav == "logs-tun" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "logs-tun" %} aria-current="page"{% endif %}>{{ lang.t("logs_tun.title") }}</a>
+    <a href="/logs" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "logs" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "logs" %} aria-current="page"{% endif %}>{{ lang.t("logs.title") }}</a>
+    <a href="/logs/bots" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "logs-bots" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "logs-bots" %} aria-current="page"{% endif %}>{{ lang.t("bots.title") }}</a>
+    <a href="/logs/referers" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "logs-referers" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "logs-referers" %} aria-current="page"{% endif %}>{{ lang.t("referers.title") }}</a>
+    <a href="/logs/tun" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "logs-tun" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "logs-tun" %} aria-current="page"{% endif %}>{{ lang.t("logs_tun.title") }}</a>
   </div>
 </details>
 <a href="/settings" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "settings" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "settings" %} aria-current="page"{% endif %}>{{ lang.t("nav.settings") }}</a>

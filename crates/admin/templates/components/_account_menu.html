@@ -12,6 +12,10 @@ the trigger; in the drawer it expands in flow. The same fragment
 serves both, so the language list and the sign-out form are written
 once.
 
+The panel follows the theme, like the language switcher of the login
+page does — both are panels that float over a surface, and the entries
+inside them carry a light and a dark colour each.
+
 The visible label is `xl:hidden`: at 1280 pixels and wider only the
 icon shows, and the `aria-label` carries the name — it is the same
 string, so the label-in-name rule holds.
@@ -23,12 +27,14 @@ string, so the label-in-name rule holds.
     </svg>
     <span class="xl:hidden">{{ lang.t("nav.account") }}</span>
   </summary>
-  <div class="static xl:absolute z-50 right-0 mt-1 w-56 rounded-lg border border-slate-700 bg-slate-800 shadow-lg py-1">
-    <p class="px-3 py-1.5 text-xs font-medium uppercase tracking-wide text-slate-400">{{ lang.t("nav.language") }}</p>
+  <div class="static xl:absolute z-50 right-0 mt-1 w-56 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-lg py-1">
+    {% if lang.available_langs().len() >= 2 %}
+    <p class="px-3 py-1.5 text-xs font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">{{ lang.t("nav.language") }}</p>
+    {% endif %}
     {% include "components/_lang_menu.html" %}
-    <form method="POST" action="/logout" class="mt-1 border-t border-slate-700 pt-1">
+    <form method="POST" action="/logout" class="mt-1 border-t border-slate-200 dark:border-slate-700 pt-1">
       {% include "components/_csrf.html" %}
-      <button type="submit" class="block w-full text-left px-3 py-2.5 text-sm font-medium text-red-400 hover:text-red-300 hover:bg-slate-700">{{ lang.t("nav.sign_out") }}</button>
+      <button type="submit" class="block w-full text-left px-3 py-2.5 text-sm font-medium text-red-600 dark:text-red-400 hover:text-red-500 dark:hover:text-red-300 hover:bg-slate-100 dark:hover:bg-slate-700">{{ lang.t("nav.sign_out") }}</button>
     </form>
   </div>
 </details>
