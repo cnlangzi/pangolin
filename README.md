@@ -31,6 +31,25 @@ It is not another proxy that only forwards requests: before forwarding, it recog
 | Referral log | Which external sites sent the traffic, and how much | `referer-YYYY-MM-DD.jsonl`, rotated per UTC day | `/logs/referers` |
 | Tunnel log | What happened on the tunnel side: what was relayed, and where it failed | In-memory ring buffer, lost on restart | `/logs/tun` |
 
+## The model in one minute
+
+Four words carry the whole model:
+
+| Word | What it is |
+| --- | --- |
+| **site** | One row of the `sites` table, identified by `name`: one backend, one or more domains |
+| **domain** | A hostname bound to a site — an exact name, or a wildcard with **one** leading `*` label |
+| **backend** | The site's upstream, written `[tun_name:]url` |
+| **tun_name** | The name of a tunnel node; it is the `backend` prefix that routes the traffic through that node |
+
+A **domain** is an exact hostname or a wildcard with a single leading `*` label: `*.example.com` is accepted, `*.*.example.com` and `foo.*.com` are not.
+
+A **backend** is written `[tun_name:]url`: a string that starts with a scheme (`http://`, `https://`, `file:///`) carries no prefix, and anything else is split at the **first** colon — `home:https://10.0.0.5:443` means the tunnel node `home` and the url `https://10.0.0.5:443`. The schemes are `http://` and `https://` (reverse-proxied to that address) and `file:///`, a local directory the gateway reads itself and serves as static files — direct path only. A `file://` backend behind a tunnel is refused with `501`: the tunnel relays bytes to a host and a port, and a local file has neither.
+
+A request is resolved by normalising the `Host` header (strip the port, lower-case it), looking the name up **exactly**, and — on a miss — walking the **wildcard** one label at a time from the left: `foo.bar.example.com` tries `*.bar.example.com`, then `*.example.com`, then `*.com`. The first hit wins, so the longest suffix is preferred. The certificate side is stricter: a wildcard over a bare TLD (`*.com`) is never certificate-linked, so such a domain routes but never serves TLS.
+
+- Design document: [docs/design/routing-and-index.md](./docs/design/routing-and-index.md); the `backend` field format is in [docs/features.en-US.md](./docs/features.en-US.md)
+
 ## What the gateway does for you
 
 Below are ten things a plain reverse proxy does not do and an operator actually needs. Each one states **what it does**, **where you see it in the admin UI** and **which design document carries the detail**.
@@ -84,7 +103,7 @@ Every site has an allowlist: the ranges you entered by hand, unioned with the ra
 
 #### 6. The live access log, the traffic panel and the tunnel log
 
-`/logs` is an in-memory ring buffer pushed over SSE, and every proxied request also leaves one JSONL line in `access-YYYY-MM-DD.jsonl`; `/traffic` gives the RPS, the request count since startup, the outbound and inbound bytes, the error rate, the p50 / p95 / p99 latency and the number of requests in flight, the request and byte counts of the direct, tunnel and static-file paths, the TLS / streaming / WebSocket / unknown-host counters, the 2xx–5xx spread, and the tables by Host and by Path; `/logs/tun` records what the tunnels relayed and at which step they failed. The traffic panel and the tunnel log live in memory only and are lost on restart; the access log also survives it on disk.
+`/logs` is an in-memory ring buffer pushed over SSE, and every proxied request also leaves one JSONL line in `access-YYYY-MM-DD.jsonl`; `/traffic` gives the RPS, the request count since startup, the outbound and inbound bytes, the error rate, the p50 / p95 / p99 latency and the number of requests in flight, the request and byte counts of the direct, tunnel, static-file and edge-cache paths, the TLS / streaming / WebSocket / unknown-host counters, the 2xx–5xx spread, and the tables by Host and by Path; `/logs/tun` records what the tunnels relayed and at which step they failed. The traffic panel and the tunnel log live in memory only and are lost on restart; the access log also survives it on disk.
 
 - Admin UI: `/logs`, `/traffic`, `/logs/tun`
 - Design document: [docs/design/access-log.md](./docs/design/access-log.md), [docs/design/traffic.md](./docs/design/traffic.md), [docs/design/tun-log.md](./docs/design/tun-log.md)
@@ -100,7 +119,7 @@ Only top-level document navigations are counted: the request has to carry `Sec-F
 
 #### 8. Automatic certificate issuance
 
-Every domain has its own `auto_issue` switch, and every domain picks its own challenge method: automatic (`dns-01` when a DNS provider is configured, `http-01` otherwise), `http-01`, `dns-01` or `dns-persist-01`; a wildcard domain cannot use `http-01`. The certificate files land under `acme.cert_dir` — the ECDSA one is named `{domain}`, the RSA one `{domain}+rsa`, both mode 0600 — and issuance happens on the gateway only.
+Every domain has its own `auto_issue` switch, and every domain picks its own challenge method: automatic (`dns-01` when a DNS provider is configured, `http-01` otherwise), `http-01`, `dns-01` or `dns-persist-01`; a wildcard domain cannot use `http-01`. The certificate files land under `acme.cert_dir` — the ECDSA one is named `{domain}`, the RSA one `{domain}+rsa`, both mode 0600 — and issuance happens on the gateway only: a **standalone** node signs its own certificates, while in **cluster mode** the **dashboard decides** whether an issuance happens (it grants the permit), the node runs its own ACME engine and installs what the dashboard hands down.
 
 - Admin UI: `/certs` (the state and the failure reason, manual upload, retry)
 - Design document: [docs/design/cert-link.md](./docs/design/cert-link.md) (the domain → cert link); the switches and the challenge kinds are in [docs/schema.md](./docs/schema.md)
@@ -119,11 +138,65 @@ On by default: a 64 MB memory tier in front of a 1 GB disk tier; only static-ass
 - Admin UI: the cache card on the home page + `/cache/clear` to empty it (POST)
 - Design document: [docs/design/cache.md](./docs/design/cache.md)
 
+## HTTP/3 on the public edge
+
+The gateway terminates HTTP/3 itself, over **UDP on the same port number as `addr.https`** — the port number is not a setting of its own. Only the sites whose provider is `direct` are served: a site behind a front CDN never sees the client, so the handshake for it is refused. The switch is `tls.enable_h3` (default `true`), and the endpoint does not start at all when `addr.https` carries no port.
+
+`tls.alt_svc_port` is **unset by default**, which means the gateway advertises **no `Alt-Svc` header at all**. The gateway cannot know which port the client reaches — a front load balancer may have rewritten it — and a wrong port would send every client to a dead endpoint before it falls back to TCP. Set it to the UDP port the client reaches, and the whole advertisement is one header:
+
+```
+Alt-Svc: h3=":443"; ma=300
+```
+
+- Design document: [docs/design/http3.md](./docs/design/http3.md)
+
+## Reloading without a gap
+
+`systemctl reload pangolin-ngx` (or `pangolin-ngx --reload`) sends `SIGUSR2` to the supervisor. The supervisor starts a **second generation**, waits for it to bind every listener, and only then lets the running one drain away — the port is never without an owner. The default budgets are 30 s for the incoming generation to become ready and 20 s for the outgoing one to drain. A handover that fails leaves the running gateway exactly as it was. One cause of a handover that never succeeds: with the default `tls.enable_h3: true` the incoming generation must also bind the HTTP/3 endpoint, and a UDP port it cannot take is fatal for it (a fresh start only warns). A host that cannot bind that UDP port needs `tls.enable_h3: false`.
+
+`pangolin-ngx --check` validates a configuration offline: it binds no port, starts no service and writes no PID file, and **a successful check prints nothing — the exit code is the answer**. It is **not** a read-only operation, though: it follows the real startup, so it opens the database — which applies the pending migrations — and reconciles the certificates on disk. Run it while the gateway is stopped, and from the service's working directory, where the database lives.
+
+The PID file defaults to a path derived from the configuration file's own path: `ngx.yml` becomes `ngx.pid`. A packaged deployment names it explicitly (`/var/lib/pangolin/pangolin-ngx.pid`), because its configuration lives in a directory the service user cannot write to.
+
+- Design document: [docs/design/graceful-reload.md](./docs/design/graceful-reload.md)
+
 ## Connecting to the dashboard (optional)
 
-The dashboard is the central product that manages a fleet of gateways, and it is **optional**. The node dials out and subscribes to it — the Dashboard card on `/settings` takes the dashboard address, the node key and the access token the dashboard issued, and the node has to be in **cluster mode**: a standalone node never dials at all. The node **opens no management port**; in cluster mode the dashboard decides the certificate issuance for the fleet and shares the certificates between the nodes. Once a dashboard is connected, the configuration and the certificate state are synchronised to it — the one exception to "your data never leaves your infrastructure".
+The dashboard is the central product that manages a fleet of gateways, and it is **optional**. The node dials out and subscribes to it — the Dashboard card on `/settings` takes the dashboard address and the access token the dashboard issued, and the node has to be in **cluster mode**: a standalone node never dials at all. The **node key** is the gateway's own: the gateway generates it, shows it masked on the page and puts a **rotate** button next to it, so there is nothing to paste in from the dashboard. The node **opens no management port**; in cluster mode the dashboard decides the certificate issuance for the fleet and shares the certificates between the nodes. Once a dashboard is connected, the configuration and the certificate state are synchronised to it — the one exception to "your data never leaves your infrastructure".
 
 - Design document: [docs/design/dashboard-channel.md](./docs/design/dashboard-channel.md), [docs/design/cert-central.md](./docs/design/cert-central.md)
+
+## The admin UI, page by page
+
+The admin UI is the node's own browser interface, served on `admin.addr` (`0.0.0.0:9081` by default). The navigation has thirteen entries; the log pages carry history and stats views of their own:
+
+| Page | What it is for |
+| --- | --- |
+| `/` | The home dashboard: the stat cards, the quick actions, the traffic and edge-cache cards, the recent-activity list |
+| `/sites` | The sites, and their limits, provider, origin guard and crawler list — the per-site settings live on the site's edit page |
+| `/domains` | The domains bound to a site |
+| `/tun` | The tunnel nodes and their `(name, token)` rows |
+| `/certs` | The certificate state, the failure reason, the manual upload and the retry |
+| `/dns` | The DNS provider credentials a `dns-01` challenge needs |
+| `/logs` | The live access log, plus its history (`/logs/access/history`) and stats (`/logs/access/stats`) views |
+| `/logs/bots` | The crawler log, plus `/logs/bots/history` and `/logs/bots/stats` |
+| `/logs/referers` | The referral log, plus `/logs/referers/history` and `/logs/referers/stats` |
+| `/logs/tun` | The tunnel log |
+| `/traffic` | The traffic panel |
+| `/ratelimit` | The most-rejected clients and the allow / block rules |
+| `/settings` | Three tabs: the gateway switches (the `P-*` header master switch, the origin-guard master switch and the running rejection count), the IP reputation settings and the dashboard channel |
+
+The interface is available in **English and Simplified Chinese**. The choice is remembered in the cookie `pangolin_lang`, with the browser's `Accept-Language` header as the fallback, and `GET /lang/{code}` switches it.
+
+## Ports at a glance
+
+| Port | What it is |
+| --- | --- |
+| `80` / `443` | The proxy's HTTP and HTTPS listeners — the values the one-line installer and the packaged configuration use. The repository's development `ngx.yml` uses `8000` / `8443`, so `make start-ngx` runs without sudo |
+| `9081` | The admin UI and the admin API (`admin.addr`) |
+| `9001` | The tunnel endpoint (`tunnel.addr`) — it needs **both TCP** (the WebSocket fallback) **and UDP** (QUIC) on that port number |
+
+Open the UDP port of the HTTPS listener next to its TCP port, or the clients fall back to HTTP/1.1 and HTTP/2 — silently, and correctly. The tunnel's port is the same story.
 
 ## Running in 30 seconds
 
@@ -208,11 +281,13 @@ docker pull ghcr.io/kynocdn/pangolin-ngx:latest
 docker pull ghcr.io/kynocdn/pangolin-tun:latest
 ```
 
+The gateway image ships the **packaged** configuration template at `/etc/pangolin/ngx.yml` (mode `0640`), so its default admin credentials are the user `admin` and the password `admin` — the same as the deb / rpm package. The one-line installer is the one exception: it writes the password `pangolin`.
+
 To pin a version, replace `latest` with the matching release tag (for example `v0.4.0`). The volumes, the port mappings and the `tun.yml` setup are documented in [getting started](./docs/getting-started.en-US.md).
 
 ### The manual archive
 
-For pinned versions, offline hosts or Windows `.zip`. The example below uses `v0.4.0`; substitute the version you want:
+For pinned versions, offline hosts or Windows `.zip`. The Linux and macOS tarball holds four files — `pangolin-ngx`, `pangolin-tun`, `ngx.yml` and `tun.yml`. The Windows `.zip` holds **the tunnel node only** (`pangolin-tun.exe` and `tun.yml`): there is no Windows build of the gateway, because pingora 0.9 needs Unix-only APIs. The example below uses `v0.4.0`; substitute the version you want:
 
 ```bash
 VERSION=v0.4.0
@@ -250,3 +325,7 @@ Every document is listed in [`docs/README.md`](./docs/README.md). The fourteen t
 ## Development
 
 Requires **Rust 1.96**. Run `make lint` before committing; read [`AGENTS.md`](./AGENTS.md) before contributing — it holds the rules, and every rule points at the document that carries its detail (the index is [`docs/`](./docs/README.md)).
+
+## License
+
+Pangolin is released under the [Apache License 2.0](./LICENSE).
