@@ -350,9 +350,10 @@ log:
   # the disk I/O. A full queue drops the oldest row (and says so in
   # the log) rather than stalling the proxy.
   #
-  # The directory is created on the first write. The gateway does
-  # not delete old files — a packaged install hands the retention
-  # to systemd-tmpfiles, a development install to logrotate.
+  # The directory is created on the first write. The gateway
+  # deletes the old files itself: the retention lives on the
+  # `system_config` row and the operator changes it on the
+  # `/settings` page (issue #406).
   access_log_dir: ./logs/access
   # ── Bot log side-channel (searchenginebots stage-1) ────────────────
   # Filters each request's User-Agent against a built-in rule

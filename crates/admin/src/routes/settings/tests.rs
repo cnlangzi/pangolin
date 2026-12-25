@@ -1,6 +1,135 @@
 use super::*;
 use http_body_util::BodyExt;
+/// The stored retention of the row.
+async fn stored_retention(app: &Arc<App>) -> (u32, u32, u32, u64) {
+    let cfg = app.system_config.load_full();
+    (
+        cfg.log_access_retention_days,
+        cfg.log_bot_retention_days,
+        cfg.log_referer_retention_days,
+        cfg.log_cleanup_interval_secs,
+    )
+}
 
+/// The value of the number input named `name`.
+///
+/// The input is written over two lines, so the tag is read as a
+/// whole and the value is looked up inside it.
+fn input_value(body: &str, name: &str) -> Option<String> {
+    let marker = format!(r#"name="{name}""#);
+    let start = body.find(&marker)?;
+    // The tag opens before the name attribute and ends at the first
+    // ">" after it.
+    let tag_start = body[..start].rfind('<').unwrap_or(start);
+    let tag_end = body[start..].find('>')? + start;
+    let tag = &body[tag_start..tag_end];
+    let value_start = tag.find(r#"value=""#)? + r#"value=""#.len();
+    let value_end = tag[value_start..].find('"')? + value_start;
+    Some(tag[value_start..value_end].to_string())
+}
+
+/// The gateway panel carries the four log-retention inputs, and they
+/// show the stored values (issue #406, R8).
+#[tokio::test]
+async fn the_settings_page_shows_the_log_retention_values() {
+    let (app, _dir) = start().await;
+
+    let body = page(&app).await;
+
+    for (name, value) in [
+        ("log_access_retention_days", "7"),
+        ("log_bot_retention_days", "30"),
+        ("log_referer_retention_days", "30"),
+        ("log_cleanup_interval_secs", "3600"),
+    ] {
+        assert!(
+            body.contains(&format!(r#"name="{name}""#)),
+            "the {name} input must be on the page"
+        );
+        assert_eq!(
+            input_value(&body, name).as_deref(),
+            Some(value),
+            "the {name} input must carry the stored value {value}"
+        );
+    }
+}
+
+/// The card names the three directories it affects, read from the
+/// YAML configuration (issue #406, R8).
+#[tokio::test]
+async fn the_log_retention_card_names_the_three_directories() {
+    let (app, _dir) = start().await;
+
+    let body = page(&app).await;
+
+    for dir in ["./logs/access", "./logs/bots", "./logs/referers"] {
+        assert!(body.contains(dir), "the card must name the {dir} directory");
+    }
+}
+
+/// A POST with new values stores them and answers 302 back to the
+/// settings page (issue #406, R8).
+#[tokio::test]
+async fn saving_the_log_retention_stores_the_new_values() {
+    let (app, _dir) = start().await;
+
+    let resp = handle_update_settings(
+        &app,
+        "csrf",
+        b"provider=direct&log_access_retention_days=14&log_bot_retention_days=21\
+          &log_referer_retention_days=60&log_cleanup_interval_secs=120",
+        Lang::En,
+    )
+    .await
+    .expect("the form is handled");
+    assert_eq!(resp.status().as_u16(), 302);
+    assert_eq!(
+        resp.headers()
+            .get(http::header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/settings?tab=gateway"),
+        "the operator stays on the gateway tab"
+    );
+
+    assert_eq!(
+        stored_retention(&app).await,
+        (14, 21, 60, 120),
+        "the four values are stored"
+    );
+}
+
+/// A POST with an invalid value re-renders the panel with an inline
+/// error and leaves the stored row alone (issue #406, R15).
+#[tokio::test]
+async fn an_invalid_log_retention_re_renders_the_panel_and_leaves_the_row_alone() {
+    let (app, _dir) = start().await;
+    let before = stored_retention(&app).await;
+
+    let resp = handle_update_settings(
+        &app,
+        "csrf",
+        b"provider=direct&log_access_retention_days=abc",
+        Lang::En,
+    )
+    .await
+    .expect("the form is handled");
+
+    assert_eq!(resp.status().as_u16(), 200, "the panel is re-rendered");
+    let body = body_of(resp).await;
+    assert!(
+        body.contains(r#"data-testid="settings-error""#),
+        "the error is shown in the panel"
+    );
+    assert!(
+        body.contains("log_access_retention_days"),
+        "the error names the field the operator has to fix"
+    );
+    assert_eq!(
+        stored_retention(&app).await,
+        before,
+        "a rejected form leaves the stored row alone"
+    );
+}
 /// A gateway with an empty database.
 async fn start() -> (Arc<App>, tempfile::TempDir) {
     let dir = tempfile::TempDir::new().expect("tempdir");

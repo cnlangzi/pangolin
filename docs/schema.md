@@ -169,6 +169,10 @@ The global settings, in a singleton row.
 | `client_country_header` | TEXT | The header carrying the visitor's country. Only consulted in `custom_lb` mode. |
 | `client_region_header` | TEXT | The header carrying the visitor's region. Only consulted in `custom_lb` mode. |
 | `origin_guard_enabled` | INTEGER NOT NULL DEFAULT 0 | The global default of the origin guard: whether a site that does not override it refuses requests whose TCP peer is outside its allowlist. |
+| `log_access_retention_days` | INTEGER NOT NULL DEFAULT 7 | How many days of access-log files the gateway keeps. `0` means "keep them forever". The cleanup worker deletes a per-day file whose date is older than this (issue #406). |
+| `log_bot_retention_days` | INTEGER NOT NULL DEFAULT 30 | How many days of bot-log files the gateway keeps. `0` means "keep them forever". |
+| `log_referer_retention_days` | INTEGER NOT NULL DEFAULT 30 | How many days of referer-log files the gateway keeps. `0` means "keep them forever". |
+| `log_cleanup_interval_secs` | INTEGER NOT NULL DEFAULT 3600 | How often the cleanup worker sweeps the three log directories, in seconds. `0` turns the periodic sweep off: the files are then only cleaned when the retention values are written. |
 | `revision` | INTEGER NOT NULL DEFAULT 1 | The node's own version of the row. It goes up by one when the **content** really changes; a write that changes nothing leaves it alone. |
 | `synced_revision` | INTEGER NOT NULL DEFAULT 0 | The value `revision` had when the dashboard's last write landed. `revision == synced_revision` means the row still holds what the dashboard pushed — every field of this row is one the dashboard manages; `0` means "never synchronised". |
 | `updated_at` | TEXT NOT NULL | RFC-3339 UTC timestamp of the last write. |

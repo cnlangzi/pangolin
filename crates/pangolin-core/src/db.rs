@@ -1006,7 +1006,10 @@ pub fn get_system_config(conn: &Connection) -> rusqlite::Result<SystemConfig> {
     let mut stmt = conn.prepare(
         "SELECT provider, pgl_headers_enabled, client_ip_header,
                 client_country_header, client_region_header,
-                origin_guard_enabled, revision, synced_revision, updated_at
+                origin_guard_enabled,
+                log_access_retention_days, log_bot_retention_days,
+                log_referer_retention_days, log_cleanup_interval_secs,
+                revision, synced_revision, updated_at
          FROM system_config WHERE id = 1",
     )?;
     stmt.query_row([], row_to_system_config)
@@ -1056,8 +1059,10 @@ pub fn update_system_config(
         "INSERT OR REPLACE INTO system_config
             (id, provider, pgl_headers_enabled, client_ip_header,
              client_country_header, client_region_header, origin_guard_enabled,
+             log_access_retention_days, log_bot_retention_days,
+             log_referer_retention_days, log_cleanup_interval_secs,
              revision, synced_revision, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             cfg.provider.to_string(),
             cfg.pgl_headers_enabled as i64,
@@ -1065,6 +1070,10 @@ pub fn update_system_config(
             cfg.client_country_header,
             cfg.client_region_header,
             cfg.origin_guard_enabled as i64,
+            retention_column(cfg.log_access_retention_days),
+            retention_column(cfg.log_bot_retention_days),
+            retention_column(cfg.log_referer_retention_days),
+            interval_column(cfg.log_cleanup_interval_secs, "log_cleanup_interval_secs")?,
             revision,
             synced_revision,
             cfg.updated_at.to_rfc3339(),
@@ -1089,6 +1098,10 @@ fn system_config_content_eq(a: &SystemConfig, b: &SystemConfig) -> bool {
         && a.client_country_header == b.client_country_header
         && a.client_region_header == b.client_region_header
         && a.origin_guard_enabled == b.origin_guard_enabled
+        && a.log_access_retention_days == b.log_access_retention_days
+        && a.log_bot_retention_days == b.log_bot_retention_days
+        && a.log_referer_retention_days == b.log_referer_retention_days
+        && a.log_cleanup_interval_secs == b.log_cleanup_interval_secs
 }
 
 /// The stored system-config row, or `None` when the row is gone.
@@ -1977,9 +1990,13 @@ fn row_to_system_config(row: &rusqlite::Row<'_>) -> rusqlite::Result<SystemConfi
     let client_country_header: Option<String> = row.get(3)?;
     let client_region_header: Option<String> = row.get(4)?;
     let origin_guard_enabled: i64 = row.get(5)?;
-    let revision: i64 = row.get(6)?;
-    let synced_revision: i64 = row.get(7)?;
-    let updated_at: String = row.get(8)?;
+    let log_access_retention_days: i64 = row.get(6)?;
+    let log_bot_retention_days: i64 = row.get(7)?;
+    let log_referer_retention_days: i64 = row.get(8)?;
+    let log_cleanup_interval_secs: i64 = row.get(9)?;
+    let revision: i64 = row.get(10)?;
+    let synced_revision: i64 = row.get(11)?;
+    let updated_at: String = row.get(12)?;
     let provider: ProviderKey = provider_raw.parse().map_err(|e: String| {
         rusqlite::Error::InvalidParameterName(format!("invalid provider: {e}"))
     })?;
@@ -1990,9 +2007,65 @@ fn row_to_system_config(row: &rusqlite::Row<'_>) -> rusqlite::Result<SystemConfi
         client_country_header,
         client_region_header,
         origin_guard_enabled: origin_guard_enabled != 0,
+        log_access_retention_days: retention_days(
+            log_access_retention_days,
+            "log_access_retention_days",
+        )?,
+        log_bot_retention_days: retention_days(log_bot_retention_days, "log_bot_retention_days")?,
+        log_referer_retention_days: retention_days(
+            log_referer_retention_days,
+            "log_referer_retention_days",
+        )?,
+        log_cleanup_interval_secs: cleanup_interval(
+            log_cleanup_interval_secs,
+            "log_cleanup_interval_secs",
+        )?,
         revision,
         synced_revision,
         updated_at: parse_dt(&updated_at)?,
+    })
+}
+
+/// One log-retention column as the integer the row stores it in.
+///
+/// A retention in days is a `u32`, so it always fits an `INTEGER` —
+/// the conversion is infallible (issue #406).
+fn retention_column(value: u32) -> i64 {
+    i64::from(value)
+}
+
+/// The cleanup interval as the integer the row stores it in.
+///
+/// The interval counts seconds and is a `u64`, so it can be wider
+/// than SQLite's `INTEGER`. A value that does not fit is **refused**
+/// here: a silent cast would store a wrapped negative, and the next
+/// read of the row would fail — which stops the gateway from
+/// booting until somebody repairs the row by hand (issue #406).
+fn interval_column(value: u64, column: &str) -> rusqlite::Result<i64> {
+    i64::try_from(value).map_err(|_| {
+        rusqlite::Error::InvalidParameterName(format!("{column} does not fit an integer: {value}"))
+    })
+}
+
+/// Read one of the log-retention columns (issue #406).
+///
+/// A negative value is a hand-edited row, and it fails **loudly**:
+/// a silent wrap would turn it into a retention of billions of days
+/// — "keep the files forever" — and the operator would never learn
+/// that the row is broken.
+fn retention_days(raw: i64, column: &str) -> rusqlite::Result<u32> {
+    u32::try_from(raw).map_err(|_| {
+        rusqlite::Error::InvalidParameterName(format!("{column} must not be negative: {raw}"))
+    })
+}
+
+/// Read the cleanup interval (issue #406).
+///
+/// The interval counts seconds, so it is wider than a retention in
+/// days — but a negative value is still a broken row.
+fn cleanup_interval(raw: i64, column: &str) -> rusqlite::Result<u64> {
+    u64::try_from(raw).map_err(|_| {
+        rusqlite::Error::InvalidParameterName(format!("{column} must not be negative: {raw}"))
     })
 }
 

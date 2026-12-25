@@ -135,7 +135,7 @@ The gateway's runtime directories:
 | `/var/log/pangolin/access/` | 0750 pangolin:pangolin | the access log JSONL |
 | `/var/cache/pangolin/bots/` | 0750 pangolin:pangolin | the knownbots address-list cache |
 | `/var/cache/pangolin/cache/` | 0750 pangolin:pangolin | the edge cache's disk tier (the static-asset cache — see [design/cache.md](design/cache.md)) |
-| `/etc/tmpfiles.d/pangolin.conf` | 0644 root:root | a 30-day retention window for the old JSONL |
+| `/etc/tmpfiles.d/pangolin.conf` | 0644 root:root | creates the three log directories; the retention is the gateway's own (`system_config` row, issue #406) |
 
 The tunnel node's runtime directory is `/var/lib/pangolin-tun/` (the TOFU pin file and the QUIC-failure record). It writes no logs to disk — its log lines go to stderr and from there into the journal — so it has no tmpfiles rule.
 

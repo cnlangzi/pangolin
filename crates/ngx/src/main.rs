@@ -587,6 +587,15 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
         // call is safe either way.
         app_for_shutdown.start_access_writer();
 
+        // Spawn the log-retention cleanup worker (issue #406). Same
+        // reasoning as the three writers above: `App::new` runs
+        // before the runtime exists, so the task has to be spawned
+        // from inside it. The worker deletes the per-day JSONL files
+        // that fell out of the retention window — it is the
+        // gateway's own answer to the log directories growing
+        // without bound, and `pangolin-tun` never runs it.
+        app_for_shutdown.start_log_retention_worker();
+
         let mut handles = Vec::with_capacity(services.len() + tunnel_services.len());
         for svc in services.into_iter() {
             handles.push(runtime::spawn_service(svc, ctx.clone()));
@@ -657,6 +666,9 @@ fn serve_generation(config: Config) -> anyhow::Result<()> {
         // access-log rows must reach the disk before the process
         // exits.
         app_for_shutdown.shutdown_access_writer().await;
+        // The log-retention cleanup worker has nothing to flush: the
+        // shutdown only stops it (issue #406).
+        app_for_shutdown.shutdown_log_retention_worker().await;
         // Ask the traffic aggregator to exit on its next tick.
         // Join happens when `App` drops, not on the host runtime.
         app_for_shutdown.traffic.shutdown();

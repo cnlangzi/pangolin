@@ -42,6 +42,17 @@ fn put_value_flag(params: &mut Params, key: &str, value: Option<bool>) {
     }
 }
 
+/// Insert a number the parsers read **by value**.
+///
+/// An absent field is left out of the map, so the parser applies its
+/// fallback — under the replace semantics of the global singletons
+/// that fallback is the documented default.
+fn put_value_number<T: std::fmt::Display>(params: &mut Params, key: &str, value: Option<T>) {
+    if let Some(v) = value {
+        params.insert(key.to_string(), v.to_string());
+    }
+}
+
 /// A credential in a write request.
 ///
 /// `null` clears the stored credential, a string replaces it, and an
@@ -586,6 +597,22 @@ pub struct SystemConfigDto {
     /// The global default of the origin guard.
     #[serde(default)]
     pub origin_guard_enabled: Option<bool>,
+    /// How many days of access-log files the gateway keeps (issue
+    /// #406). `0` means "keep them forever".
+    #[serde(default)]
+    pub log_access_retention_days: Option<u32>,
+    /// How many days of bot-log files the gateway keeps (issue
+    /// #406). `0` means "keep them forever".
+    #[serde(default)]
+    pub log_bot_retention_days: Option<u32>,
+    /// How many days of referer-log files the gateway keeps (issue
+    /// #406). `0` means "keep them forever".
+    #[serde(default)]
+    pub log_referer_retention_days: Option<u32>,
+    /// How often the cleanup worker sweeps the three log directories,
+    /// in seconds (issue #406). `0` turns the periodic sweep off.
+    #[serde(default)]
+    pub log_cleanup_interval_secs: Option<u64>,
 }
 
 impl SystemConfigDto {
@@ -616,6 +643,30 @@ impl SystemConfigDto {
         if let Some(v) = &self.client_region_header {
             p.insert("client_region_header".into(), v.clone());
         }
+        // The four log-retention fields (issue #406). A field the
+        // body does not carry is left out, so the parser applies its
+        // fallback — the documented defaults, under the replace
+        // semantics of this endpoint.
+        put_value_number(
+            &mut p,
+            "log_access_retention_days",
+            self.log_access_retention_days,
+        );
+        put_value_number(
+            &mut p,
+            "log_bot_retention_days",
+            self.log_bot_retention_days,
+        );
+        put_value_number(
+            &mut p,
+            "log_referer_retention_days",
+            self.log_referer_retention_days,
+        );
+        put_value_number(
+            &mut p,
+            "log_cleanup_interval_secs",
+            self.log_cleanup_interval_secs,
+        );
         p
     }
 }

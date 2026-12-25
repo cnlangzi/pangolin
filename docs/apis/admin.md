@@ -61,8 +61,8 @@ redirect.
 | --- | --- | --- | --- |
 | `GET` | `/api/certs/summary` | `application/json` | the certificate counters of the dashboard |
 | `POST` | `/api/reload` | `application/json` | reload the in-memory indexes from the database — see [Reload API](../admin/reload-api.md) for the use and the caveats |
-| `GET` | `/api/system/config` | `application/json` | the system configuration singleton |
-| `POST` | `/api/system/config` | `302` to `/` | update the system configuration singleton; the body is form-encoded |
+| `GET` | `/api/system/config` | `application/json` | the system configuration singleton — the provider, the gateway headers, the origin guard and the four log-retention values (issue #406) |
+| `POST` | `/api/system/config` | `302` to `/` | update the system configuration singleton; the body is form-encoded. The four log-retention fields (`log_access_retention_days`, `log_bot_retention_days`, `log_referer_retention_days`, `log_cleanup_interval_secs`) are a **merge** here: a field the body does not carry keeps its stored value |
 | `GET` | `/api/badbots/config` | `application/json` | the bot-detection settings |
 
 ## Server-Sent Events

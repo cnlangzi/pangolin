@@ -441,15 +441,16 @@ fn schema_version_table_tracks_applied_migrations() {
     // renames the api_config token to the node key and adds the
     // access token for issue #366; V21 adds the node's runtime mode
     // for issue #371; V22 extends the provider values to the whole
-    // registry for issue #378.)
+    // registry for issue #378; V23 adds the log-retention columns
+    // for issue #406.)
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM refinery_schema_history", [], |r| {
             r.get(0)
         })
         .expect("refinery_schema_history must exist after migrate()");
     assert_eq!(
-        count, 22,
-        "expected V1 + V2 + V3 + V4 + V5 + V6 + V7 + V8 + V9 + V10 + V11 + V12 + V13 + V14 + V15 + V16 + V17 + V18 + V19 + V20 + V21 + V22 to be applied"
+        count, 23,
+        "expected V1 + V2 + V3 + V4 + V5 + V6 + V7 + V8 + V9 + V10 + V11 + V12 + V13 + V14 + V15 + V16 + V17 + V18 + V19 + V20 + V21 + V22 + V23 to be applied"
     );
 
     // Verify V2 is recorded.
@@ -1672,7 +1673,10 @@ fn the_v17_migration_upgrades_an_existing_row() {
     )
     .unwrap();
 
-    crate::embedded_migrations::run_migrations_up_to(&mut conn, 17).unwrap();
+    // The read reads the whole row, so the database has to be on
+    // the latest schema — the later migrations do not touch the two
+    // counters (issue #406, R1).
+    crate::embedded_migrations::run_migrations_up_to(&mut conn, 23).unwrap();
 
     let cfg = get_system_config(&conn).expect("the row survived");
     assert_eq!(cfg.provider, ProviderKey::Cloudflare);
@@ -1781,6 +1785,10 @@ fn a_corrupt_row_fails_the_write_instead_of_resetting_the_counters() {
         client_country_header: None,
         client_region_header: None,
         origin_guard_enabled: false,
+        log_access_retention_days: 7,
+        log_bot_retention_days: 30,
+        log_referer_retention_days: 30,
+        log_cleanup_interval_secs: 3600,
         revision: 0,
         synced_revision: 0,
         updated_at: dt("2026-05-06T00:00:00Z"),
@@ -1820,6 +1828,10 @@ fn a_deleted_row_is_written_back() {
         client_country_header: None,
         client_region_header: None,
         origin_guard_enabled: false,
+        log_access_retention_days: 7,
+        log_bot_retention_days: 30,
+        log_referer_retention_days: 30,
+        log_cleanup_interval_secs: 3600,
         revision: 0,
         synced_revision: 0,
         updated_at: dt("2026-05-05T00:00:00Z"),
@@ -1967,6 +1979,10 @@ fn system_config_update_round_trip() {
             client_country_header: Some("X-Client-Country".into()),
             client_region_header: None,
             origin_guard_enabled: true,
+            log_access_retention_days: 7,
+            log_bot_retention_days: 30,
+            log_referer_retention_days: 30,
+            log_cleanup_interval_secs: 3600,
             revision: 0,
             synced_revision: 0,
             updated_at: dt("2026-03-15T12:34:56+00:00"),
@@ -1977,6 +1993,93 @@ fn system_config_update_round_trip() {
     }
 }
 
+/// The four log-retention columns are seeded with the documented
+/// defaults (issue #406, R1).
+///
+/// An upgraded row reads them without a backfill, because the V23
+/// migration gives the columns their defaults.
+#[test]
+fn the_log_retention_columns_carry_the_documented_defaults() {
+    let conn = make_conn();
+
+    let cfg = get_system_config(&conn).expect("system_config row exists post-V23");
+
+    assert_eq!(
+        cfg.log_access_retention_days, 7,
+        "the access log keeps a week"
+    );
+    assert_eq!(cfg.log_bot_retention_days, 30, "the bot log keeps a month");
+    assert_eq!(
+        cfg.log_referer_retention_days, 30,
+        "the referer log keeps a month"
+    );
+    assert_eq!(
+        cfg.log_cleanup_interval_secs, 3600,
+        "the cleanup worker sweeps every hour"
+    );
+}
+
+/// A negative retention is a broken row: the read fails loudly
+/// instead of wrapping it into "keep the files forever" (issue
+/// #406).
+#[test]
+fn a_negative_retention_fails_the_read() {
+    let conn = make_conn();
+    conn.execute(
+        "UPDATE system_config SET log_access_retention_days = -1 WHERE id = 1",
+        [],
+    )
+    .unwrap();
+
+    let err = get_system_config(&conn).expect_err("a negative retention is a broken row");
+    assert!(
+        err.to_string().contains("log_access_retention_days"),
+        "the error names the column: {err}"
+    );
+}
+/// A changed retention is a changed row: the write stores it and the
+/// revision moves (issue #406, R12).
+#[test]
+fn a_changed_retention_moves_the_revision() {
+    let conn = make_conn();
+    let mut cfg = get_system_config(&conn).expect("the row exists");
+    let revision = cfg.revision;
+
+    cfg.log_access_retention_days = 14;
+    let written = update_system_config(&conn, &cfg, ConfigWriteSource::Admin).unwrap();
+
+    assert_eq!(written.log_access_retention_days, 14);
+    assert_eq!(
+        written.revision,
+        revision + 1,
+        "a changed retention is a changed row"
+    );
+    assert_eq!(
+        written.synced_revision, 0,
+        "a local write leaves the sync counter alone"
+    );
+
+    let back = get_system_config(&conn).unwrap();
+    assert_eq!(back.log_access_retention_days, 14);
+    assert_eq!(back.revision, revision + 1);
+}
+
+/// The dashboard's push owns the row: it aligns the sync counter
+/// with the revision (issue #406, R12).
+#[test]
+fn a_dashboard_push_aligns_the_sync_counter() {
+    let conn = make_conn();
+    let mut cfg = get_system_config(&conn).expect("the row exists");
+
+    cfg.log_bot_retention_days = 21;
+    let written = update_system_config(&conn, &cfg, ConfigWriteSource::Dashboard).unwrap();
+
+    assert_eq!(written.log_bot_retention_days, 21);
+    assert_eq!(
+        written.synced_revision, written.revision,
+        "the dashboard's push marks the row as synchronised"
+    );
+}
 #[test]
 fn system_config_v8_drops_trusted_headers_column() {
     // R21: the `trusted_headers` column is gone entirely — no
@@ -2026,5 +2129,64 @@ fn system_config_check_constraint_blocks_bogus_mode() {
     assert!(
         msg.contains("CHECK constraint failed"),
         "expected CHECK constraint violation, got: {msg}"
+    );
+}
+
+/// The defaults the migration seeds are the ones the code carries
+/// (issue #406).
+///
+/// The four defaults live in two places — the V23 migration and the
+/// `DEFAULT_LOG_*` constants — and nothing else ties them together.
+/// This test is the tie: a fresh database has to read the values the
+/// code says the product ships.
+#[test]
+fn the_migration_defaults_are_the_ones_the_code_carries() {
+    let conn = make_conn();
+
+    let cfg = get_system_config(&conn).expect("system_config row exists post-V23");
+
+    assert_eq!(
+        cfg.log_access_retention_days,
+        crate::log_retention::DEFAULT_LOG_ACCESS_RETENTION_DAYS
+    );
+    assert_eq!(
+        cfg.log_bot_retention_days,
+        crate::log_retention::DEFAULT_LOG_BOT_RETENTION_DAYS
+    );
+    assert_eq!(
+        cfg.log_referer_retention_days,
+        crate::log_retention::DEFAULT_LOG_REFERER_RETENTION_DAYS
+    );
+    assert_eq!(
+        cfg.log_cleanup_interval_secs,
+        crate::log_retention::DEFAULT_LOG_CLEANUP_INTERVAL_SECS
+    );
+}
+
+/// A cleanup interval that does not fit the row's integer is refused
+/// instead of wrapped (issue #406).
+///
+/// The interval counts seconds and is a `u64`, so it is wider than
+/// SQLite's `INTEGER`. A wrapped negative would make the row
+/// unreadable — and the next start of the gateway would fail on it,
+/// which means a hand-written `UPDATE` to repair it. The write has
+/// to fail first, with the stored row untouched.
+#[test]
+fn a_cleanup_interval_that_does_not_fit_the_row_is_refused() {
+    let conn = make_conn();
+    let mut cfg = get_system_config(&conn).expect("the row exists");
+    cfg.log_cleanup_interval_secs = u64::MAX;
+
+    let err = update_system_config(&conn, &cfg, ConfigWriteSource::Admin)
+        .expect_err("the interval does not fit an integer");
+    assert!(
+        err.to_string().contains("log_cleanup_interval_secs"),
+        "the error names the column: {err}"
+    );
+
+    let back = get_system_config(&conn).expect("the row is still readable");
+    assert_eq!(
+        back.log_cleanup_interval_secs, 3600,
+        "the stored row is unchanged"
     );
 }
