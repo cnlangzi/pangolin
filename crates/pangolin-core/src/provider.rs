@@ -649,7 +649,7 @@ const TENCENT_CDN_SPEC: ProviderSpec = ProviderSpec {
     key: ProviderKey::TencentCdn,
     label: "Tencent CDN",
     description: "Use the last address in X-Forwarded-For. Tencent CDN appends the \
-                  client IP, but an intermediate proxy (中间源) can move a different \
+                  client IP, but an intermediate proxy can move a different \
                   address into the last position. Origin protection uses only \
                   the IP ranges you enter for the site.",
     headers: ProviderHeaders {

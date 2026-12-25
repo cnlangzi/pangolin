@@ -81,5 +81,5 @@ module.exports = {
     },
   },
   plugins: [],
-  darkMode: 'media', // 支持系统深色模式
+  darkMode: 'media', // follows the system dark mode
 }

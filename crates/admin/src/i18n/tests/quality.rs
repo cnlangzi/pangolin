@@ -10,16 +10,16 @@
 //!
 //! What the gates check:
 //!
-//! 1. **漏译** — a Chinese value that is *identical* to the English one
+//! 1. **Untranslated** — a Chinese value that is *identical* to the English one
 //!    is a string nobody translated.  The whitelist
 //!    [`IDENTICAL_OK`] holds the keys where that is deliberate.
-//! 2. **标点** — a Chinese value may not contain half-width
+//! 2. **Punctuation** — a Chinese value may not contain half-width
 //!    punctuation.  Chinese typography uses the full-width forms
 //!    （），？！；：.
-//! 3. **空格** — a Chinese character glued to a Latin word, a number
+//! 3. **Spacing** — a Chinese character glued to a Latin word, a number
 //!    or a placeholder reads badly ("DNS记录", "共3条").  "DNS 记录"
 //!    is the Chinese way.
-//! 4. **残留英文** — a template that carries English prose the
+//! 4. **Residual English** — a template that carries English prose the
 //!    catalog was never asked for.  The whitelist
 //!    [`ALLOWED_ENGLISH_TEXT`] holds the literals that are *meant* to
 //!    stay English: the brand name, the protocol abbreviations, the
@@ -698,7 +698,7 @@ mod tests {
             .join("\n")
     }
 
-    /// Gate 1 — 漏译检测.
+    /// Gate 1 — the untranslated-string check.
     ///
     /// A Chinese value that is byte for byte the English one is a
     /// string nobody translated.  The whitelist exists for the few
@@ -714,7 +714,7 @@ mod tests {
         );
     }
 
-    /// Gate 2 — 标点检测.
+    /// Gate 2 — the punctuation check.
     ///
     /// Chinese typography uses the full-width punctuation; the
     /// half-width forms are the fingerprint of a machine translation.
@@ -728,7 +728,7 @@ mod tests {
         );
     }
 
-    /// Gate 3 — 空格检测.
+    /// Gate 3 — the spacing check.
     ///
     /// "DNS记录" is not Chinese typography; "DNS 记录" is.
     #[test]
@@ -742,7 +742,7 @@ mod tests {
         );
     }
 
-    /// Gate 4 — 残留英文扫描.
+    /// Gate 4 — the residual-English scan.
     ///
     /// Every operator-facing string comes from the catalog.  A
     /// template that spells English out instead of asking for it is

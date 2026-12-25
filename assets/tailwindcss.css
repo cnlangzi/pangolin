@@ -16,7 +16,7 @@
 @tailwind utilities;
 
 @layer base {
-  /* 基础样式 */
+  /* base styles */
   html {
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -24,7 +24,7 @@
 }
 
 @layer components {
-  /* 按钮组件 */
+  /* button component */
   .btn {
     @apply inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg font-medium transition-all duration-150;
     @apply focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2;
@@ -72,7 +72,7 @@
     @apply px-6 py-3 text-lg;
   }
 
-  /* 表单组件 */
+  /* form components */
   .input {
     @apply w-full px-4 py-2.5 border border-gray-300 rounded-lg;
     @apply bg-white text-gray-900 placeholder-gray-400;
@@ -116,14 +116,14 @@
     @apply checkbox rounded-full;
   }
 
-  /* 卡片组件 */
+  /* card component */
   .card {
     @apply bg-white border border-gray-200 rounded-xl p-6 shadow-sm;
     @apply transition-all duration-150;
     @apply dark:bg-gray-800 dark:border-gray-700;
   }
 
-  /* 状态指示器 */
+  /* status indicator */
   .status-dot {
     @apply inline-block w-2 h-2 rounded-full flex-shrink-0;
   }
@@ -148,7 +148,7 @@
     @apply bg-accent-500 animate-pulse;
   }
 
-  /* 徽章组件 */
+  /* badge component */
   .badge {
     @apply inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium;
   }
@@ -173,7 +173,7 @@
     @apply badge bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300;
   }
 
-  /* 导航链接 — 共享样式 + 移动/桌面布局修饰 */
+  /* nav link — shared styles + mobile/desktop layout modifiers */
   .nav-link {
     @apply px-3 py-2 rounded-lg text-sm font-medium text-gray-300 transition-colors;
     @apply hover:text-white hover:bg-gray-800;
@@ -187,7 +187,7 @@
     @apply block;
   }
 
-  /* Alert 组件 */
+  /* alert component */
   .alert {
     @apply p-4 rounded-lg border-l-4 flex items-start gap-3;
   }
@@ -212,7 +212,7 @@
     @apply dark:bg-red-900/20 dark:text-red-100;
   }
 
-  /* 表格样式 */
+  /* table styles */
   .table-container {
     @apply overflow-x-auto border border-gray-200 rounded-xl;
     @apply dark:border-gray-700;
@@ -252,7 +252,7 @@
 }
 
 @layer utilities {
-  /* 自定义工具类 */
+  /* custom utilities */
 
   .scrollbar-thin {
     scrollbar-width: thin;
