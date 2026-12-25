@@ -675,7 +675,10 @@ fn rendered_package_descriptions_distinguish_the_proxy_and_tunnel_client() {
             .and_then(Value::as_str)
             .expect("package description");
         for term in terms {
-            assert!(description.contains(term), "{package} should mention {term}");
+            assert!(
+                description.contains(term),
+                "{package} should mention {term}"
+            );
         }
     }
 }

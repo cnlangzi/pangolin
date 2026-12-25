@@ -101,7 +101,11 @@ async fn selecting_a_session_that_is_gone_is_an_error() {
         .await
         .expect("the action answers");
     assert_eq!(resp.status(), 200);
-    assert!(body(resp).await.contains("The tunnel session no longer exists."));
+    assert!(
+        body(resp)
+            .await
+            .contains("The tunnel session no longer exists.")
+    );
     assert_eq!(
         app.tun_sessions.active_session("office").map(|s| s.id),
         Some(first),
@@ -117,7 +121,11 @@ async fn selecting_a_session_of_a_node_that_is_gone_is_an_error() {
         .await
         .expect("the action answers");
     assert_eq!(resp.status(), 200);
-    assert!(body(resp).await.contains("The tunnel session no longer exists."));
+    assert!(
+        body(resp)
+            .await
+            .contains("The tunnel session no longer exists.")
+    );
 }
 
 /// Disconnecting a session closes its transport — and the closer
@@ -186,5 +194,9 @@ async fn disconnecting_a_session_that_is_gone_is_an_error() {
         .await
         .expect("the action answers");
     assert_eq!(resp.status(), 200);
-    assert!(body(resp).await.contains("The tunnel session no longer exists."));
+    assert!(
+        body(resp)
+            .await
+            .contains("The tunnel session no longer exists.")
+    );
 }
