@@ -704,7 +704,7 @@
   "settings.log_retention.dirs": "The directories this card affects:",
   "settings.log_retention.hint": "How long the gateway keeps the per-day log files before it deletes them. The cleanup runs in the background and never touches a request.",
   "settings.log_retention.interval": "Cleanup interval (seconds)",
-  "settings.log_retention.interval_hint": "How often the three directories are swept. 0 turns the periodic cleanup off; a saved retention is applied at once.",
+  "settings.log_retention.interval_hint": "How often the three directories are swept. 0 turns the periodic cleanup off; any other value has to be at least a minute. A saved retention is applied at once.",
   "settings.log_retention.referer": "Referer log retention (days)",
   "settings.log_retention.title": "Log retention",
   "settings.log_retention.zero": "A retention of 0 days keeps the files forever.",

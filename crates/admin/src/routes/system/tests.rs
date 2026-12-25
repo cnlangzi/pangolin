@@ -178,3 +178,30 @@ fn a_cleanup_interval_below_the_minimum_is_refused() {
         .expect("a minute is accepted");
     assert_eq!(minute.log_cleanup_interval_secs, 60);
 }
+
+/// An empty retention is refused: the operator cleared the box, and
+/// the save has to say so instead of silently keeping the stored
+/// value (issue #406, R15).
+#[test]
+fn an_empty_retention_is_refused() {
+    let err = parse_system_config_form_replaced(b"provider=direct&log_access_retention_days=")
+        .expect_err("an empty field is not a retention");
+    assert!(err.contains("log_access_retention_days"), "{err}");
+
+    // The same for the cleanup interval.
+    let err = parse_system_config_form_replaced(b"provider=direct&log_cleanup_interval_secs=")
+        .expect_err("an empty field is not an interval");
+    assert!(err.contains("log_cleanup_interval_secs"), "{err}");
+}
+
+/// A cleanup interval beyond the documented maximum is refused: the
+/// interval is stored in an `INTEGER`, so a value that does not fit
+/// would be a broken row (issue #406, R15).
+#[test]
+fn a_cleanup_interval_above_the_maximum_is_refused() {
+    let err = parse_system_config_form_replaced(
+        b"provider=direct&log_cleanup_interval_secs=18446744073709551615",
+    )
+    .expect_err("the interval is out of range");
+    assert!(err.contains("log_cleanup_interval_secs"), "{err}");
+}

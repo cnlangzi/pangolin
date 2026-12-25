@@ -188,12 +188,13 @@
 
           {# The log retention (issue #406). The four values live on
              the `system_config` row, so the card belongs to this
-             panel: one row, one form, one POST endpoint. #}
-          <div class="border-t border-slate-200 dark:border-slate-700 pt-5">
-            <div class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">
-              {{ lang.t("settings.log_retention.title") }}
-            </div>
-            <p class="text-xs text-slate-500 dark:text-slate-400 mb-3">
+             panel: one row, one form, one POST endpoint. The group
+             follows the recipe of `docs/admin/ui-ux.md`: a rule
+             above it and a legend that says which numbers belong
+             together. #}
+          <fieldset class="min-w-0 border-t border-slate-200 dark:border-slate-700 pt-3">
+            <legend class="text-sm font-semibold text-slate-700 dark:text-slate-200 px-1">{{ lang.t("settings.log_retention.title") }}</legend>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mb-3 mt-2">
               {{ lang.t("settings.log_retention.hint") }}
             </p>
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -201,7 +202,7 @@
                 <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1" for="log-access-retention-days">
                   {{ lang.t("settings.log_retention.access") }}
                 </label>
-                <input type="number" name="log_access_retention_days" id="log-access-retention-days" min="0" max="3650"
+                <input type="number" name="log_access_retention_days" id="log-access-retention-days" min="0" max="{{ log_retention.max_retention_days }}"
                   value="{{ log_retention.access_retention_days }}"
                   class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
               </div>
@@ -209,7 +210,7 @@
                 <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1" for="log-bot-retention-days">
                   {{ lang.t("settings.log_retention.bot") }}
                 </label>
-                <input type="number" name="log_bot_retention_days" id="log-bot-retention-days" min="0" max="3650"
+                <input type="number" name="log_bot_retention_days" id="log-bot-retention-days" min="0" max="{{ log_retention.max_retention_days }}"
                   value="{{ log_retention.bot_retention_days }}"
                   class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
               </div>
@@ -217,7 +218,7 @@
                 <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1" for="log-referer-retention-days">
                   {{ lang.t("settings.log_retention.referer") }}
                 </label>
-                <input type="number" name="log_referer_retention_days" id="log-referer-retention-days" min="0" max="3650"
+                <input type="number" name="log_referer_retention_days" id="log-referer-retention-days" min="0" max="{{ log_retention.max_retention_days }}"
                   value="{{ log_retention.referer_retention_days }}"
                   class="w-full border border-slate-300 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-accent-500 focus:ring-1 focus:ring-accent-500">
               </div>
@@ -244,10 +245,12 @@
                 <li><code class="font-mono">{{ log_retention.dirs.referer }}</code></li>
               </ul>
             </div>
-            <p class="text-xs text-amber-600 dark:text-amber-400 mt-3">
+            {# A warning follows the recipe of `docs/admin/ui-ux.md`
+               §5: an amber note with a left border. #}
+            <div role="note" class="flex items-start gap-3 rounded-lg border-l-4 border-amber-500 bg-amber-50 dark:bg-amber-900/20 px-4 py-3 text-sm text-amber-900 dark:text-amber-100 mt-4" data-testid="log-retention-dashboard-owns">
               {{ lang.t("settings.log_retention.dashboard_owns") }}
-            </p>
-          </div>
+            </div>
+          </fieldset>
 
           <div>
             <div class="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-2">

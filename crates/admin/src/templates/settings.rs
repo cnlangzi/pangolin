@@ -139,6 +139,12 @@ pub struct LogRetentionView {
     /// How often the cleanup worker sweeps the directories, in
     /// seconds.
     pub cleanup_interval_secs: u64,
+    /// The largest retention the form accepts, in days.
+    ///
+    /// The bound lives in the parser
+    /// (`MAX_RETENTION_DAYS`); the template takes it from here so
+    /// that the form and the server share one number.
+    pub max_retention_days: u32,
     /// The three directories the retention applies to.
     pub dirs: LogDirsView,
 }

@@ -24,7 +24,8 @@ use http_body_util::Full;
 use pangolin_core::{App, ProviderKey, SystemConfig};
 
 use super::helpers::{
-    flash_error, form_has_param, param_bool, redirect, require_form_param, require_param,
+    FormField, flash_error, form_field, form_has_param, param_bool, redirect, require_form_param,
+    require_param,
 };
 
 /// Handle `POST /api/reload` — reload indexes from database.
@@ -129,6 +130,15 @@ pub const MAX_RETENTION_DAYS: u32 = 3650;
 /// faster than a disk wants to be swept. `0` is the one exception:
 /// it turns the periodic sweep off (issue #406).
 pub const MIN_CLEANUP_INTERVAL_SECS: u64 = 60;
+
+/// The largest cleanup interval the gateway accepts, in seconds.
+///
+/// A year: the sweep is a handful of stat calls, so an interval
+/// longer than that is a typo, not a policy. The bound also keeps
+/// the value inside the `INTEGER` the row stores it in — a value
+/// that does not fit would wrap into a negative number and make the
+/// row unreadable, which stops the gateway from booting (issue #406).
+pub const MAX_CLEANUP_INTERVAL_SECS: u64 = 31_536_000;
 
 /// The fallback values of the four log-retention fields.
 ///
@@ -299,19 +309,40 @@ pub fn parse_system_config_form_replaced(body: &[u8]) -> Result<SystemConfig, St
     Ok(cfg)
 }
 
+/// The value of a log-retention form field, if the body carries it.
+///
+/// `None` means the body does not carry the field at all — the
+/// caller applies its fallback. An **empty** value is a different
+/// thing: the field was there and it said nothing, so the operator
+/// cleared the box and expects to hear about it. Falling back to the
+/// stored value would drop the edit silently (issue #406, R15).
+fn retention_field(body: &[u8], key: &str) -> Result<Option<String>, String> {
+    match form_field(body, key, /* plus_as_space */ true) {
+        FormField::Absent => Ok(None),
+        FormField::Undecodable => Err(format!("{key} could not be read from the request body.")),
+        FormField::Value(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Err(format!("{key} must not be empty."))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+    }
+}
+
 /// Read one retention out of the form body.
 ///
 /// A field the body does not carry keeps `fallback`; a field it
 /// carries has to be a whole number of days in range. A retention of
 /// `0` is valid and means "keep the files forever" (issue #406, R2).
 fn retention_days(body: &[u8], key: &str, fallback: u32) -> Result<u32, String> {
-    let Some(raw) = require_form_param(body, key) else {
+    let Some(raw) = retention_field(body, key)? else {
         return Ok(fallback);
     };
-    let trimmed = raw.trim();
-    let value: u32 = trimmed.parse().map_err(|_| {
-        format!("{key} must be a whole number of days (0 or more), got '{trimmed}'.")
-    })?;
+    let value: u32 = raw
+        .parse()
+        .map_err(|_| format!("{key} must be a whole number of days (0 or more), got '{raw}'."))?;
     if value > MAX_RETENTION_DAYS {
         return Err(format!(
             "{key} must not be more than {MAX_RETENTION_DAYS} days, got {value}."
@@ -324,18 +355,23 @@ fn retention_days(body: &[u8], key: &str, fallback: u32) -> Result<u32, String> 
 ///
 /// A field the body does not carry keeps `fallback`. The interval is
 /// either `0` — the periodic sweep is off — or at least
-/// [`MIN_CLEANUP_INTERVAL_SECS`] seconds (issue #406, R15).
+/// [`MIN_CLEANUP_INTERVAL_SECS`] seconds, and never more than
+/// [`MAX_CLEANUP_INTERVAL_SECS`] (issue #406, R15).
 fn cleanup_interval_secs(body: &[u8], key: &str, fallback: u64) -> Result<u64, String> {
-    let Some(raw) = require_form_param(body, key) else {
+    let Some(raw) = retention_field(body, key)? else {
         return Ok(fallback);
     };
-    let trimmed = raw.trim();
-    let value: u64 = trimmed.parse().map_err(|_| {
-        format!("{key} must be a whole number of seconds (0 or more), got '{trimmed}'.")
+    let value: u64 = raw.parse().map_err(|_| {
+        format!("{key} must be a whole number of seconds (0 or more), got '{raw}'.")
     })?;
     if value != 0 && value < MIN_CLEANUP_INTERVAL_SECS {
         return Err(format!(
             "{key} must be 0 (the periodic cleanup is off) or at least {MIN_CLEANUP_INTERVAL_SECS} seconds, got {value}."
+        ));
+    }
+    if value > MAX_CLEANUP_INTERVAL_SECS {
+        return Err(format!(
+            "{key} must not be more than {MAX_CLEANUP_INTERVAL_SECS} seconds, got {value}."
         ));
     }
     Ok(value)
