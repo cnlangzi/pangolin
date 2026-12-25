@@ -1,4 +1,5 @@
 use super::CertsNewTemplate;
+use super::LoginTemplate;
 use super::relative_time;
 use crate::i18n::Lang;
 use askama::Template;
@@ -216,6 +217,71 @@ fn group_trigger(region: &str) -> &str {
     &region[start..end]
 }
 
+/// The language entries of a page: the buttons of the forms that
+/// post to `/lang/{code}`.
+fn language_entries(html: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("<form") {
+        let after = &rest[start..];
+        let end = after
+            .find("</form>")
+            .unwrap_or_else(|| panic!("the form is closed"))
+            + "</form>".len();
+        let form = &after[..end];
+        if form.contains("/lang/") {
+            let button_at = form
+                .find("<button")
+                .unwrap_or_else(|| panic!("the language form has a button"));
+            let button = &form[button_at..];
+            let tag = &button[..button.find('>').expect("the button is closed") + 1];
+            out.push((attribute(form, "action"), tag.to_string()));
+        }
+        rest = &after[end..];
+    }
+    out
+}
+
+/// The shared language list is legible in both containers it is placed
+/// in — the bar's account panel and the login page's switcher
+/// (issue #413).
+///
+/// The entries carry a light and a dark colour each: the panels they
+/// sit in follow the theme, so a colour that only works on the dark
+/// one would be white-on-white on the light one.
+#[test]
+fn the_language_list_follows_the_theme_in_both_containers() {
+    let login = LoginTemplate {
+        next: "",
+        error: "",
+        lang: Lang::En,
+    }
+    .render()
+    .expect("the login page renders");
+    let page = CertsNewTemplate {
+        error: None,
+        active_nav: "certs",
+        lang: Lang::En,
+    }
+    .render()
+    .expect("the page renders");
+    let bar = app_bar(&page);
+
+    for (name, html) in [("the login page", login.as_str()), ("the bar", bar)] {
+        for (action, tag) in language_entries(html) {
+            let class = attribute(&tag, "class");
+            assert!(
+                class.contains("text-slate-"),
+                "{name}: the language entry {action} has no colour: {class}"
+            );
+            assert!(
+                class.contains("dark:text-"),
+                "{name}: the language entry {action} does not follow the theme: {class}"
+            );
+        }
+    }
+}
+
 /// The application bar's contract (issue #413, R22).
 ///
 /// The bar is the only navigation the operator has, so its shape is
@@ -242,6 +308,17 @@ fn the_application_bar_keeps_its_contract() {
     );
     let desktop = navs[0];
     let drawer = navs[1];
+
+    // The row carries the marker the layout names it by, and the
+    // drawer the id the menu button controls.
+    assert!(
+        desktop.contains("data-nav-desktop"),
+        "the desktop row is not marked: {desktop}"
+    );
+    assert!(
+        drawer.contains("id=\"nav-drawer\""),
+        "the drawer has no id: {drawer}"
+    );
 
     // No label wraps: every anchor of the row is nowrap and does not
     // shrink, so the row stays on one line however long a label is.
