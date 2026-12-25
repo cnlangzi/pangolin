@@ -530,6 +530,12 @@ test-js:
 # The 65 lib-level tests under tests/src/* still run (and dominate the
 # test count); the new real-binary tests live in tests/src/real_e2e.rs
 # and only run when both binaries are present.
+#
+# This target keeps the local behaviour of running the whole workspace
+# with the `integration` feature.  CI does not: the e2e job downloads
+# the binaries the build job compiled and runs the two cargo commands
+# of the e2e tier and the ACME tier — see .github/workflows/ci.yml and
+# docs/development.md.
 test-e2e: build
 	$(CARGO) test --workspace --features integration
 
