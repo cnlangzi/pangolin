@@ -1,9 +1,15 @@
 //! The upstream rewrite does not copy what it can borrow (issue
-//! #338).
+//! #338), and it does not scale with the number of headers (issue
+//! #253).
 //!
 //! The tests live in an integration-test binary of their own because
 //! they install a counting global allocator: the allocator is process
 //! wide, and a binary of its own keeps it away from every other test.
+//!
+//! One binary per package carries one global allocator: the header
+//! rewrite tests had a binary of their own, and they are merged in
+//! here.  The counter is thread local and off by default, so the
+//! tests of one file cannot pollute the counts of another.
 
 mod common;
 
@@ -14,6 +20,9 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 use pangolin_core::types::HostMode;
 use pangolin_core::{HeaderPolicy, ProxyCtx, Scheme};
+use pingora::http::RequestHeader;
+
+use ngx::proxy::rewrite_upstream_headers;
 
 /// The proxy context the policy rules read.
 fn policy_ctx() -> ProxyCtx<'static> {
@@ -77,5 +86,75 @@ fn the_forwarded_for_chain_costs_one_allocation() {
     assert_eq!(
         allocations, 1,
         "the extended chain is the one value the policy has to build"
+    );
+}
+
+/// A request header with `count` filler headers on top of the ones
+/// every request carries.
+fn header_with(count: usize) -> RequestHeader {
+    let mut header = RequestHeader::build("GET", b"/", None).unwrap();
+    header.insert_header("Host", "public.example.com").unwrap();
+    header.insert_header("Cookie", "session=abc").unwrap();
+    for i in 0..count {
+        header
+            .insert_header(format!("X-Filler-{i}"), "value")
+            .unwrap();
+    }
+    header
+}
+
+/// The rewrite does not allocate per header.
+///
+/// A request with eight headers and a request with five hundred are
+/// rewritten with the same number of allocations: the rewrite touches
+/// the `Host` header and the `X-Forwarded-*` family, and nothing
+/// else. The rewrite used to copy every header into an owned vector
+/// first, so the allocations grew with the header count (issue #253).
+#[test]
+fn the_rewrite_does_not_allocate_per_header() {
+    let ctx = policy_ctx();
+
+    let mut few = header_with(8);
+    let few_allocations = common::allocations_of(|| {
+        rewrite_upstream_headers(&mut few, &ctx, Some("backend.internal:8080"));
+    });
+
+    let mut many = header_with(500);
+    let many_allocations = common::allocations_of(|| {
+        rewrite_upstream_headers(&mut many, &ctx, Some("backend.internal:8080"));
+    });
+
+    assert!(
+        many_allocations <= few_allocations + 8,
+        "500 headers took {many_allocations} allocations, 8 headers took \
+         {few_allocations} — the rewrite still scales with the header count"
+    );
+}
+
+/// The rewrite still does its job on a request with many headers.
+#[test]
+fn the_rewrite_applies_the_policy_on_a_request_with_many_headers() {
+    let mut header = header_with(500);
+    rewrite_upstream_headers(&mut header, &policy_ctx(), Some("backend.internal:8080"));
+
+    assert_eq!(
+        header.headers.get("host").unwrap(),
+        "backend.internal:8080",
+        "the Host header is the backend's authority"
+    );
+    assert_eq!(
+        header.headers.get("x-forwarded-for").unwrap(),
+        "203.0.113.9",
+        "the hop path is the peer address"
+    );
+    assert_eq!(
+        header.headers.get("cookie").unwrap(),
+        "session=abc",
+        "the client's own header is untouched"
+    );
+    assert_eq!(
+        header.headers.get_all("x-filler-499").iter().count(),
+        1,
+        "every filler header survives"
     );
 }
