@@ -104,7 +104,12 @@ async fn render_bots_with_empty_stats_returns_valid_html() {
         html.contains("<title>Bot logs"),
         "base.html layout not applied: {html}"
     );
-    assert!(html.contains("Bots</a>"), "nav Bots link missing: {html}");
+    // The log pages hang under the app bar's Logs group, and the
+    // group names them by their own title keys (issue #413).
+    assert!(
+        html.contains("Bot logs</a>"),
+        "nav Bot logs link missing: {html}"
+    );
     // CSRF / asset placeholders substituted (per docs/admin/template-guide.md).
     assert!(
         !html.contains("__CSRF__"),
@@ -2324,8 +2329,8 @@ async fn render_referers_with_empty_stats_returns_valid_html() {
         "base.html layout not applied: {html}"
     );
     assert!(
-        html.contains("Referrals</a>"),
-        "nav Referrals link missing: {html}"
+        html.contains("Referral logs</a>"),
+        "nav Referral logs link missing: {html}"
     );
     assert!(html.contains("<code>Referer</code>"), "HTTP header renamed");
     assert!(!html.contains("__CSRF__"), "csrf placeholder leaked");

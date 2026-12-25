@@ -8,7 +8,9 @@
 <script>window.__PANGOLIN_I18N = {{ lang.js_dict()|safe }};</script>
 {# Without JavaScript the tab strip cannot switch the panels, so the page #}
 {# falls back to the scrolling form it used to be: every panel is shown #}
-{# and the strip is hidden. A browser that runs scripts never parses the #}
+{# and the strip is hidden. The drawer cannot be opened either, so below #}
+{# 1280 pixels it is shown unconditionally and the menu button that would #}
+{# open it is hidden. A browser that runs scripts never parses the       #}
 {# content of a <noscript> element, so the rules apply to exactly the    #}
 {# browsers that need them. See "Navigation and how a change travels" in #}
 {# docs/admin/ui-ux.md.                                                  #}
@@ -16,14 +18,23 @@
   <style>
     [data-tab-panel]{display:block !important}
     [data-tab-strip]{display:none !important}
+    @media not all and (min-width:1280px){
+      [data-nav-panel]{display:flex !important}
+      [data-nav-toggle]{display:none !important}
+    }
   </style>
 </noscript>
 </head>
 <body class="bg-white dark:bg-slate-900 min-h-screen font-sans antialiased text-slate-900 dark:text-slate-100">
 
+{# The application bar (issue #413). Its height is a contract: 36 pixels #}
+{# of logo plus py-3 makes 60 pixels, and six sticky offsets depend on   #}
+{# that number. The destinations live in components/_nav_items.html and  #}
+{# are included once here and once in the drawer, so the two lists cannot #}
+{# drift apart.                                                          #}
 <header class="sticky top-0 z-50 bg-slate-900 dark:bg-slate-800 border-b border-slate-700 dark:border-slate-700 shadow-sm">
-  <div class="flex items-center justify-between px-4 py-3 max-w-7xl mx-auto">
-    <a href="/" class="flex items-center gap-2.5 text-white font-bold text-lg">
+  <div class="flex items-center gap-3 px-4 py-3 max-w-7xl mx-auto">
+    <a href="/" class="flex items-center gap-2.5 shrink-0 text-white font-bold text-lg">
       <div class="w-9 h-9 rounded-xl bg-accent-500 flex items-center justify-center shadow-lg">
         <svg class="w-5 h-5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
           <path d="M12 2L2 7l10 5 10-5-10-5z"/>
@@ -33,56 +44,24 @@
       </div>
       <span class="hidden sm:inline">Pangolin</span>
     </a>
-    <nav class="hidden lg:flex items-center gap-1">
-      <a href="/" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "dashboard" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.dashboard") }}</a>
-      <a href="/sites" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "sites" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.sites") }}</a>
-      <a href="/domains" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "domains" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.domains") }}</a>
-      <a href="/tun" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "tun" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.tunnels") }}</a>
-      <a href="/certs" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "certs" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.certs") }}</a>
-      <a href="/dns" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "dns" %}text-white bg-slate-800{% endif %}">DNS</a>
-      <a href="/traffic" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "traffic" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.traffic") }}</a>
-      <a href="/ratelimit" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "ratelimit" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.rate_limit") }}</a>
-      <a href="/logs" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "logs" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.logs") }}</a>
-      <a href="/logs/bots" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "logs-bots" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.bots") }}</a>
-      <a href="/logs/referers" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "logs-referers" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.referers") }}</a>
-      <a href="/logs/tun" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "logs-tun" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.logs_tun") }}</a>
-      <a href="/settings" class="px-3 py-2 rounded-lg text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800 {% if active_nav == "settings" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.settings") }}</a>
+    <nav data-nav-desktop class="hidden xl:flex items-center gap-1 min-w-0 flex-1" aria-label="{{ lang.t("nav.label_main") }}">
+      {% include "components/_nav_items.html" %}
     </nav>
-    <div class="flex items-center gap-2">
-      <form method="POST" action="/logout" class="hidden lg:block">
-        {% include "components/_csrf.html" %}
-        <button type="submit" class="text-slate-300 hover:text-white text-sm transition-colors px-3 py-2 rounded-lg hover:bg-slate-700">{{ lang.t("nav.sign_out") }}</button>
-      </form>
-      <div class="hidden lg:block text-slate-300">
-        {% include "components/_lang_switcher.html" %}
+    <div class="flex items-center gap-2 shrink-0">
+      <div class="hidden xl:block">
+        {% include "components/_account_menu.html" %}
       </div>
-      <button id="menu-toggle" class="lg:hidden text-slate-300 hover:text-white p-2 rounded-lg hover:bg-slate-700 transition-colors">
-        <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+      <button type="button" data-nav-toggle class="xl:hidden text-slate-300 hover:text-white p-2 rounded-lg hover:bg-slate-700 transition-colors" aria-expanded="false" aria-controls="nav-drawer" aria-label="{{ lang.t("nav.menu") }}">
+        <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
           <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16"/>
         </svg>
       </button>
     </div>
   </div>
-  <nav id="mobile-nav" class="hidden lg:hidden border-t border-slate-700 px-4 py-3 space-y-1">
-    <a href="/" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "dashboard" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.dashboard") }}</a>
-    <a href="/sites" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "sites" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.sites") }}</a>
-    <a href="/domains" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "domains" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.domains") }}</a>
-    <a href="/tun" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "tun" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.tunnels") }}</a>
-    <a href="/certs" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "certs" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.certs") }}</a>
-    <a href="/dns" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "dns" %}text-white bg-slate-800{% endif %}">DNS</a>
-    <a href="/traffic" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "traffic" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.traffic") }}</a>
-    <a href="/ratelimit" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "ratelimit" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.rate_limit") }}</a>
-    <a href="/logs" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "logs" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.logs") }}</a>
-    <a href="/logs/bots" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "logs-bots" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.bots") }}</a>
-    <a href="/logs/referers" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "logs-referers" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.referers") }}</a>
-    <a href="/logs/tun" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "logs-tun" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.logs_tun") }}</a>
-    <a href="/settings" class="block px-3 py-2 rounded-lg text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 {% if active_nav == "settings" %}text-white bg-slate-800{% endif %}">{{ lang.t("nav.settings") }}</a>
-    <form method="POST" action="/logout" class="pt-2 border-t border-slate-700 mt-2">
-      {% include "components/_csrf.html" %}
-      <button type="submit" class="block w-full text-left px-3 py-2 rounded-lg text-sm font-medium text-red-400 hover:text-red-300 hover:bg-slate-800">{{ lang.t("nav.sign_out") }}</button>
-    </form>
-    <div class="text-slate-300">
-      {% include "components/_lang_switcher.html" %}
+  <nav id="nav-drawer" data-nav-panel class="hidden xl:hidden border-t border-slate-700 px-4 py-3 flex flex-col gap-1 max-h-[calc(100vh-60px)] overflow-y-auto" aria-label="{{ lang.t("nav.label_menu") }}">
+    {% include "components/_nav_items.html" %}
+    <div class="border-t border-slate-700 mt-2 pt-2">
+      {% include "components/_account_menu.html" %}
     </div>
   </nav>
 </header>

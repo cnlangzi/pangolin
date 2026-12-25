@@ -7440,20 +7440,27 @@ async fn the_bot_list_spans_the_page_and_its_filter_row_sticks() {
         .text()
         .await
         .unwrap();
-    assert!(
-        !body.contains("max-h-[28rem]"),
-        "the bot list must not live in a height-capped box: {body}"
-    );
-    assert!(
-        !body.contains("overflow-y-auto"),
-        "the bot list must not be a scroll container: {body}"
-    );
 
     let doc = Html::parse_document(&body);
     let list = doc
         .select(&Selector::parse("[data-bot-list]").unwrap())
         .next()
         .expect("the site form must carry the bot list");
+
+    // The two classes are looked for in the bot list, not in the whole
+    // page: the application bar's drawer is a scroll container of its
+    // own (the nav row is taller than a small screen), and that has
+    // nothing to do with the table. The bot list is the element the
+    // box used to wrap, so a box inside it is still a regression.
+    let list_html = list.html();
+    assert!(
+        !list_html.contains("max-h-[28rem]"),
+        "the bot list must not live in a height-capped box: {list_html}"
+    );
+    assert!(
+        !list_html.contains("overflow-y-auto"),
+        "the bot list must not be a scroll container: {list_html}"
+    );
     assert!(
         list.select(&Selector::parse("table").unwrap())
             .next()
