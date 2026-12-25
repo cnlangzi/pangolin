@@ -1149,6 +1149,12 @@ pub async fn put_system_config(ctx: &Ctx<'_>) -> ApiResponse {
         Err(e) => return ApiResponse::error(&read::database_error(e)),
     };
     ctx.state.app.reload_indexes().await;
+    // The cleanup worker reads the retention from the in-memory
+    // configuration, so the reload above is enough for it to see the
+    // new values — but it is waiting on its interval. The poke makes
+    // them apply at once instead of after up to one interval (issue
+    // #406, R7).
+    ctx.state.app.signal_log_retention();
     ApiResponse::json_of(200, &written)
 }
 

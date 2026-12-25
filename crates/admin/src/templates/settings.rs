@@ -79,6 +79,12 @@ pub struct SettingsTemplate<'a> {
     /// The version the dashboard last pushed. The two differ once
     /// something changed the configuration locally.
     pub synced_revision: i64,
+    /// The log-retention settings (issue #406).
+    ///
+    /// The four values live on the `system_config` row, so the card
+    /// belongs to the gateway panel: one row, one form, one POST
+    /// endpoint.
+    pub log_retention: LogRetentionView,
     /// The IP reputation settings (issue #141).
     ///
     /// The settings live in the database, not in `ngx.yml` — the only
@@ -115,6 +121,41 @@ pub struct SettingsTemplate<'a> {
     pub active_nav: &'a str,
     /// The interface language this page is rendered in.
     pub lang: Lang,
+}
+
+/// The log-retention settings as the settings page renders them
+/// (issue #406).
+///
+/// The three retentions are counted in days and the cleanup interval
+/// in seconds — the unit the row stores them in.
+#[derive(Clone, Debug)]
+pub struct LogRetentionView {
+    /// How many days of access-log files are kept.
+    pub access_retention_days: u32,
+    /// How many days of bot-log files are kept.
+    pub bot_retention_days: u32,
+    /// How many days of referer-log files are kept.
+    pub referer_retention_days: u32,
+    /// How often the cleanup worker sweeps the directories, in
+    /// seconds.
+    pub cleanup_interval_secs: u64,
+    /// The three directories the retention applies to.
+    pub dirs: LogDirsView,
+}
+
+/// The three log directories, as the card names them.
+///
+/// The paths come from the YAML configuration — the card shows them
+/// read-only, because the operator cannot move a log directory from
+/// the settings page.
+#[derive(Clone, Debug)]
+pub struct LogDirsView {
+    /// The access log's directory.
+    pub access: String,
+    /// The bot log's directory.
+    pub bot: String,
+    /// The referer log's directory.
+    pub referer: String,
 }
 
 /// The IP reputation settings as the settings page renders them.

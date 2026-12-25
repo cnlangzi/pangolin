@@ -730,6 +730,10 @@ code and the field `origin_allow`.
   "client_country_header": null,
   "client_region_header": null,
   "origin_guard_enabled": false,
+  "log_access_retention_days": 7,
+  "log_bot_retention_days": 30,
+  "log_referer_retention_days": 30,
+  "log_cleanup_interval_secs": 3600,
   "updated_at": "2026-01-01T00:00:00Z",
   "revision": 7,
   "synced_revision": 7
@@ -741,6 +745,22 @@ body is the desired state, and a field the body omits is cleared or
 falls back to its default. `provider` is the one field with no
 default: the enum has no "unset" member, so a body without one is
 refused with `422 system_config_invalid`.
+
+The four `log_*_retention*` fields carry the log retention (issue
+#406): how many days each of the three per-day JSONL streams keeps
+(`0` = forever) and how often the cleanup worker sweeps them, in
+seconds (`0` = the periodic sweep is off). They are ordinary content
+of the row: a changed retention moves `revision` like any other
+change.
+
+**The dashboard pushes the four fields only to a node that knows them.**
+The `GET` answer is how it finds out: a node whose
+`GET /api/v1/system_config` does not carry `log_access_retention_days`
+is a node that predates issue #406, and pushing the field to it is
+refused — the body carries a field the node does not know, and the
+node answers `400 malformed_request`. The dashboard reads the node's
+capabilities from the answer and leaves the field out of the push for
+a node that does not carry it.
 
 `revision` and `synced_revision` are the two version counters — see
 [the versions](#v3--the-dashboard-owns-the-global-configuration-issue-273).
@@ -1332,6 +1352,10 @@ falls back to its default.
 | | `pgl_headers_enabled` | `true` |
 | | `origin_guard_enabled` | `false` |
 | | `client_ip_header`, `client_country_header`, `client_region_header` | cleared |
+| | `log_access_retention_days` | `7` (issue #406) |
+| | `log_bot_retention_days` | `30` (issue #406) |
+| | `log_referer_retention_days` | `30` (issue #406) |
+| | `log_cleanup_interval_secs` | `3600` (issue #406) |
 | `badbots_config` | `enabled` | `true` |
 | | `evidence_policy` | `lenient` |
 | | `abuseipdb_api_key`, `crowdsec_api_key` | **the stored key is kept** |

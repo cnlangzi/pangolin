@@ -116,6 +116,62 @@ pub async fn handle_update_system_config(
     Ok(redirect("/"))
 }
 
+/// The largest retention the gateway accepts, in days.
+///
+/// Ten years: a longer retention is a typo, not a policy, and a typo
+/// that silently keeps every file forever is the mistake this
+/// refuses (issue #406).
+pub const MAX_RETENTION_DAYS: u32 = 3650;
+
+/// The smallest cleanup interval the gateway accepts, in seconds.
+///
+/// Below a minute the worker would sweep the three log directories
+/// faster than a disk wants to be swept. `0` is the one exception:
+/// it turns the periodic sweep off (issue #406).
+pub const MIN_CLEANUP_INTERVAL_SECS: u64 = 60;
+
+/// The fallback values of the four log-retention fields.
+///
+/// The two flavours of the parser differ here: the **merge** flavour
+/// (the admin form) falls back to the **stored** values, so a form
+/// that does not carry a field keeps it; the **replace** flavour
+/// (the dashboard) falls back to the **documented defaults**, so a
+/// body that does not mention a field resets it (issue #406, R10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogRetentionFallbacks {
+    /// The access log's retention, in days.
+    pub access_retention_days: u32,
+    /// The bot log's retention, in days.
+    pub bot_retention_days: u32,
+    /// The referer log's retention, in days.
+    pub referer_retention_days: u32,
+    /// The cleanup interval, in seconds.
+    pub cleanup_interval_secs: u64,
+}
+
+impl LogRetentionFallbacks {
+    /// The documented defaults (issue #406, R1).
+    pub fn defaults() -> Self {
+        LogRetentionFallbacks {
+            access_retention_days: pangolin_core::log_retention::DEFAULT_LOG_ACCESS_RETENTION_DAYS,
+            bot_retention_days: pangolin_core::log_retention::DEFAULT_LOG_BOT_RETENTION_DAYS,
+            referer_retention_days:
+                pangolin_core::log_retention::DEFAULT_LOG_REFERER_RETENTION_DAYS,
+            cleanup_interval_secs: pangolin_core::log_retention::DEFAULT_LOG_CLEANUP_INTERVAL_SECS,
+        }
+    }
+
+    /// The values the `system_config` row holds (issue #406, R6).
+    pub fn from_config(cfg: &SystemConfig) -> Self {
+        LogRetentionFallbacks {
+            access_retention_days: cfg.log_access_retention_days,
+            bot_retention_days: cfg.log_bot_retention_days,
+            referer_retention_days: cfg.log_referer_retention_days,
+            cleanup_interval_secs: cfg.log_cleanup_interval_secs,
+        }
+    }
+}
+
 /// Parse the form-encoded body for the system config endpoint.
 ///
 /// Returns the parsed [`SystemConfig`] (with `updated_at` set to the
@@ -123,10 +179,17 @@ pub async fn handle_update_system_config(
 /// on failure. Shared between the JSON API handler and the HTML
 /// `/settings` page so both endpoints enforce identical validation.
 ///
+/// `retention` carries the fallback values of the four log-retention
+/// fields: the two flavours of the write disagree on what an absent
+/// field means (issue #406, R10), so the caller decides.
+///
 /// The two version counters are left at zero: they are the **write
 /// layer's** business — `db::update_system_config` decides them and
 /// ignores whatever the parser put here (issue #273).
-pub fn parse_system_config_form(body: &[u8]) -> Result<SystemConfig, String> {
+pub fn parse_system_config_form(
+    body: &[u8],
+    retention: LogRetentionFallbacks,
+) -> Result<SystemConfig, String> {
     let provider_str = require_param(body, "provider").unwrap_or_default();
     let provider: ProviderKey = provider_str.parse().map_err(|e: String| {
         format!(
@@ -154,6 +217,29 @@ pub fn parse_system_config_form(body: &[u8]) -> Result<SystemConfig, String> {
         // Absent → the documented default (`false`); the settings
         // form always sends it explicitly.
         origin_guard_enabled: param_bool(body, "origin_guard_enabled", false),
+        // The four log-retention fields (issue #406). The names are
+        // the column names, so the form, the dashboard's body and
+        // the row all name them the same way.
+        log_access_retention_days: retention_days(
+            body,
+            "log_access_retention_days",
+            retention.access_retention_days,
+        )?,
+        log_bot_retention_days: retention_days(
+            body,
+            "log_bot_retention_days",
+            retention.bot_retention_days,
+        )?,
+        log_referer_retention_days: retention_days(
+            body,
+            "log_referer_retention_days",
+            retention.referer_retention_days,
+        )?,
+        log_cleanup_interval_secs: cleanup_interval_secs(
+            body,
+            "log_cleanup_interval_secs",
+            retention.cleanup_interval_secs,
+        )?,
         revision: 0,
         synced_revision: 0,
         updated_at: chrono::Utc::now(),
@@ -167,7 +253,8 @@ pub fn parse_system_config_form(body: &[u8]) -> Result<SystemConfig, String> {
 ///
 /// * a field the form does not carry **keeps its stored value** — an
 ///   API client that predates the origin guard must not silently
-///   switch the global guard off;
+///   switch the global guard off, and a form that does not carry the
+///   log-retention fields must not reset them (issue #406, R10);
 /// * the global origin guard cannot be *switched on* for a provider
 ///   that publishes no source-IP ranges: the guard fails open on an
 ///   empty allowlist, so the operator would get a false sense of
@@ -177,8 +264,8 @@ pub async fn parse_system_config_form_merged(
     app: &Arc<App>,
     body: &[u8],
 ) -> Result<SystemConfig, String> {
-    let mut cfg = parse_system_config_form(body)?;
     let current = app.system_config.load_full();
+    let mut cfg = parse_system_config_form(body, LogRetentionFallbacks::from_config(&current))?;
     if !form_has_param(body, "origin_guard_enabled") {
         cfg.origin_guard_enabled = current.origin_guard_enabled;
     } else if let Some(msg) = origin_guard_conflict(
@@ -195,20 +282,63 @@ pub async fn parse_system_config_form_merged(
 ///
 /// A field the body does not mention is cleared or falls back to its
 /// default — the three first-level header names become "not
-/// configured", `pgl_headers_enabled` becomes `true` and
-/// `origin_guard_enabled` becomes `false`. The `provider` is the one
-/// field with no default: the enum has no "unset" member, so a body
-/// without one is refused.
+/// configured", `pgl_headers_enabled` becomes `true`,
+/// `origin_guard_enabled` becomes `false` and the four log-retention
+/// fields become 7 / 30 / 30 / 3600 (issue #406, R10). The
+/// `provider` is the one field with no default: the enum has no
+/// "unset" member, so a body without one is refused.
 ///
 /// The origin guard is checked the way the admin form checks it: the
 /// desired state may not enable the guard for a provider that
 /// publishes no source-IP ranges.
 pub fn parse_system_config_form_replaced(body: &[u8]) -> Result<SystemConfig, String> {
-    let cfg = parse_system_config_form(body)?;
+    let cfg = parse_system_config_form(body, LogRetentionFallbacks::defaults())?;
     if let Some(msg) = origin_guard_conflict(cfg.provider, cfg.origin_guard_enabled) {
         return Err(msg);
     }
     Ok(cfg)
+}
+
+/// Read one retention out of the form body.
+///
+/// A field the body does not carry keeps `fallback`; a field it
+/// carries has to be a whole number of days in range. A retention of
+/// `0` is valid and means "keep the files forever" (issue #406, R2).
+fn retention_days(body: &[u8], key: &str, fallback: u32) -> Result<u32, String> {
+    let Some(raw) = require_form_param(body, key) else {
+        return Ok(fallback);
+    };
+    let trimmed = raw.trim();
+    let value: u32 = trimmed.parse().map_err(|_| {
+        format!("{key} must be a whole number of days (0 or more), got '{trimmed}'.")
+    })?;
+    if value > MAX_RETENTION_DAYS {
+        return Err(format!(
+            "{key} must not be more than {MAX_RETENTION_DAYS} days, got {value}."
+        ));
+    }
+    Ok(value)
+}
+
+/// Read the cleanup interval out of the form body.
+///
+/// A field the body does not carry keeps `fallback`. The interval is
+/// either `0` — the periodic sweep is off — or at least
+/// [`MIN_CLEANUP_INTERVAL_SECS`] seconds (issue #406, R15).
+fn cleanup_interval_secs(body: &[u8], key: &str, fallback: u64) -> Result<u64, String> {
+    let Some(raw) = require_form_param(body, key) else {
+        return Ok(fallback);
+    };
+    let trimmed = raw.trim();
+    let value: u64 = trimmed.parse().map_err(|_| {
+        format!("{key} must be a whole number of seconds (0 or more), got '{trimmed}'.")
+    })?;
+    if value != 0 && value < MIN_CLEANUP_INTERVAL_SECS {
+        return Err(format!(
+            "{key} must be 0 (the periodic cleanup is off) or at least {MIN_CLEANUP_INTERVAL_SECS} seconds, got {value}."
+        ));
+    }
+    Ok(value)
 }
 
 /// The global origin guard may not be switched on for a provider that
@@ -275,6 +405,12 @@ pub async fn save_system_config(app: &Arc<App>, cfg: SystemConfig) -> Result<(),
     .await
     .map_err(|e| format!("Database error: {e}"))?;
     app.reload_indexes().await;
+    // The cleanup worker reads the retention from the in-memory
+    // configuration, so the reload above is enough for it to see the
+    // new values — but it is waiting on its interval. The poke makes
+    // them apply at once instead of after up to one interval (issue
+    // #406, R7).
+    app.signal_log_retention();
     Ok(())
 }
 

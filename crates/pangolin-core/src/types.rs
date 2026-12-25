@@ -898,6 +898,26 @@ pub struct SystemConfig {
     /// does not override it refuses requests whose TCP peer is
     /// outside its allowlist.
     pub origin_guard_enabled: bool,
+    /// How many days of access-log files the gateway keeps
+    /// (issue #406).
+    ///
+    /// `0` means "keep them forever": the files are never deleted.
+    /// A per-day file whose date is older than this many days is
+    /// deleted by the cleanup worker
+    /// ([`crate::log_retention`]).
+    pub log_access_retention_days: u32,
+    /// How many days of bot-log files the gateway keeps
+    /// (issue #406). `0` means "keep them forever".
+    pub log_bot_retention_days: u32,
+    /// How many days of referer-log files the gateway keeps
+    /// (issue #406). `0` means "keep them forever".
+    pub log_referer_retention_days: u32,
+    /// How often the cleanup worker sweeps the three log
+    /// directories, in seconds (issue #406).
+    ///
+    /// `0` turns the periodic sweep off: the files are then only
+    /// cleaned when the retention values are written.
+    pub log_cleanup_interval_secs: u64,
     /// The node's own version of this row (issue #273).
     ///
     /// It goes up by one when the **content** really changes — a

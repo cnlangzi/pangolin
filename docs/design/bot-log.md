@@ -451,9 +451,10 @@ snake_case category enum:
 {"ts":"2026-09-19T08:23:11.452Z","host":"blog.example.com","method":"GET","path":"/sitemap.xml","status":200,"duration_ms":12,"backend":"direct:127.0.0.1:8080","client_ip":"66.249.66.1","bot_name":"googlebot","bot_vendor":"Google","bot_category":"search_engine","ua":"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"}
 ```
 
-Filename: `bot-YYYY-MM-DD.jsonl`. UTC day boundary. Operators handle
-retention via `logrotate(8)` / `find -mtime +30 -delete` — the gateway
-itself does not auto-clean up.
+Filename: `bot-YYYY-MM-DD.jsonl`. UTC day boundary. The gateway
+deletes the files itself: `log_bot_retention_days` on the
+`system_config` row says how many days are kept (30 by default, `0` =
+forever) — see [the retention](access-log.md#the-retention-issue-406).
 
 A row carries one more **optional** key: `referer`, the `Referer` header
 the crawler sent, verbatim. The key is absent from a row whose request

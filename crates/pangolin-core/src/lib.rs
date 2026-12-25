@@ -36,6 +36,7 @@ pub mod events;
 pub mod index;
 pub mod jsonl;
 pub mod log_broadcast;
+pub mod log_retention;
 pub mod node_id;
 pub mod normalize;
 pub mod parse;
