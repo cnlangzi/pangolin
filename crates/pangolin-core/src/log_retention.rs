@@ -213,11 +213,25 @@ fn date_of(name: &str, prefix: &str) -> Option<NaiveDate> {
 pub async fn cleanup_pass(targets: &[RetentionTarget], today: NaiveDate) -> CleanupStats {
     let mut stats = CleanupStats::default();
     for target in targets {
-        for path in expired_files(&target.dir, target.prefix, today, target.days) {
+        // The scan is a blocking directory listing, so it runs on the
+        // blocking pool: a directory with a long backlog does not
+        // park a runtime worker thread — the one the proxy services
+        // share — while it is read.
+        let dir = target.dir.clone();
+        let prefix = target.prefix;
+        let days = target.days;
+        let candidates =
+            tokio::task::spawn_blocking(move || expired_files(&dir, prefix, today, days))
+                .await
+                .unwrap_or_default();
+        for path in candidates {
             match delete_one(&path).await {
                 Ok(()) => {
                     stats.deleted += 1;
-                    log::info!("log_retention: deleted {}", path.display());
+                    // One line per file would be a flood on the
+                    // first sweep over a long backlog — the pass
+                    // summary below is the operator-facing record.
+                    log::debug!("log_retention: deleted {}", path.display());
                 }
                 Err(e) => {
                     stats.failed += 1;
