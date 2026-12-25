@@ -8,7 +8,7 @@ New to Pangolin? Start here:
 
 - **[安装与上线](getting-started.md)** ([English](getting-started.en-US.md)) — the three installation paths, the go-live checklist, where the configuration files live and how the logs are written
 - **[用包管理器安装](packaging.md)** ([English](packaging.en-US.md)) — the apt / yum repository: the client configuration, the key's fingerprint, the supported distributions, upgrading, uninstalling and migrating from `/usr/local/pangolin`
-- **[功能详解](features.md)** ([English](features.en-US.md)) — the glossary, the `backend` field format and the seven things the gateway does that a plain reverse proxy does not, with what each of them looks like in the admin UI
+- **[功能详解](features.md)** ([English](features.en-US.md)) — the glossary, the `backend` field format and the things the gateway does that a plain reverse proxy does not, with what each of them looks like in the admin UI
 - **[与 nginx 和 Cloudflare 的对比](comparison.md)** ([English](comparison.en-US.md)) — the capability matrix with a citation and a checked date on every row, plus the honest differences
 - **Local dev setup** → [Configuration: Example A](configuration.md#a-local-development-no-tls-no-acme-no-dns) — run `make start-ngx` and `make start-tun` on your laptop
 - **Production deploy** → [Configuration: Example B](configuration.md#b-single-host-production-https--acme-http-01) — single gateway with HTTPS + ACME
@@ -54,8 +54,3 @@ New to Pangolin? Start here:
 - [The central certificate store](design/cert-central.md) — the cluster mode (issue #371): the node's runtime mode, the permit the dashboard grants before an issuance, the shared certificate and the http-01 challenge across the fleet
 - [SSE reconnection](design/sse-reconnect.md) — the contract for SSE and long-lived connections that disconnect and reconnect
 - [The dashboard channel](design/dashboard-channel.md) — the node's outbound subscription to the dashboard: the node key's generation and rotation, the reconnect contract, the timeouts of every stage, the backoff and the state machine the settings page shows (issue #368)
-
-## Admin UI (zh)
-
-- [开发规范](vi/README.md) — 技术栈、目录、配色 token、组件 utility 配方、Tailwind idioms
-- [字体排版](vi/typography.md) — 字号 / 字重 / 字体栈

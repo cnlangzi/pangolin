@@ -83,7 +83,7 @@ description is in [the schema](./schema.md).
 
 ## What it does that a plain reverse proxy does not
 
-The seven things below are the ones a plain reverse proxy does not do and an
+The things below are the ones a plain reverse proxy does not do and an
 operator actually needs. Each one states **what you see in the admin UI** and
 **where the code is**.
 
@@ -215,8 +215,9 @@ lost on restart:
 
 - KPIs: RPS, requests since start, bytes out and in, error rate, p50 / p95 /
   p99 latency, in-flight requests;
-- network: request count and bytes for the direct, tunnel and static-file
-  paths, plus counts of TLS, streaming, WebSocket and unknown-host requests;
+- network: request count and bytes for the direct, tunnel, static-file and
+  edge-cache paths, plus counts of TLS, streaming, WebSocket and unknown-host
+  requests;
 - status codes: 2xx / 3xx / 4xx / 5xx / other;
 - two tables: by host (requests, bytes out, 4xx, 5xx, average duration) and by
   path (hits).
@@ -308,3 +309,23 @@ retry an issuance; the `/tun` page manages the tunnel nodes and their
 `(name, token)` rows.
 
 > Code: `crates/ngx/src/acme.rs`, `crates/ngx/src/tunnel.rs`, `crates/ngx/src/tunnel/quic.rs` · Design: [tunnel.md](./design/tunnel.md), [cert-link.md](./design/cert-link.md)
+
+### The edge cache
+
+The gateway caches **static assets** in two tiers: a **64 MB memory tier** in
+front of a **1 GB disk tier**. It is on by default.
+
+- Only the static-asset extensions are stored (`cache.types`).
+- The hotness threshold is the **second** request: that is when an object is
+  stored (`min_uses` = 2, with a hotness half-life of one hour).
+- The default TTL is one hour.
+- The limit per object is **10 MB**, and the memory tier takes at most **1 MB**
+  per object.
+- A request that carries a `Cookie` or an `Authorization` header bypasses the
+  cache: the cached answer is the same for every visitor, and a personalised
+  response is not.
+
+**What you see in the admin UI:** the cache card on the home page, and
+`POST /cache/clear` to empty it.
+
+> Code: `crates/ngx/src/cache/` · Design: [cache.md](./design/cache.md)
