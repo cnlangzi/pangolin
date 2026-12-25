@@ -5972,7 +5972,7 @@ async fn admin_ui_referer_log_and_traffic_pages_render_chinese() {
         (">流量</h1>", "the page title"),
         ("内存中的网络与请求统计", "the subtitle"),
         ("重置计数", "the reset button"),
-        ("出站流量", "the body-out card"),
+        ("响应正文流量", "the body-out card"),
         ("错误率", "the error-rate card"),
         ("处理中请求", "the in-flight card"),
         (

@@ -63,7 +63,7 @@ impl CertRow {
         let next_retry_rel = match cert.next_retry_at {
             Some(t) if t > now => super::relative_time(t, now, lang),
             // If `next_retry_at` is in the past, the loop is about to
-            // pick it up on the next iteration — show "any moment now"
+            // pick it up on the next iteration — show "Due now"
             // so the operator doesn't think the row is being ignored.
             Some(_) => lang.t("certs.next_retry_any_moment").into_owned(),
             None => String::new(),
