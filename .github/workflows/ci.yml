@@ -23,13 +23,38 @@ env:
 
 jobs:
   # ----------------------------------------------------------------
-  # Lint: fmt + clippy + cargo test
+  # Gate: lint, then the integration-test targets, then the release
+  # compile — one job, one checkout, one toolchain, one cache.
+  #
+  # The order is the gate: a lint or an integration-test failure
+  # stops the release compile, so a red pull request never pays for
+  # it and never uploads an artifact the downstream jobs would
+  # consume.  The three phases share one cache snapshot, so the
+  # release compile starts from the tree the lint phase warmed.
   # ----------------------------------------------------------------
-  lint:
-    name: Lint (fmt + clippy + test)
-    runs-on: ubuntu-latest
+  lint-build:
+    name: Lint + tests + build (gate + release compile)
+    # ubuntu-22.04, not ubuntu-latest: the packaging job below
+    # installs the binaries this job produces on debian:12 (glibc
+    # 2.36) and rockylinux:9 (glibc 2.34), and a binary compiled on
+    # ubuntu-latest (24.04, glibc 2.39) records a glibc floor those
+    # machines do not meet — the package would be refused by its own
+    # dependency.  Every Linux job stays on this image, so one image
+    # means one cargo cache family; the release workflow builds on
+    # the same image for the same reason; see docs/release.md.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        # libz-ng-sys compiles C through cmake, openssl-sys is cgo
+        # and needs the OpenSSL headers pkg-config points at.  The
+        # lint phase needs them too — the old lint job relied on the
+        # runner image shipping them preinstalled.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libssl-dev pkg-config
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -52,64 +77,35 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-1.96-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
+          # The image label is part of the key: `runner.os` is
+          # `Linux` for every ubuntu image, so a `target/` tree built
+          # on a newer image would otherwise be restored here — and the
+          # binaries in it would carry the wrong glibc floor.  The
+          # label is literal: `runner.runs-on` is not a property of
+          # the runner context and evaluates to the empty string.
+          key: ${{ runner.os }}-ubuntu-22.04-cargo-1.96-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-1.96-
+            ${{ runner.os }}-ubuntu-22.04-cargo-1.96-
 
       - name: make lint
         run: make lint
 
-  # ----------------------------------------------------------------
-  # Build: release compile of all binaries
-  # ----------------------------------------------------------------
-  build:
-    name: Build (release compile)
-    # ubuntu-22.04, not ubuntu-latest: the packaging job below
-    # installs the binaries this job produces on debian:12 (glibc
-    # 2.36) and rockylinux:9 (glibc 2.34), and a binary compiled on
-    # ubuntu-latest (24.04, glibc 2.39) records a glibc floor those
-    # machines do not meet — the package would be refused by its own
-    # dependency.  The release workflow builds on the same image for
-    # the same reason; see docs/release.md.
-    runs-on: ubuntu-22.04
-    needs: [lint]
-    steps:
-      - uses: actions/checkout@v4
+      # The integration-test targets under `crates/<crate>/tests/`:
+      # the two commands below name every one of them, and
+      # `tests/src/ci_jobs.rs` pins that — a target nobody names
+      # would never run.
+      - name: Run the core allocation tests
+        run: cargo test -p pangolin-core --test allocations
 
-      - name: Install native build dependencies
-        # libz-ng-sys compiles C through cmake, openssl-sys is cgo
-        # and needs the OpenSSL headers pkg-config points at.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake libssl-dev pkg-config
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.96
-
-      - name: Cache cargo registry and target
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          # The runner label is part of the key: `runner.os` is
-          # `Linux` for every ubuntu image, so a `target/` tree built
-          # on ubuntu-latest would otherwise be restored here — and
-          # the binaries in it would carry the wrong glibc floor.
-          key: ${{ runner.os }}-${{ runner.runs-on }}-cargo-1.96-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.runs-on }}-cargo-1.96-
+      - name: Run the ngx allocation and cert-link tests
+        run: cargo test -p ngx --test allocations --test cert_link
 
       - name: make build
         run: make build
 
       - name: Upload the binaries
         # The packaging job below packages these two binaries; the
-        # artifact is the only thing that crosses between the two
-        # jobs.
+        # artifact is the only thing that crosses between the jobs.
         uses: actions/upload-artifact@v6
         with:
           name: pangolin-linux-amd64
@@ -117,50 +113,6 @@ jobs:
             bin/pangolin-ngx
             bin/pangolin-tun
           if-no-files-found: error
-
-  # ----------------------------------------------------------------
-  # Integration tests: the `crates/<crate>/tests/*.rs` targets
-  #
-  # The unit tier and the hermetic tier run in the lint job, and the
-  # e2e tier runs in the e2e job.  The integration-test targets are
-  # what this job owns: the commands below name every one of them,
-  # and `tests/src/ci_jobs.rs` pins that — a target nobody names
-  # would never run.
-  # ----------------------------------------------------------------
-  tests:
-    name: Integration tests
-    runs-on: ubuntu-latest
-    needs: [lint]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.96
-
-      - name: Cache cargo registry and target
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          # The lint job compiled this same tree a minute ago, so the
-          # restore-keys fall back on its family: this job starts from
-          # a warm target/ instead of a cold one.  `**/*.rs` in the key
-          # busts the cache when the sources change — see the e2e
-          # job's comment.
-          key: ${{ runner.os }}-cargo-1.96-integration-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-1.96-integration-
-            ${{ runner.os }}-cargo-1.96-
-
-      - name: Run the core allocation tests
-        run: cargo test -p pangolin-core --test allocations
-
-      - name: Run the ngx allocation and cert-link tests
-        run: cargo test -p ngx --test allocations --test cert_link
 
   # ----------------------------------------------------------------
   # Packaging: the packages have to install
@@ -178,8 +130,8 @@ jobs:
   # ----------------------------------------------------------------
   packaging:
     name: Packaging (apt + rpm)
-    runs-on: ubuntu-latest
-    needs: [build]
+    runs-on: ubuntu-22.04
+    needs: [lint-build]
     timeout-minutes: 20
     env:
       GNUPGHOME: ${{ github.workspace }}/.gnupg
@@ -302,8 +254,8 @@ jobs:
   # (ring, rusqlite's bundled sqlite, the vendored OpenSSL) would
   # slip through to the release workflow.
   #
-  # Linux needs no smoke entry — the `build` job above already
-  # compiles ngx + tun on ubuntu-latest. Windows compiles only
+  # Linux needs no smoke entry — the `lint-build` gate above
+  # already compiles ngx + tun on ubuntu-22.04. Windows compiles only
   # `tun`: `ngx` is Unix-only (pingora needs Unix sockets,
   # daemonize, sendfile; `crates/ngx` carries `#[cfg(unix)]` code of
   # its own), which is also why the release ships no Windows ngx
@@ -319,7 +271,7 @@ jobs:
   smoke-cross:
     name: Compile smoke (${{ matrix.slug }})
     runs-on: ${{ matrix.runs-on }}
-    needs: [build, tests]
+    needs: [lint-build]
     # A cold vendored-OpenSSL compile is the long pole; everything
     # else is incremental-friendly. Mirrors the release jobs.
     timeout-minutes: 60
@@ -479,8 +431,8 @@ jobs:
   # ----------------------------------------------------------------
   e2e:
     name: E2E tests (Pebble)
-    runs-on: ubuntu-latest
-    needs: [build, tests]
+    runs-on: ubuntu-22.04
+    needs: [lint-build]
     services:
       pebble:
         image: ghcr.io/letsencrypt/pebble:latest
@@ -527,13 +479,17 @@ jobs:
           # they don't change when `src/proxy.rs` does, and we've
           # seen that lead to flakes where the running binary was
           # older than the source the test was written against.
-          key: ${{ runner.os }}-cargo-1.96-e2e-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
+          #
+          # The last restore-key is the family prefix, so this job
+          # restores the tree the gate compiled instead of starting
+          # from a cold target/.
+          key: ${{ runner.os }}-ubuntu-22.04-cargo-1.96-e2e-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-1.96-e2e-
-            ${{ runner.os }}-cargo-1.96-
+            ${{ runner.os }}-ubuntu-22.04-cargo-1.96-e2e-
+            ${{ runner.os }}-ubuntu-22.04-cargo-1.96-
 
       - name: Download the release binaries
-        # The build job compiled them already, and the packaging job
+        # The gate job compiled them already, and the packaging job
         # ships these very bytes: the e2e tests therefore exercise the
         # binary that gets packaged, instead of a second release
         # compile of their own.
@@ -562,7 +518,7 @@ jobs:
         # 30-minute hard cap. Local runs finish in ~7 min; a 60-min
         # hang (the previous run) means a tokio spawn is keeping
         # the test runtime alive, and the only way to recover is
-        # to kill the step.  The binaries come from the build job's
+        # to kill the step.  The binaries come from the gate job's
         # artifact, so the budget covers the debug compile of the
         # test targets and the run itself.
         #
