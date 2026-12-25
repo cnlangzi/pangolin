@@ -31,6 +31,25 @@ Pangolin 是一个反向代理网关：终结 HTTP/HTTPS，按域名把请求分
 | 引荐日志 | 哪些外部站点引来了流量、带来多少 | `referer-YYYY-MM-DD.jsonl`，按 UTC 日轮转 | `/logs/referers` |
 | 隧道日志 | 隧道这一侧发生了什么：转发了什么、在哪一步失败 | 内存环形缓冲，重启即失 | `/logs/tun` |
 
+## 一分钟看懂模型
+
+四个词撑起整个模型：
+
+| 词 | 是什么 |
+| --- | --- |
+| **site** | 站点。`sites` 表里的一行，用 `name` 标识；一个后端，一个或多个域名。 |
+| **domain** | 域名。绑定到一个 site，是外部访问的入口；可以是带**一个**前导 `*` 标签的通配。 |
+| **backend** | 后端地址，格式 `[tun_name:]url`。 |
+| **tun_name** | 隧道节点名；它就是 `backend` 里的前缀，用来指定流量走哪个隧道节点。 |
+
+**domain** 可以是精确主机名，也可以是只有一个前导 `*` 标签的通配：`*.example.com` 接受，`*.*.example.com` 与 `foo.*.com` 不接受。
+
+**backend** 写作 `[tun_name:]url`，按**第一个**冒号切分 —— `home:https://10.0.0.5:443` 表示隧道节点 `home` 和地址 `https://10.0.0.5:443`。scheme 有 `http://`、`https://`（反向代理到该地址）和 `file:///`（网关自己读本地目录并返回静态文件 —— 只能走直连路径）。`file://` 后端挂在隧道后面会被拒绝，返回 `501`：隧道是把字节转给一个主机加一个端口，本地文件两样都不是。
+
+请求的解析方式：先把 `Host` 头归一化（去掉端口、转小写），**精确**查一次；查不到就**通配**逐级向左走：`foo.bar.example.com` 依次试 `*.bar.example.com`、`*.example.com`、`*.com`。第一个命中为准，所以更长的后缀优先。
+
+- 设计文档：[docs/design/routing-and-index.md](./docs/design/routing-and-index.md)；`backend` 字段格式见 [docs/features.md](./docs/features.md)
+
 ## 网关替你做的事
 
 下面十件事，是普通反向代理不做、而运营者确实需要的。每条写清楚**它做什么**、**在管理界面的哪一页看**、**细节在哪个设计文档里**。
@@ -84,7 +103,7 @@ User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配
 
 #### 6. 实时访问日志、流量面板与隧道日志
 
-`/logs` 是内存环形缓冲 + SSE 实时推送，每个被代理的请求另外会在 `access-YYYY-MM-DD.jsonl` 里留一行；`/traffic` 给出 RPS、启动以来请求数、出站 / 入站字节数、错误率、p50 / p95 / p99 延迟、在途请求数，直连 / 隧道 / 静态文件各自的请求数与字节数，TLS / 流式 / WebSocket / 未知 Host 计数，2xx–5xx 分布，以及按 Host 和按 Path 的表；`/logs/tun` 记录隧道转发了什么、在哪一步失败。流量面板和隧道日志只在内存里，重启即失；访问日志另外还落盘，重启后仍在。
+`/logs` 是内存环形缓冲 + SSE 实时推送，每个被代理的请求另外会在 `access-YYYY-MM-DD.jsonl` 里留一行；`/traffic` 给出 RPS、启动以来请求数、出站 / 入站字节数、错误率、p50 / p95 / p99 延迟、在途请求数，直连 / 隧道 / 静态文件 / 边缘缓存各自的请求数与字节数，TLS / 流式 / WebSocket / 未知 Host 计数，2xx–5xx 分布，以及按 Host 和按 Path 的表；`/logs/tun` 记录隧道转发了什么、在哪一步失败。流量面板和隧道日志只在内存里，重启即失；访问日志另外还落盘，重启后仍在。
 
 - 管理界面：`/logs`、`/traffic`、`/logs/tun`
 - 设计文档：[docs/design/access-log.md](./docs/design/access-log.md)、[docs/design/traffic.md](./docs/design/traffic.md)、[docs/design/tun-log.md](./docs/design/tun-log.md)
@@ -100,7 +119,7 @@ User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配
 
 #### 8. 证书自动签发
 
-每个域名一个 `auto_issue` 开关；每个域名可独立选挑战方式：自动（挂了 DNS provider 就 `dns-01`，否则 `http-01`）、`http-01`、`dns-01`、`dns-persist-01`；通配符域名不能用 `http-01`。证书文件落在 `acme.cert_dir` 下，ECDSA 叫 `{domain}`、RSA 叫 `{domain}+rsa`，权限 0600；签发只在网关上做。
+每个域名一个 `auto_issue` 开关；每个域名可独立选挑战方式：自动（挂了 DNS provider 就 `dns-01`，否则 `http-01`）、`http-01`、`dns-01`、`dns-persist-01`；通配符域名不能用 `http-01`。证书文件落在 `acme.cert_dir` 下，ECDSA 叫 `{domain}`、RSA 叫 `{domain}+rsa`，权限 0600；签发只在网关上做 —— 独立模式的节点自己签，集群模式下由**面板决定**要不要签（它发放许可），节点执行签发并装上面板下发的证书。
 
 - 管理界面：`/certs`（状态与失败原因、手工上传、重试）
 - 设计文档：[docs/design/cert-link.md](./docs/design/cert-link.md)（证书与域名的链接）；开关与挑战方式见 [docs/schema.md](./docs/schema.md)
@@ -119,11 +138,65 @@ User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配
 - 管理界面：首页的缓存卡片 + `/cache/clear` 清空（POST）
 - 设计文档：[docs/design/cache.md](./docs/design/cache.md)
 
+## 公网边缘的 HTTP/3
+
+网关自己终结 HTTP/3 —— **走 UDP，和 `addr.https` 用同一个端口号**：不新增端口，也不新增配置项。只有 provider 为 `direct` 的站点会被服务：挂在前置 CDN 后面的站点根本见不到客户端，这类握手会被拒绝。开关是 `tls.enable_h3`（默认 `true`）；`addr.https` 没带端口时，这个端点根本不会启动。
+
+`tls.alt_svc_port` **默认不填**，也就意味着网关**完全不发 `Alt-Svc` 头**。网关不知道客户端实际连的是哪个端口（前置负载均衡器可能改过），填错端口会让每个客户端先去撞一个死端点，才回落到 TCP。填上客户端真正到达的 UDP 端口，整条通告就是一个响应头：
+
+```
+Alt-Svc: h3=":443"; ma=300
+```
+
+- 设计文档：[docs/design/http3.md](./docs/design/http3.md)
+
+## 不停机重载
+
+`systemctl reload pangolin-ngx`（或 `pangolin-ngx --reload`）给 supervisor 发 `SIGUSR2`：supervisor 启动**第二代**进程，等它把每个监听点都绑好，才让在跑的那一代排空退场 —— 端口全程都有主。默认预算是 30 秒等新的一代就绪、20 秒让旧的一代排空。交接失败时，正在跑的网关原样不动。
+
+`pangolin-ngx --check` 离线校验配置：不绑端口、不启动服务、不写 PID 文件，而且**校验通过时什么也不打印 —— 退出码就是答案**。
+
+PID 文件默认取配置文件自身路径推导出来的路径：`ngx.yml` 对应 `ngx.pid`。打包部署会显式写死（`/var/lib/pangolin/pangolin-ngx.pid`），因为它的配置放在服务用户无权写入的目录里。
+
+- 设计文档：[docs/design/graceful-reload.md](./docs/design/graceful-reload.md)
+
 ## 接入中央面板（可选）
 
-中央面板是管理一队网关的中心产品，**可选**。节点主动外连订阅它 —— `/settings` 的 Dashboard 卡片填面板地址、节点密钥和面板签发的 access token，并把节点切成**集群模式**（独立模式的节点根本不会拨面板），**不开管理端口**；集群模式下由面板统一决定证书签发，并在节点之间共享证书。接上面板之后，配置与证书状态会同步到面板 —— 这是「数据不出你的基础设施」唯一的例外。
+中央面板是管理一队网关的中心产品，**可选**。节点主动外连订阅它 —— `/settings` 的 Dashboard 卡片要填的是面板地址和面板签发的 access token；**节点密钥**是网关自己的：网关自己生成，页面上以掩码显示，旁边配一个 **rotate** 按钮，你不需要从面板那边粘贴什么。节点还必须切成**集群模式**（独立模式的节点根本不会拨面板），并且**不开管理端口**；集群模式下由面板统一决定证书签发，并在节点之间共享证书。接上面板之后，配置与证书状态会同步到面板 —— 这是「数据不出你的基础设施」唯一的例外。
 
 - 设计文档：[docs/design/dashboard-channel.md](./docs/design/dashboard-channel.md)、[docs/design/cert-central.md](./docs/design/cert-central.md)
+
+## 管理界面逐页导览
+
+管理界面是节点自己的浏览器界面，监听 `admin.addr`（默认 `0.0.0.0:9081`），一共十三页：
+
+| 页面 | 用来做什么 |
+| --- | --- |
+| `/` | 首页仪表盘：统计卡片、快捷入口、流量与边缘缓存卡片、最近活动列表 |
+| `/sites` | 站点，以及它们的限速、provider、源站守卫与爬虫清单 —— 单站设置在编辑页上 |
+| `/domains` | 绑定到站点的域名 |
+| `/tun` | 隧道节点与它们的 `(name, token)` 行 |
+| `/certs` | 证书状态、失败原因、手工上传与重试 |
+| `/dns` | `dns-01` 挑战需要的 DNS provider 凭证 |
+| `/logs` | 实时访问日志 |
+| `/logs/bots` | 爬虫日志 |
+| `/logs/referers` | 引荐日志 |
+| `/logs/tun` | 隧道日志 |
+| `/traffic` | 流量面板 |
+| `/ratelimit` | 被拒最多的客户端与允许 / 阻止规则 |
+| `/settings` | 三个标签页：网关开关（`P-*` 请求头总开关、源站守卫总开关与累计拒绝数）、IP 信誉设置、面板通道 |
+
+界面提供**英文与简体中文**两种语言。语言选择记在 `pangolin_lang` cookie 里，取不到时回落到浏览器的 `Accept-Language` 头；`GET /lang/{code}` 负责切换。
+
+## 端口一览
+
+| 端口 | 是什么 |
+| --- | --- |
+| `80` / `443` | 代理的 HTTP 与 HTTPS 监听端口 —— 一键安装脚本与打包配置用的就是这两个值。仓库里的开发版 `ngx.yml` 用的是 `8000` / `8443`，这样 `make start-ngx` 不需要 sudo |
+| `9081` | 管理界面与管理 API（`admin.addr`） |
+| `9001` | 隧道端点（`tunnel.addr`）—— 这个端口号上**TCP**（WebSocket 回退）和 **UDP**（QUIC）都要放行 |
+
+HTTPS 监听端口的 UDP 端口要和 TCP 端口一起放行，否则客户端会静默地回落到 HTTP/1.1 与 HTTP/2。隧道端口同理。
 
 ## 30 秒跑起来
 
@@ -208,11 +281,13 @@ docker pull ghcr.io/kynocdn/pangolin-ngx:latest
 docker pull ghcr.io/kynocdn/pangolin-tun:latest
 ```
 
+网关镜像里的配置是**打包版**模板，落在 `/etc/pangolin/ngx.yml`（权限 `0640`），所以默认管理账号是 `admin`、默认密码是 `admin` —— 和 deb / rpm 包一致。一键安装脚本是唯一的例外：它写进去的密码是 `pangolin`。
+
 如需固定版本，请把 `latest` 换成对应的 release tag（例如 `v0.4.0`）。需要挂载哪些 volume、映射哪些端口以及如何配置 `tun.yml`，见 [安装与上线](./docs/getting-started.md)。
 
 ### 手动归档安装
 
-适合指定版本、离线环境或 Windows `.zip`。以下以 `v0.4.0` 为例，按需替换版本号：
+适合指定版本、离线环境或 Windows `.zip`。Linux / macOS 的 tarball 里是四个文件：`pangolin-ngx`、`pangolin-tun`、`ngx.yml` 和 `tun.yml`。Windows 的 `.zip` **只有隧道节点**（`pangolin-tun.exe` 与 `tun.yml`）—— 没有 Windows 版网关，pingora 0.9 需要 Unix 专有的 API。以下以 `v0.4.0` 为例，按需替换版本号：
 
 ```bash
 VERSION=v0.4.0
@@ -250,3 +325,7 @@ cd /usr/local/pangolin && ./pangolin-ngx
 ## 开发
 
 需要 **Rust 1.96**。提交前请跑 `make lint`；贡献代码前请读 [`AGENTS.md`](./AGENTS.md) —— 里面是规则清单，每条规则都指向说明细节的文档（索引见 [`docs/`](./docs/README.md)）。
+
+## 许可证
+
+Pangolin 以 [Apache License 2.0](./LICENSE) 发布。
