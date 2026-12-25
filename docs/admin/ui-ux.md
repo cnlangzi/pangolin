@@ -137,6 +137,12 @@ own pages use (`logs.title`, `bots.title`, `referers.title`,
 `logs_tun.title`), so the navigation and the page heading say the
 same thing in one place.
 
+The group and the account menu are native `<details>` elements, and
+that is what keeps them usable without JavaScript. They open and close
+on their own; they do **not** close on `Escape` or on a click
+outside — the only thing the script closes is the drawer, because the
+drawer is the only one of the three that the script opened.
+
 **The drawer.** Below 1280 pixels the drawer carries the same
 destinations in flow below the bar. Its rows are `py-3 text-sm` — 44
 pixels, a touch target — and it scrolls (`max-h-… overflow-y-auto`)
