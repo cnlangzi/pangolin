@@ -174,7 +174,7 @@ fn the_migration_applies_to_a_fresh_database() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(count, 22, "V1..V22 must be applied");
+    assert_eq!(count, 23, "V1..V23 must be applied");
 
     // The renamed column and the new tables are there.
     let cols: Vec<String> = conn
@@ -293,7 +293,10 @@ fn the_migration_keeps_the_values_of_the_rows_it_carries_over() {
     )
     .unwrap();
 
-    pangolin_core::embedded_migrations::run_migrations_up_to(&mut conn, 22).unwrap();
+    // The read reads the whole row, so the database has to be on
+    // the latest schema — the later migration only adds columns
+    // (issue #406).
+    pangolin_core::embedded_migrations::run_migrations_up_to(&mut conn, 23).unwrap();
 
     let cfg = db::get_system_config(&conn).unwrap();
     assert_eq!(cfg.provider, ProviderKey::Cloudflare);

@@ -277,6 +277,83 @@ async fn the_system_config_is_replaced() {
     );
 }
 
+/// The dashboard manages the four log-retention values through the
+/// same endpoint (issue #406, R9).
+#[tokio::test]
+async fn the_dashboard_push_stores_the_log_retention() {
+    let server = start_api().await;
+    let body = serde_json::json!({
+        "provider": "direct",
+        "log_access_retention_days": 14,
+    })
+    .to_string();
+
+    let (status, json) = server
+        .call("PUT", "/api/v1/system_config", body.as_bytes())
+        .await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["log_access_retention_days"], 14, "{json}");
+
+    // The read answers with the stored value.
+    let (status, json) = server.call("GET", "/api/v1/system_config", b"").await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["log_access_retention_days"], 14, "{json}");
+}
+
+/// The push is a **full replace**: a body that does not mention the
+/// four log-retention fields resets them to the documented defaults
+/// (issue #406, R10).
+#[tokio::test]
+async fn a_dashboard_push_without_the_retention_resets_it() {
+    let server = start_api().await;
+    let body = serde_json::json!({
+        "provider": "direct",
+        "log_access_retention_days": 14,
+    })
+    .to_string();
+    let (status, _json) = server
+        .call("PUT", "/api/v1/system_config", body.as_bytes())
+        .await;
+    assert_eq!(status, 200);
+
+    // A body without the four fields resets them.
+    let body = serde_json::json!({ "provider": "direct" }).to_string();
+    let (status, json) = server
+        .call("PUT", "/api/v1/system_config", body.as_bytes())
+        .await;
+    assert_eq!(status, 200, "{json}");
+    assert_eq!(json["log_access_retention_days"], 7, "{json}");
+    assert_eq!(json["log_bot_retention_days"], 30, "{json}");
+    assert_eq!(json["log_referer_retention_days"], 30, "{json}");
+    assert_eq!(json["log_cleanup_interval_secs"], 3600, "{json}");
+}
+
+/// A body that carries a field the node does not know is still
+/// refused (issue #406, R11 — unchanged behaviour).
+///
+/// The refusal happens where the body is parsed: the DTO carries
+/// `deny_unknown_fields`, so the typo is caught before the write
+/// and answers `400 malformed_request`. The point of the rule is
+/// that the node does not silently ignore a field it does not know.
+#[tokio::test]
+async fn a_system_config_with_an_unknown_field_is_refused() {
+    let server = start_api().await;
+    let body = serde_json::json!({ "provider": "direct", "log_nonsense": 1 }).to_string();
+
+    let (status, json) = server
+        .call("PUT", "/api/v1/system_config", body.as_bytes())
+        .await;
+
+    assert_eq!(status, 400, "{json}");
+    assert_eq!(error_code(&json), "malformed_request");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("log_nonsense"),
+        "the message names the field the dashboard got wrong: {json}"
+    );
+}
 /// The provider has no "unset" member, so a body without one is
 /// refused (issue #273, R4).
 #[tokio::test]

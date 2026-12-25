@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use pangolin_tun::{TransportKind, TunnelTransport};
 use rusqlite::Connection;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::access_log::AccessLogWriter;
@@ -22,6 +22,10 @@ use crate::cert_provider::CertProvider;
 use crate::dashboard::DashboardStatus;
 use crate::index::TunnelClassification;
 use crate::log_broadcast::LogBroadcast;
+use crate::log_retention::{
+    DEFAULT_LOG_ACCESS_RETENTION_DAYS, DEFAULT_LOG_BOT_RETENTION_DAYS,
+    DEFAULT_LOG_CLEANUP_INTERVAL_SECS, DEFAULT_LOG_REFERER_RETENTION_DAYS,
+};
 use crate::provider::{GlobalProviderConfig, GuardRejectionCounter, ProviderKey, ProviderRanges};
 use crate::ratelimit::RateLimiter;
 use crate::referer::RefererHit;
@@ -315,6 +319,13 @@ fn default_system_config() -> SystemConfig {
         client_country_header: None,
         client_region_header: None,
         origin_guard_enabled: false,
+        // The log retention defaults (issue #406): the access log
+        // keeps a week, the bot and the referer log a month, and the
+        // cleanup worker sweeps the three directories every hour.
+        log_access_retention_days: DEFAULT_LOG_ACCESS_RETENTION_DAYS,
+        log_bot_retention_days: DEFAULT_LOG_BOT_RETENTION_DAYS,
+        log_referer_retention_days: DEFAULT_LOG_REFERER_RETENTION_DAYS,
+        log_cleanup_interval_secs: DEFAULT_LOG_CLEANUP_INTERVAL_SECS,
         // The fallback is not a row the dashboard ever pushed, so it
         // is never "synchronised" (issue #273).
         revision: 1,
@@ -363,7 +374,24 @@ pub struct App {
     /// never deep-copies the configuration (issue #253). The
     /// publication is an `ArcSwap` for the reason given on
     /// [`App::indexes`] (issue #331).
-    pub system_config: ArcSwap<SystemConfig>,
+    ///
+    /// The handle is an `Arc` so the cleanup worker can hold on to it
+    /// (issue #406): the worker reads the retention from here and
+    /// never reads the row again.
+    pub system_config: Arc<ArcSwap<SystemConfig>>,
+    /// The notification that wakes the log-retention worker when the
+    /// retention values are written (issue #406).
+    ///
+    /// The worker waits on it instead of polling, so a saved
+    /// retention applies at once instead of after up to one interval.
+    log_retention_signal: Arc<Notify>,
+    /// The notification that stops the log-retention cleanup worker
+    /// when the process shuts down (issue #406).
+    log_retention_shutdown: Arc<Notify>,
+    /// The handle of the log-retention cleanup worker, consumed by
+    /// the shutdown path. Populated by
+    /// [`App::start_log_retention_worker`].
+    log_retention_task: parking_lot::Mutex<Option<JoinHandle<()>>>,
     /// Global configuration
     pub config: Config,
     /// The state of the outbound dashboard channel (issue #262).
@@ -827,7 +855,7 @@ impl App {
             Err(e) => return Err(e.into()),
         };
         let global_provider = GlobalProviderConfig::from_system_config(&system_config);
-        let system_config = ArcSwap::from_pointee(system_config);
+        let system_config = Arc::new(ArcSwap::from_pointee(system_config));
         let indexes = Indexes::build_with_providers(
             sites,
             domains.clone(),
@@ -978,6 +1006,9 @@ impl App {
             ws_path: config.tunnel.ws_path.clone(),
             dns_index: Arc::new(RwLock::new(dns_index)),
             system_config,
+            log_retention_signal: Arc::new(Notify::new()),
+            log_retention_shutdown: Arc::new(Notify::new()),
+            log_retention_task: parking_lot::Mutex::new(None),
             config,
             dashboard_status: Arc::new(parking_lot::RwLock::new(DashboardStatus::default())),
             dashboard_signal: Arc::new(tokio::sync::Notify::new()),
@@ -2176,6 +2207,96 @@ impl App {
         let available = self.access_writer.is_some();
         let dropped = self.access_writer.as_ref().map_or(0, |w| w.dropped_total());
         Self::writer_health(available, dropped, &self.access_writer_state)
+    }
+
+    /// Spawn the background log-retention cleanup worker. Must be
+    /// called **once**, from inside a tokio runtime context, after
+    /// [`App::new`].
+    ///
+    /// Returns `true` if the task was spawned, `false` if:
+    ///   - no tokio runtime is in scope (e.g. unit tests without
+    ///     `#[tokio::test]`)
+    ///   - `start_log_retention_worker` was already called once
+    ///     (idempotent guard — second call is a no-op)
+    ///
+    /// The worker is the gateway's own answer to "the log directories
+    /// grow without bound": it deletes the per-day files that fell
+    /// out of the retention window (issue #406). It is **not** the
+    /// tun's business — `pangolin-tun` never runs it.
+    pub fn start_log_retention_worker(&self) -> bool {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            log::warn!(
+                "log_retention: cleanup worker not spawned — no tokio runtime in scope. \
+                 The log directories are not cleaned until someone calls \
+                 App::start_log_retention_worker() from inside a runtime context \
+                 (main.rs does this automatically)."
+            );
+            return false;
+        };
+        let mut guard = self.log_retention_task.lock();
+        if guard.is_some() {
+            // Already started — second call is a silent no-op so a
+            // careless caller doesn't double-spawn and leak a task.
+            return false;
+        }
+        let system_config = Arc::clone(&self.system_config);
+        let streams = self.log_streams();
+        let signal = Arc::clone(&self.log_retention_signal);
+        let shutdown = Arc::clone(&self.log_retention_shutdown);
+        let join = handle.spawn(async move {
+            crate::log_retention::run(system_config, streams, signal, shutdown).await;
+        });
+        *guard = Some(join);
+        true
+    }
+
+    /// Wake the log-retention cleanup worker.
+    ///
+    /// The worker reads the retention from the in-memory
+    /// configuration, so the write that published the new values is
+    /// enough — but the worker is waiting on its interval, and it
+    /// would only notice the new values after up to one interval.
+    /// This is the poke that makes them apply at once (issue #406).
+    pub fn signal_log_retention(&self) {
+        self.log_retention_signal.notify_one();
+    }
+
+    /// Trigger a graceful shutdown of the log-retention cleanup worker
+    /// and wait for it to exit.
+    ///
+    /// Called from `main` after pingora's drain, next to the three
+    /// writer shutdowns. The worker holds no state that has to reach
+    /// the disk, so the shutdown is a plain stop.
+    pub async fn shutdown_log_retention_worker(&self) {
+        // `notify_one` and not `notify_waiters`: the worker may be
+        // in the middle of a pass when the shutdown arrives, and only
+        // `notify_one` stores the permit for a waiter that is not
+        // registered yet.
+        self.log_retention_shutdown.notify_one();
+        let Some(handle) = self.log_retention_task.lock().take() else {
+            // The task was never spawned (no runtime in scope).
+            return;
+        };
+        match tokio::time::timeout(Self::writer_shutdown_timeout(), handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::warn!("log_retention: the cleanup worker panicked: {e}"),
+            Err(_elapsed) => log::warn!(
+                "log_retention: the cleanup worker did not stop within {:?}",
+                Self::writer_shutdown_timeout()
+            ),
+        }
+    }
+
+    /// The three log directories the cleanup worker sweeps.
+    ///
+    /// The directories live in the YAML configuration, so they are
+    /// read once: only the retentions change at runtime (issue #406).
+    pub fn log_streams(&self) -> crate::log_retention::Streams {
+        crate::log_retention::Streams {
+            access_dir: self.config.log.access_log_dir.clone(),
+            bot_dir: self.config.log.bot.dir.clone(),
+            referer_dir: self.config.log.referer.dir.clone(),
+        }
     }
 
     /// The health of the referer-log JSONL writer task.

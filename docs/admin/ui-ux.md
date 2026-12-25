@@ -266,6 +266,29 @@ tell the operator nothing about which numbers belong together:
 A group carries a **title and a rule above it**. A rule is lighter than
 a filled box, and the title says which numbers belong together.
 
+### The settings page's gateway panel
+
+The gateway panel holds the `system_config` row: the provider, the
+gateway headers, the origin guard and — since issue #406 — the **log
+retention**. The retention is a group of four numbers in the same
+shape as the rate-limit groups, because it is the same thing: numbers
+that belong together, with a title that says so.
+
+```html
+<fieldset class="min-w-0 border-t border-slate-200 dark:border-slate-700 pt-3">
+  <legend class="text-sm font-semibold …">{{ lang.t("settings.log_retention.title") }}</legend>
+  …log_access_retention_days, log_bot_retention_days,
+  log_referer_retention_days, log_cleanup_interval_secs…
+</fieldset>
+```
+
+The card names the three directories it affects, read-only, and ends
+with the warning of §5 — the dashboard owns the row, so its next sync
+overwrites a value changed here. The bounds the form advertises come
+from the parser: the maximum retention is `MAX_RETENTION_DAYS` and the
+cleanup interval is either `0` or at least
+`MIN_CLEANUP_INTERVAL_SECS` seconds.
+
 ## 5. Feedback
 
 Every state the operator can be in has a shape of its own.

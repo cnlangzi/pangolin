@@ -19,10 +19,10 @@ For the corresponding config keys, see
 
 ## Non-goals
 
-- **Long-term retention.** The daily files are the storage, and the gateway
-  does not delete them: a packaged install hands the retention to
-  systemd-tmpfiles (30 days), a development install to logrotate. Shipping
-  the rows somewhere else (Loki / OpenSearch) is a follow-up.
+- **Shipping the rows somewhere else.** The daily files are the storage, and
+  the gateway keeps a bounded window of them — see
+  [the retention](#the-retention-issue-406). Shipping the rows to
+  Loki / OpenSearch is a follow-up.
 - **Request/response bodies.** The entry is a request *line* + a few
   counters. Bodies are deliberately not captured (privacy + size).
 
@@ -179,7 +179,7 @@ carries. One wire format, two sinks.
 | Rotation | At UTC midnight; the finished day's file is flushed and fdatasync'd before it is closed |
 | Mode | Append — a gateway that restarts on the same day continues the file instead of truncating it |
 | Row | One `AccessLogEntry` per line, exactly as the SSE frame |
-| Retention | The gateway never deletes a file. A packaged install hands the retention to systemd-tmpfiles (30 days), a development install to logrotate / `find -mtime +30 -delete` |
+| Retention | The gateway deletes the files itself: `log_access_retention_days` on the `system_config` row says how many days are kept (7 by default, `0` = forever). See [the retention](#the-retention-issue-406) |
 | Enabled | Always on. There is no switch: the access log is the record of the traffic the gateway served |
 
 ### The request path never waits for the disk
@@ -243,6 +243,77 @@ contract the bot and referer panels have. A writer whose `open` or
 is in the gateway's log (`access_log: ensure_open failed`, …). A
 counter for the rows lost that way would be a panel change, not a
 writer change, and it belongs with the history reader.
+
+## The retention (issue #406)
+
+The gateway keeps its own log history bounded. Before issue #406 the
+retention was handed to logrotate / systemd-tmpfiles outside the
+gateway, so the three log directories grew without bound on a busy
+node and the product had no knob for it.
+
+The retention lives on the `system_config` singleton row — the row the
+dashboard already pushes, so one fleet-wide push carries it:
+
+| column | meaning | default |
+| --- | --- | --- |
+| `log_access_retention_days` | how many days of access-log files are kept | 7 |
+| `log_bot_retention_days` | how many days of bot-log files are kept | 30 |
+| `log_referer_retention_days` | how many days of referer-log files are kept | 30 |
+| `log_cleanup_interval_secs` | how often the cleanup worker sweeps, in seconds | 3600 |
+
+A retention of `0` means **keep the files forever** — the same contract
+the retired `log.bot.max_age_days` had. A cleanup interval of `0`
+turns the periodic sweep off: the files are then only cleaned when the
+retention values are written.
+
+The values are bounded before they are written: a retention is `0` …
+`3650` days and the cleanup interval is `0` or `60` … `31536000`
+seconds. A value outside the range is refused, and so is an **empty**
+one — the operator who cleared a box gets an error instead of a save
+that silently keeps the old value. The bounds also keep the values
+inside the `INTEGER` the row stores them in, so a write can never
+produce a row the gateway cannot read back.
+
+The operator edits the four values on the `/settings` page (the "log
+retention" card of the gateway panel) and the dashboard pushes them
+through `PUT /api/v1/system_config`. Both writes republish the row into
+the in-memory configuration, and both wake the worker — so a saved
+retention applies at once instead of after up to one interval.
+
+### The cleanup worker
+
+The worker is a task of the gateway process (`pangolin-ngx`); the tun
+never runs it. It runs a pass at start-up, a pass every
+`log_cleanup_interval_secs` and a pass right after a write of the
+retention values. A pass sweeps the three directories and deletes the
+per-day files that fell out of the window.
+
+The start-up pass is what bounds the directories of a gateway that was
+off for a week: the files that fell out of the window while it was
+down are gone when it comes back, not an hour later.
+
+Two rules decide what a pass deletes:
+
+- **the age comes from the file name**, not from the mtime: the file
+  *is* that UTC day, while the mtime moves whenever a file is appended
+  to or copied;
+- **only `<prefix>-YYYY-MM-DD.jsonl` is a candidate**: every other file
+  and every subdirectory of the log directories is left alone — the
+  knownbots cache (`log.bot.cache_dir`) included, even though it sits
+  inside the bot log's directory.
+
+A file is expired when `today_utc - file_date >= retention_days`, so a
+retention of 7 days keeps today's file and the previous six.
+
+### The pass never touches a request
+
+The worker is its own task and never takes part in a request's
+decision (AGENTS.md invariant #5). A file that cannot be deleted is
+logged and retried on the next pass; the failure stays local and never
+takes the gateway down (invariant #6).
+
+The implementation lives in `crates/pangolin-core/src/log_retention.rs`
+(`expired_files`, `cleanup_pass`, `run`).
 
 ## Reading the files back (issue #403)
 
@@ -586,6 +657,17 @@ misconfigured key must not take the gateway down.
 | An unknown site stays the visible selection | `crates/admin/src/routes/logs/tests.rs::access_pages_keep_an_unknown_site_selected` |
 | The two new pages are admin-only | `tests/src/access_log_e2e.rs::access_admin_pages_require_auth` |
 | The two new pages render the rows of the day | `tests/src/access_log_e2e.rs::access_admin_pages_render_the_rows_of_the_day` |
+| The retention keeps today and the previous six days | `crates/pangolin-core/src/log_retention/tests.rs::a_retention_of_seven_days_keeps_today_and_the_previous_six` |
+| A retention of zero keeps the files forever | `crates/pangolin-core/src/log_retention/tests.rs::a_retention_of_zero_keeps_every_file` |
+| Only the per-day files are candidates | `crates/pangolin-core/src/log_retention/tests.rs::only_the_per_day_files_are_candidates` |
+| The age comes from the file name | `crates/pangolin-core/src/log_retention/tests.rs::the_age_comes_from_the_file_name_and_not_from_the_mtime` |
+| The gateway deletes an expired file after the operator saves a retention | `tests/src/log_retention_e2e.rs::the_gateway_deletes_an_expired_file_after_the_operator_saves_a_retention` |
+| The card shows the stored values | `crates/admin/src/routes/settings/tests.rs::the_settings_page_shows_the_log_retention_values` |
+| A rejected retention leaves the row alone | `crates/admin/src/routes/settings/tests.rs::an_invalid_log_retention_re_renders_the_panel_and_leaves_the_row_alone` |
+| The dashboard pushes the retention | `tests/src/management_api.rs::the_dashboard_push_stores_the_log_retention` |
+| A value that does not fit the row is refused | `crates/pangolin-core/src/db/tests.rs::a_cleanup_interval_that_does_not_fit_the_row_is_refused` |
+| An empty field is refused instead of silently kept | `crates/admin/src/routes/system/tests.rs::an_empty_retention_is_refused` |
+| The migration's defaults are the code's defaults | `crates/pangolin-core/src/db/tests.rs::the_migration_defaults_are_the_ones_the_code_carries` |
 
 ## References
 

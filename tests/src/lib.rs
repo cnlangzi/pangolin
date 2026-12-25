@@ -309,6 +309,11 @@ mod admin_dns_e2e;
 #[cfg(feature = "integration")]
 mod access_log_e2e;
 
+// The log-retention cleanup worker (issue #406): the gateway deletes
+// the per-day JSONL files that fell out of the retention window.
+#[cfg(feature = "integration")]
+mod log_retention_e2e;
+
 #[cfg(feature = "integration")]
 mod referer_log_e2e;
 

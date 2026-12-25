@@ -36,6 +36,7 @@ use crate::render_with_assets_and_csrf;
 use crate::templates::SettingsTemplate;
 use crate::templates::settings::{
     BadbotsSettingsView, DashboardApiView, DashboardStatusTemplate, DashboardStatusView,
+    LogDirsView, LogRetentionView,
 };
 
 /// The tab of the gateway settings.
@@ -177,6 +178,21 @@ async fn render_page(
         client_country_header: cfg.client_country_header.as_deref().unwrap_or(""),
         client_region_header: cfg.client_region_header.as_deref().unwrap_or(""),
         origin_guard_enabled: cfg.origin_guard_enabled,
+        // The log retention (issue #406). The four values live on the
+        // `system_config` row; the three directories come from the
+        // YAML configuration, and the card names them read-only.
+        log_retention: LogRetentionView {
+            access_retention_days: cfg.log_access_retention_days,
+            bot_retention_days: cfg.log_bot_retention_days,
+            referer_retention_days: cfg.log_referer_retention_days,
+            cleanup_interval_secs: cfg.log_cleanup_interval_secs,
+            max_retention_days: super::system::MAX_RETENTION_DAYS,
+            dirs: LogDirsView {
+                access: app.config.log.access_log_dir.display().to_string(),
+                bot: app.config.log.bot.dir.display().to_string(),
+                referer: app.config.log.referer.dir.display().to_string(),
+            },
+        },
         provider_ranges: provider_range_statuses(app, lang).await,
         guard_rejections: total_guard_rejections(app),
         updated_at: cfg.updated_at.to_rfc3339(),

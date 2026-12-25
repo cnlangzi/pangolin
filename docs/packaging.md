@@ -140,7 +140,7 @@ uid                      Pangolin Archive Key <noreply@github.com>
 | `/var/log/pangolin/access/` | 0750 pangolin:pangolin | 访问日志 JSONL |
 | `/var/cache/pangolin/bots/` | 0750 pangolin:pangolin | knownbots 的地址列表缓存 |
 | `/var/cache/pangolin/cache/` | 0750 pangolin:pangolin | 边缘缓存的磁盘层（静态资源缓存，见 [design/cache.md](design/cache.md)） |
-| `/etc/tmpfiles.d/pangolin.conf` | 0644 root:root | 30 天保留期，清理旧 JSONL |
+| `/etc/tmpfiles.d/pangolin.conf` | 0644 root:root | 创建三个日志目录；保留期由网关自己管（`system_config` 行上的保留天数，issue #406） |
 
 隧道客户端将首次连接信任的指纹和 QUIC 失败记录保存在 `/var/lib/pangolin-tun/`。日志写入 stderr，由 systemd 收入日志系统，不单独写日志文件。
 
