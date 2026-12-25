@@ -1,0 +1,23 @@
+{#
+components/_lang_menu.html — the language entries (issue #413).
+
+One plain GET form per available language, posting to `/lang/{code}`.
+The form works without JavaScript: the server falls back to `/` when
+the `next` field is empty, so the language still changes.
+
+The `next` hidden field is filled in by `assets/app.js` with the
+current page, so the operator lands back where they were.
+
+The current language is marked with `aria-current="true"`, so the
+entry that is already active does not read as a choice.
+
+The colour is inherited from the container the fragment is placed in
+(the dark header, the light login page), so the same fragment works in
+both.
+#}
+{% for l in lang.available_langs() %}
+<form method="GET" action="/lang/{{ l.code() }}">
+  <input type="hidden" name="next" value="" data-lang-next>
+  <button type="submit" class="block w-full text-left px-3 py-2.5 text-sm hover:bg-slate-700 hover:text-white {% if l.code() == lang.code() %}text-white font-medium{% else %}text-slate-200{% endif %}"{% if l.code() == lang.code() %} aria-current="true"{% endif %}>{{ l.display_name() }}</button>
+</form>
+{% endfor %}

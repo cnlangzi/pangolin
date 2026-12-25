@@ -3,7 +3,7 @@
 // Single bundle loaded once from base.html with defer and ?v=<hash>.
 // Provides all interactive behaviour for the admin panels:
 //
-//   - mobile nav toggle (#menu-toggle → #mobile-nav)
+//   - navigation drawer (data-nav-toggle → data-nav-panel)
 //   - DNS provider kind radiogroup → toggles [data-kind-panel] visibility
 //   - secret-field show/hide (data-toggle-password=<input id>)
 //   - secret-field mask/replace (data-show-replace, data-show-mask)
@@ -44,13 +44,54 @@
   }
   fillLangSwitcherNext();
 
-  // ── Mobile nav toggle ─────────────────────────────────────────────────
+  // ── The navigation drawer (issue #413) ─────────────────────────────────
+  //
+  // The bar shows the whole navigation row at 1280 pixels and wider;
+  // below that it shows a drawer that the menu button opens. The drawer
+  // is a panel in the flow of the page, so the script only flips its
+  // `hidden` class and keeps the button's `aria-expanded` in sync.
+  //
+  // Escape closes the drawer and returns the focus to the button, and
+  // the drawer closes when the window grows past the breakpoint: the
+  // full row takes over, and a drawer left open would hang below it.
+  function navPanel() {
+    return document.querySelector('[data-nav-panel]');
+  }
+
+  function setNavOpen(open) {
+    var panel = navPanel();
+    var toggle = document.querySelector('[data-nav-toggle]');
+    if (panel) panel.classList.toggle('hidden', !open);
+    if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
   document.addEventListener('click', function (e) {
-    var btn = e.target.closest('#menu-toggle');
+    var target = e.target;
+    var btn = target && target.closest ? target.closest('[data-nav-toggle]') : null;
     if (!btn) return;
-    var nav = document.getElementById('mobile-nav');
-    if (nav) nav.classList.toggle('hidden');
+    var panel = navPanel();
+    if (!panel) return;
+    setNavOpen(panel.classList.contains('hidden'));
   });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape' && e.key !== 'Esc') return;
+    var panel = navPanel();
+    if (!panel || panel.classList.contains('hidden')) return;
+    setNavOpen(false);
+    var toggle = document.querySelector('[data-nav-toggle]');
+    if (toggle && toggle.focus) toggle.focus();
+  });
+
+  // The drawer goes away when the window grows past the breakpoint.
+  if (window.matchMedia) {
+    var wide = window.matchMedia('(min-width: 1280px)');
+    var onWidthChange = function () {
+      if (wide.matches) setNavOpen(false);
+    };
+    if (wide.addEventListener) wide.addEventListener('change', onWidthChange);
+    else if (wide.addListener) wide.addListener(onWidthChange);
+  }
 
   // ── DNS kind radiogroup sync ──────────────────────────────────────────
   function syncKindPanels() {

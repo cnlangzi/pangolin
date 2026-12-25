@@ -78,10 +78,83 @@ Every full page is:
 - The back link, the title and the subtitle live in a block of their
   own above the body, so every page opens the same way.
 - The application bar above the `<main>` is **60 pixels tall** (a
-  36-pixel logo plus `py-3`). Two sticky offsets in this document
-  depend on that number: the form header's `top-[60px]` and the bot
-  filter row's `top-[104px]`. If the bar's height changes, both change
-  with it.
+  36-pixel logo plus `py-3`). Six sticky offsets depend on that
+  number: the form header's `top-[60px]`, the bot filter row's
+  `top-[104px]` and the settings page's three `lg:top-[120px]`
+  panels. If the bar's height changes, all of them change with it.
+
+### The application bar
+
+The bar above the `<main>` is the application bar: the brand on the
+left, the navigation in the middle, the account menu on the right. It
+is the only navigation between the pages, so its shape is a contract.
+
+**Composition.**
+
+| Part | Markup | What it holds |
+| --- | --- | --- |
+| The brand | `<a href="/">` | the logo and the wordmark |
+| The row | `<nav data-nav-desktop class="hidden xl:flex">` | the destinations |
+| The account menu | `<details>` | the language list and the sign-out form |
+| The menu button | `<button data-nav-toggle>` | opens the drawer |
+| The drawer | `<nav id="nav-drawer" data-nav-panel>` | the same destinations, in flow |
+
+The destinations are written **once**, in
+`components/_nav_items.html`, and included by the row and by the
+drawer. The two lists used to be written out twice, and they drifted
+apart: a destination in one of them and not the other is a page the
+operator cannot reach.
+
+**Breakpoints.** The row is shown at **1280 pixels** (`xl`) and
+wider; below that the bar shows the menu button and the drawer. The
+1024–1279 pixel band uses the drawer as well: the row would need
+about 1013 of the 1024 pixels it has, and a label that is one
+character longer breaks the row.
+
+**The 60-pixel contract.** The bar is 60 pixels tall: a 36-pixel logo
+plus `py-3`. The row's entries carry `xl:py-0 xl:h-9` — 36 pixels,
+the logo's height — so the bar does not grow and the sticky offsets
+keep their values.
+
+**The width budget.** The nine entries plus the Logs group need about
+869 pixels at `text-sm`, the brand about 114 and the account button
+about 40 — roughly 1055 of the 1248 pixels the `max-w-7xl` container
+offers at 1280 pixels, so about 15 percent of headroom. The durable
+guard is the **cap of ten top-level entries**: a new destination is a
+decision, not a row that quietly grows past the bar's width.
+
+**The active treatment.** The current page is white over a 2-pixel
+`border-accent-500` underline and carries `aria-current="page"` —
+the same treatment the page subnavs use, so the bar and the subnav
+read as one system. The other entries are `text-slate-300` and light
+up on hover.
+
+**The disclosure.** The four log pages — access, bot, referral and
+tunnel — are one family, and they hang under one `<details>` group
+instead of taking four slots in the row. The group opens without
+JavaScript, and its four children are named by the title keys their
+own pages use (`logs.title`, `bots.title`, `referers.title`,
+`logs_tun.title`), so the navigation and the page heading say the
+same thing in one place.
+
+**The drawer.** Below 1280 pixels the drawer carries the same
+destinations in flow below the bar. Its rows are `py-3 text-sm` — 44
+pixels, a touch target — and it scrolls (`max-h-… overflow-y-auto`)
+when it does not fit. Without JavaScript it is shown unconditionally
+(the `<noscript>` rules in `layouts/base.html`): a phone without a
+script would otherwise have no navigation at all.
+
+**The ARIA contract.**
+
+| Element | Attribute | Value |
+| --- | --- | --- |
+| The row | `aria-label` | `nav.label_main` — "Main navigation" |
+| The drawer | `aria-label` | `nav.label_menu` — "Navigation menu" |
+| The menu button | `aria-label` | `nav.menu` — "Menu" |
+| The menu button | `aria-expanded` | `false` while the drawer is closed |
+| The menu button | `aria-controls` | the drawer's `id` |
+| The current entry | `aria-current` | `page` |
+| The account button | `aria-label` | `nav.account` — the same string as its visible label |
 
 ## 3. The page types
 
@@ -336,6 +409,8 @@ GET, so the panels share one page but each one is a fresh render.
 | --- | --- |
 | A tab link | the panel swaps, the URL changes, **the page does not reload** — what the operator typed stays |
 | A subnav link | the page reloads with the other panel open |
+| The Logs disclosure | the group's four log pages open under the trigger; the page does not reload |
+| The menu button | the drawer opens below the bar; `Escape` closes it, and so does widening the window past 1280 pixels |
 | The save key in the form header | the form of the **open** panel is submitted |
 | A bulk button in the bot list | the rows the filter shows are ticked or unticked |
 | A delete button | an HTMX `DELETE`; the row disappears without a reload |
@@ -649,6 +724,12 @@ Before a change to the admin UI lands:
 - [ ] The page follows the skeleton in §2: the `<main>` is
       `max-w-7xl`, the back link / title / subtitle block is above the
       body.
+- [ ] The application bar keeps its contract: the row's `py-3` and
+      the 36-pixel logo are unchanged, so the sticky offsets keep their
+      values.
+- [ ] A destination is added to `components/_nav_items.html` — once,
+      not to the row and the drawer separately — and the row keeps at
+      most ten top-level entries.
 - [ ] A form page carries the form header (§4), the submit button is
       in `data-form-header-actions`, and the header is inside the
       `<form>`.
