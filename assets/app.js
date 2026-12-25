@@ -54,13 +54,22 @@
   // Escape closes the drawer and returns the focus to the button, and
   // the drawer closes when the window grows past the breakpoint: the
   // full row takes over, and a drawer left open would hang below it.
+  //
+  // The button that opened the drawer is remembered: it is the one
+  // whose `aria-expanded` is kept in sync and the one the focus goes
+  // back to — a page that carries a second toggle would otherwise
+  // report a stale state on the button that was not pressed.
+  var navToggleButton = null;
+
   function navPanel() {
     return document.querySelector('[data-nav-panel]');
   }
 
-  function setNavOpen(open) {
-    var panel = navPanel();
-    var toggle = document.querySelector('[data-nav-toggle]');
+  function navToggle() {
+    return document.querySelector('[data-nav-toggle]');
+  }
+
+  function setNavOpen(panel, toggle, open) {
     if (panel) panel.classList.toggle('hidden', !open);
     if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
@@ -71,23 +80,38 @@
     if (!btn) return;
     var panel = navPanel();
     if (!panel) return;
-    setNavOpen(panel.classList.contains('hidden'));
+    navToggleButton = btn;
+    setNavOpen(panel, btn, panel.classList.contains('hidden'));
   });
 
   document.addEventListener('keydown', function (e) {
     if (e.key !== 'Escape' && e.key !== 'Esc') return;
+    // A modal dialog owns the Escape key: the browser closes it, and
+    // the focus has to stay inside it — the menu button is behind the
+    // dialog, so moving the focus there would leave the top layer.
+    if (document.querySelector('dialog[open]')) return;
     var panel = navPanel();
     if (!panel || panel.classList.contains('hidden')) return;
-    setNavOpen(false);
-    var toggle = document.querySelector('[data-nav-toggle]');
+    var toggle = navToggleButton || navToggle();
+    setNavOpen(panel, toggle, false);
     if (toggle && toggle.focus) toggle.focus();
+    navToggleButton = null;
   });
 
   // The drawer goes away when the window grows past the breakpoint.
+  //
+  // The breakpoint is Tailwind's `xl` — the one the layout's `xl:flex`
+  // and `xl:hidden` classes use (crates/admin/templates/layouts/base.html).
+  // Change `theme.screens.xl` in tailwind.config.js and this number
+  // together.
   if (window.matchMedia) {
     var wide = window.matchMedia('(min-width: 1280px)');
     var onWidthChange = function () {
-      if (wide.matches) setNavOpen(false);
+      if (!wide.matches) return;
+      var panel = navPanel();
+      if (!panel) return;
+      setNavOpen(panel, navToggleButton || navToggle(), false);
+      navToggleButton = null;
     };
     if (wide.addEventListener) wide.addEventListener('change', onWidthChange);
     else if (wide.addListener) wide.addListener(onWidthChange);
