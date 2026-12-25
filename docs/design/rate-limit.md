@@ -698,10 +698,11 @@ restarts; the configuration lives in SQLite and survives restarts.
 - The **dashboard** (`GET /`) carries a live "Blocked clients" card:
   the client addresses the limiter rejected, with the number of 403s
   (a blacklist rule matched) and 429s (over a limit), the site that
-  rejected them last and how long ago. The card refreshes through
-  htmx (`GET /api/ratelimit/blocked`) every two seconds, so the
-  operator sees an attack as it happens. The counters are per address
-  across all sites and are cleared when the process restarts.
+  rejected them last and how long ago. The card sits above Recent
+  ACME activity, so an attack is the first live panel. It refreshes
+  through htmx (`GET /api/ratelimit/blocked`) every two seconds, so
+  the operator sees an attack as it happens. The counters are per
+  address across all sites and are cleared when the process restarts.
 
 ## The bot log is always on
 

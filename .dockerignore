@@ -11,7 +11,7 @@
 #   crates/                     all workspace crates (+ crates/admin/templates,
 #                               which tailwind.config.js scans)
 #   tests/                      workspace member "tests"
-#   assets/                     tailwindcss.css + app.js (rust-embed snapshot)
+#   assets/                     tailwindcss.css + app.js + logo + favicon
 #   tailwind.config.js          tailwind CLI config (content globs)
 #   build/cargo-mirror.toml     shared crates.io mirror block
 #   build/docker/               cargo-config.toml (Docker-only settings)

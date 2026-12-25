@@ -5,32 +5,32 @@
 {% endif %}
 
 <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 md:gap-4 mb-6">
-  <div class="card p-4">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4">
     <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">RPS</div>
     <div class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">{{ snap.rps_display() }}</div>
     <div class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("traffic.last_second") }}</div>
   </div>
-  <div class="card p-4">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4">
     <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("traffic.requests") }}</div>
     <div class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">{{ snap.requests_total }}</div>
     <div class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("traffic.since_start") }} {{ snap.uptime_display() }}</div>
   </div>
-  <div class="card p-4">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4">
     <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("traffic.body_out") }}</div>
     <div class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">{{ snap.bytes_out_display() }}</div>
     <div class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("traffic.body_in") }} {{ snap.bytes_in_display() }}</div>
   </div>
-  <div class="card p-4">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4">
     <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("traffic.error_rate") }}</div>
     <div class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">{{ snap.error_pct_display() }}</div>
     <div class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("traffic.error_15s") }} {{ snap.error_15s_pct_display() }}</div>
   </div>
-  <div class="card p-4">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4">
     <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">p95</div>
     <div class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">{{ snap.p95_display() }}</div>
     <div class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("traffic.p50") }} {{ snap.p50_display() }} {{ lang.t("traffic.p99") }} {{ snap.p99_display() }}</div>
   </div>
-  <div class="card p-4">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4">
     <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("traffic.in_flight") }}</div>
     <div class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">{{ snap.active_requests }}</div>
     <div class="text-xs text-slate-500 dark:text-slate-400 mt-1">{{ lang.t("traffic.in_flight_hint") }}</div>
@@ -38,7 +38,7 @@
 </div>
 
 <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
-  <div class="card p-4">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4">
     <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200 mb-3">{{ lang.t("traffic.network") }}</h2>
     <div class="grid grid-cols-4 gap-3 text-sm">
       <div>
@@ -69,7 +69,7 @@
       TLS {{ snap.tls_req }} · {{ lang.t("traffic.conn_stream") }} {{ snap.stream_req }} · {{ lang.t("traffic.conn_websocket") }} {{ snap.ws_req }} · {{ lang.t("traffic.unknown_host") }} {{ snap.unknown_req }}
     </div>
   </div>
-  <div class="card p-4">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4">
     <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200 mb-3">{{ lang.t("traffic.request_status") }}</h2>
     <div class="grid grid-cols-5 gap-2 text-sm">
       <div>
@@ -99,7 +99,7 @@
   </div>
 </div>
 
-<div class="card p-4">
+<div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4">
   <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200 mb-3">{{ lang.t("traffic.requests_per_minute") }}</h2>
   <div class="flex items-end gap-px h-16">
     {% for h in spark_bars %}

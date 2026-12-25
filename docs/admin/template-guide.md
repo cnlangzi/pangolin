@@ -8,8 +8,9 @@ copying them keeps the UI consistent.
 
 Templates live under `crates/admin/templates/` and use [askama 0.16](https://docs.rs/askama/0.16):
 
-- `layouts/base.html` — outer chrome (nav, footer, htmx script). All
-  full pages extend this.
+- `layouts/base.html` — outer chrome (sidebar, the mobile top bar, htmx script).
+  All full pages extend this. The destinations live once in
+  `components/_nav_items.html`.
 - `pages/<resource>/...html` — top-level pages (list, new, edit).
 - `views/<resource>/_table.html` — partial included by the list page
   (desktop `<table>` + mobile `<div>` cards).

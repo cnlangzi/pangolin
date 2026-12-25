@@ -131,6 +131,9 @@ const IDENTICAL_OK: &[(&str, &str)] = &[
     // connection with it, and the protocol is spelled the same way in
     // every language.
     ("traffic.conn_websocket", "the protocol's own name"),
+    // The brand lockup beside Pangolin. The operator asked for the
+    // English line "by KynoCDN" in every language.
+    ("nav.brand_by", "the brand lockup"),
 ];
 
 /// The literal strings that may appear in a template in English.
@@ -152,6 +155,8 @@ const IDENTICAL_OK: &[(&str, &str)] = &[
 const ALLOWED_ENGLISH_TEXT: &[&str] = &[
     // The brand and the interface's own name.
     "Pangolin",
+    // The organisation mark beside the product name.
+    "KynoCDN",
     // The example user name on the login form.
     "admin",
     // The separator the page titles use.

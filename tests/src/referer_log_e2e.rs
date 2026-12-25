@@ -547,7 +547,7 @@ async fn referer_admin_pages_render_for_an_authenticated_admin() {
             "{path} is missing the page title: {body}"
         );
         assert!(
-            body.contains(">Referral logs</a>"),
+            body.contains(">Referral logs</span>"),
             "{path} is missing the nav entry: {body}"
         );
     }

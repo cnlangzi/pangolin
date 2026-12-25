@@ -13,12 +13,11 @@
 
 {# ── The form header ──────────────────────────────────────────────────────── #}
 <div data-form-header
-  class="min-h-11 mb-6 flex items-center justify-between gap-4 px-3
-         rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800">
+  class="mb-4 flex flex-wrap items-center justify-between gap-4">
   <div data-form-header-nav class="min-w-0 flex-1"></div>
-  <div data-form-header-actions class="flex items-center gap-2 shrink-0">
+  <div data-form-header-actions class="flex flex-wrap items-center justify-end gap-2">
+    <a href="/tun" class="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition-colors">{{ lang.t("common.cancel") }}</a>
     <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition">{% if action == "update" %}{{ lang.t("common.update") }}{% else %}{{ lang.t("common.create") }}{% endif %}</button>
-    <a href="/tun" class="inline-flex items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition-colors">{{ lang.t("common.cancel") }}</a>
   </div>
 </div>
 

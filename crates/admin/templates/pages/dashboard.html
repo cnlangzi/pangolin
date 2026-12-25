@@ -4,7 +4,7 @@
 {% block title %}{{ lang.t("dashboard.page_title") }} — Pangolin{% endblock %}
 
 {% block content %}
-<main class="px-4 py-6 md:px-6 lg:px-8 max-w-7xl mx-auto">
+<main class="min-w-0 w-full px-4 py-6 md:px-6 lg:px-8">
   {# Page header — the title, the subtitle and the quick links. #}
   <div class="mb-6 flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
     <div>
@@ -12,32 +12,29 @@
       <p class="mt-1 text-sm md:text-base text-slate-600 dark:text-slate-300">{{ lang.t("dashboard.subtitle") }}</p>
     </div>
 
-    <div class="lg:w-1/2 lg:max-w-xl">
+    <div class="lg:max-w-xl">
       <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("dashboard.quick_actions") }}</h2>
-      <div class="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2">
-        <a href="/sites" class="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-          <svg class="w-4 h-4 text-accent-500" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+      <div class="mt-2 flex flex-wrap gap-2">
+        <a href="/sites" class="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:border-accent-500 transition-colors">
+          <svg class="w-4 h-4 text-accent-500" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24" aria-hidden="true">
             <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6A2.25 2.25 0 016 3.75h2.25A2.25 2.25 0 0110.5 6v2.25a2.25 2.25 0 01-2.25 2.25H6a2.25 2.25 0 01-2.25-2.25V6z"/>
           </svg>
           <span>{{ lang.t("dashboard.sites") }}</span>
         </a>
-
-        <a href="/domains" class="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-          <svg class="w-4 h-4 text-accent-500" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+        <a href="/domains" class="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:border-accent-500 transition-colors">
+          <svg class="w-4 h-4 text-accent-500" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24" aria-hidden="true">
             <path stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9"/>
           </svg>
           <span>{{ lang.t("dashboard.domains") }}</span>
         </a>
-
-        <a href="/tun" class="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-          <svg class="w-4 h-4 text-accent-500" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+        <a href="/tun" class="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:border-accent-500 transition-colors">
+          <svg class="w-4 h-4 text-accent-500" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24" aria-hidden="true">
             <path stroke-linecap="round" stroke-linejoin="round" d="M8.288 15.038a5.25 5.25 0 017.424 0M5.106 11.856c3.807-3.808 9.98-3.808 13.788 0M1.924 8.674c5.565-5.565 14.587-5.565 20.152 0"/>
           </svg>
           <span>{{ lang.t("dashboard.tunnels") }}</span>
         </a>
-
-        <a href="/certs" class="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-          <svg class="w-4 h-4 text-accent-500" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+        <a href="/certs" class="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-200 hover:border-accent-500 transition-colors">
+          <svg class="w-4 h-4 text-accent-500" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24" aria-hidden="true">
             <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.763c-1.615 1.115-3.174 1.872-4.68 2.238z"/>
           </svg>
           <span>{{ lang.t("dashboard.certs") }}</span>
@@ -46,41 +43,71 @@
     </div>
   </div>
 
-  {# Stats Grid — five cards of the same height. #}
+  {# Stats Grid — five KPI cards of the same height. #}
   <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 md:gap-4 mb-6">
-    <!-- Sites -->
-    <div class="card p-4 md:p-5 h-full">
-      <div class="text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">{{ site_count }}</div>
-      <div class="text-xs md:text-sm text-slate-600 dark:text-slate-400 mt-1 md:mt-2">{{ lang.t("dashboard.sites") }}</div>
-    </div>
+    <a href="/sites" class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4 md:p-5 h-full hover:border-accent-500 transition-colors">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("dashboard.sites") }}</div>
+          <div class="mt-1 text-2xl md:text-3xl font-bold tabular-nums text-slate-900 dark:text-white">{{ site_count }}</div>
+        </div>
+        <span class="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-accent-50 dark:bg-accent-500/10 text-accent-600 dark:text-accent-400">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6A2.25 2.25 0 016 3.75h2.25A2.25 2.25 0 0110.5 6v2.25a2.25 2.25 0 01-2.25 2.25H6A2.25 2.25 0 013.75 8.25V6z"/></svg>
+        </span>
+      </div>
+    </a>
 
-    <!-- Domains -->
-    <div class="card p-4 md:p-5 h-full">
-      <div class="text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">{{ domain_count }}</div>
-      <div class="text-xs md:text-sm text-slate-600 dark:text-slate-400 mt-1 md:mt-2">{{ lang.t("dashboard.domains") }}</div>
-    </div>
+    <a href="/domains" class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4 md:p-5 h-full hover:border-accent-500 transition-colors">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("dashboard.domains") }}</div>
+          <div class="mt-1 text-2xl md:text-3xl font-bold tabular-nums text-slate-900 dark:text-white">{{ domain_count }}</div>
+        </div>
+        <span class="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-accent-50 dark:bg-accent-500/10 text-accent-600 dark:text-accent-400">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 21a9 9 0 100-18 9 9 0 000 18z"/></svg>
+        </span>
+      </div>
+    </a>
 
-    <!-- Online Tunnels -->
-    <div class="card p-4 md:p-5 h-full border-accent-500 dark:border-accent-600">
-      <div class="text-2xl md:text-3xl font-bold text-accent-600 dark:text-accent-400">{{ online_tun_count }}</div>
-      <div class="text-xs md:text-sm text-slate-600 dark:text-slate-400 mt-1 md:mt-2">{{ lang.t("dashboard.online") }}</div>
-    </div>
+    <a href="/tun" class="rounded-xl border border-accent-500/40 dark:border-accent-600 bg-white dark:bg-slate-800 shadow-sm p-4 md:p-5 h-full hover:border-accent-500 transition-colors">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("dashboard.online") }}</div>
+          <div class="mt-1 text-2xl md:text-3xl font-bold tabular-nums text-accent-600 dark:text-accent-400">{{ online_tun_count }}</div>
+        </div>
+        <span class="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-accent-50 dark:bg-accent-500/10 text-accent-600 dark:text-accent-400">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M8.288 15.038a5.25 5.25 0 017.424 0M5.106 11.856c3.807-3.808 9.98-3.808 13.788 0"/></svg>
+        </span>
+      </div>
+    </a>
 
-    <!-- Total Tunnels -->
-    <div class="card p-4 md:p-5 h-full">
-      <div class="text-2xl md:text-3xl font-bold text-slate-700 dark:text-slate-300">{{ total_tun_count }}</div>
-      <div class="text-xs md:text-sm text-slate-600 dark:text-slate-400 mt-1 md:mt-2">{{ lang.t("dashboard.tunnels") }}</div>
-    </div>
+    <a href="/tun" class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4 md:p-5 h-full hover:border-accent-500 transition-colors">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("dashboard.tunnels") }}</div>
+          <div class="mt-1 text-2xl md:text-3xl font-bold tabular-nums text-slate-700 dark:text-slate-300">{{ total_tun_count }}</div>
+        </div>
+        <span class="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5"/></svg>
+        </span>
+      </div>
+    </a>
 
-    <!-- Certs -->
     {# Card pulls double duty when there is in-flight or failed ACME work: #}
     {# the headline number is the same, but two inline badges link the    #}
     {# operator directly to the status-filtered /certs view. Keeps the   #}
     {# card compact when nothing is wrong (issue #45).                   #}
-    <div class="card p-4 md:p-5 h-full {% if cert_failed_count > 0 %}border-red-300 dark:border-red-700{% else if cert_in_flight_count > 0 %}border-yellow-300 dark:border-yellow-700{% endif %}">
+    <div class="rounded-xl border bg-white dark:bg-slate-800 shadow-sm p-4 md:p-5 h-full {% if cert_failed_count > 0 %}border-red-300 dark:border-red-700{% else if cert_in_flight_count > 0 %}border-amber-300 dark:border-amber-700{% else %}border-slate-200 dark:border-slate-700{% endif %}">
       <a href="/certs" class="block">
-        <div class="text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">{{ cert_count }}</div>
-        <div class="text-xs md:text-sm text-slate-600 dark:text-slate-400 mt-1 md:mt-2">{{ lang.t("dashboard.certs") }}</div>
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("dashboard.certs") }}</div>
+            <div class="mt-1 text-2xl md:text-3xl font-bold tabular-nums text-slate-900 dark:text-white">{{ cert_count }}</div>
+          </div>
+          <span class="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-accent-50 dark:bg-accent-500/10 text-accent-600 dark:text-accent-400">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.763c-1.615 1.115-3.174 1.872-4.68 2.238z"/></svg>
+          </span>
+        </div>
       </a>
       {% if cert_failed_count > 0 || cert_in_flight_count > 0 %}
       <div class="mt-2 flex flex-wrap items-center gap-1.5">
@@ -95,8 +122,8 @@
         {% if cert_in_flight_count > 0 %}
         <a id="cert-inflight-badge" href="/certs?status=pending,issuing"
            data-status="in_flight"
-           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-yellow-100 dark:bg-yellow-900/30 text-yellow-700 dark:text-yellow-300 hover:bg-yellow-200 dark:hover:bg-yellow-900/50 transition-colors">
-          <span class="w-1.5 h-1.5 rounded-full bg-yellow-400 animate-pulse"></span>
+           class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 hover:bg-amber-200 dark:hover:bg-amber-900/50 transition-colors">
+          <span class="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse"></span>
           <span class="tabular-nums">{{ cert_in_flight_count }}</span> {{ lang.t("dashboard.in_flight_label") }}
         </a>
         {% endif %}
@@ -105,18 +132,12 @@
     </div>
   </div>
 
-  {# The main area — the live counters on the left, the activity feed on
-     the right. With no activity yet there is no right column, so the
-     left one takes the whole width rather than leaving a blank
-     third.
-
-     The two spans are whole class names on purpose: Tailwind scans
-     the templates as text, so a class that is cut in half by a
-     template expression (`lg:col-span-{% if … %}12{% endif %}`)
-     never reaches the stylesheet. #}
-  <div class="grid gap-6 lg:grid-cols-12 items-start">
-    <div class="{% if activity.is_empty() %}lg:col-span-12{% else %}lg:col-span-8{% endif %} space-y-6">
-      <a href="/traffic" class="card p-4 md:p-5 flex flex-wrap items-center gap-6 hover:border-accent-500 transition-colors">
+  {# The live counters, the blocked-clients list, then the activity
+     feed. Both lists are full-width rows: a side column squeezed the
+     ACME lines. #}
+  <div class="space-y-6">
+    <div class="min-w-0 space-y-6">
+      <a href="/traffic" class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4 md:p-5 flex flex-wrap items-center gap-6 hover:border-accent-500 transition-colors">
         <div>
           <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">RPS</div>
           <div class="text-2xl font-bold tabular-nums text-slate-900 dark:text-white">{{ traffic_rps }}</div>
@@ -141,34 +162,44 @@
            hx-swap="innerHTML">
         {% include "views/dashboard/_cache.html" %}
       </div>
+
+      {# Live "blocked clients" list (issue #117) — the client IPs the rate
+         limiter rejected. It sits above the activity feed so an attack is
+         the first live panel. Refreshed through htmx every 2 s. #}
+      <div id="dashboard-blocked"
+           hx-get="/api/ratelimit/blocked"
+           hx-trigger="every 2s"
+           hx-swap="innerHTML">
+        {% include "views/dashboard/_blocked.html" %}
+      </div>
     </div>
 
-    <div class="lg:col-span-4">
+    <div class="min-w-0">
       {# Recent activity panel (issue #45 follow-up). Drained from the      #}
       {# in-memory EventBuffer so operators can see the ACME flow happen   #}
       {# live without tailing stdout: `ACME[foo.com] plan → transition →   #}
       {# acme-call → issued`. Empty state stays hidden so a brand-new      #}
       {# install doesn't get a confusing dead panel.                       #}
       {% if !activity.is_empty() %}
-      <div id="dashboard-activity">
-        <div class="flex items-center justify-between mb-4">
+      <div id="dashboard-activity" class="min-w-0">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
           <h2 class="text-lg font-semibold text-slate-900 dark:text-white">{{ lang.t("dashboard.recent_activity") }}</h2>
           <span class="text-xs text-slate-500 dark:text-slate-400">{{ lang.tf("dashboard.activity_count", [("n", activity.len())]) }}</span>
         </div>
-        <div class="card overflow-hidden">
+        <div class="min-w-0 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden">
           <ul class="divide-y divide-slate-100 dark:divide-slate-700">
             {% for row in activity %}
             <li data-kind="{{ row.kind }}" data-error="{{ row.is_error }}"
-                class="flex items-start gap-3 px-4 py-2.5 {% if row.is_error %}bg-red-50/40 dark:bg-red-900/10{% endif %}">
+                class="flex min-w-0 items-start gap-3 px-4 py-2.5 {% if row.is_error %}bg-red-50/40 dark:bg-red-900/10{% endif %}">
               <span class="shrink-0 mt-0.5 text-xs font-medium px-2 py-0.5 rounded-full
-                {% if row.kind == "ACME" %}{% if row.is_error %}bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300{% else %}bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300{% endif %}
+                {% if row.kind == "ACME" %}{% if row.is_error %}bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300{% else %}bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-300{% endif %}
                 {% else if row.kind == "Tun" %}bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300
-                {% else if row.kind == "Site" %}bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300
-                {% else if row.kind == "Domain" %}bg-indigo-100 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300
+                {% else if row.kind == "Site" %}bg-accent-100 text-accent-800 dark:bg-accent-500/20 dark:text-accent-300
+                {% else if row.kind == "Domain" %}bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-300
                 {% else %}bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-300{% endif %}">
                 {{ row.kind }}
               </span>
-              <span class="flex-1 text-sm text-slate-700 dark:text-slate-200 break-words font-mono">{{ row.message }}</span>
+              <span class="min-w-0 flex-1 text-sm text-slate-700 dark:text-slate-200 break-words font-mono">{{ row.message }}</span>
               <span class="shrink-0 text-xs text-slate-400 dark:text-slate-500 tabular-nums">{{ row.when }}</span>
             </li>
             {% endfor %}
@@ -177,15 +208,6 @@
       </div>
       {% endif %}
     </div>
-  </div>
-
-  {# Live "blocked clients" list (issue #117) — the client IPs the rate
-     limiter rejected. Refreshed through htmx every 2 s. #}
-  <div id="dashboard-blocked" class="mt-6"
-       hx-get="/api/ratelimit/blocked"
-       hx-trigger="every 2s"
-       hx-swap="innerHTML">
-    {% include "views/dashboard/_blocked.html" %}
   </div>
 </main>
 {% endblock %}

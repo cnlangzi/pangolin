@@ -80,6 +80,139 @@ async fn login_bad_password() {
     );
 }
 
+// ── §3b — The dashboard shell ───────────────────────────────────────────────
+
+/// The authenticated Overview renders the sidebar shell: one
+/// destination list, the overlay hooks, and the 60-pixel mobile top
+/// bar the sticky form headers depend on below 1024 pixels.
+#[tokio::test]
+async fn the_overview_renders_the_sidebar_shell() {
+    let ngx = start_ngx().await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.unwrap();
+
+    let body = client.get("/").await.unwrap().text().await.unwrap();
+    let doc = Html::parse_document(&body);
+
+    let sidebar = doc
+        .select(&Selector::parse("[data-nav-panel]").expect("the selector parses"))
+        .next()
+        .expect("the overview must carry the sidebar");
+    assert_eq!(
+        sidebar.value().attr("id"),
+        Some("nav-drawer"),
+        "the sidebar is the drawer the menu button names"
+    );
+
+    for href in ["/", "/sites", "/domains", "/tun", "/certs", "/settings"] {
+        let selector = Selector::parse(&format!("[data-nav-panel] a[href=\"{href}\"]"))
+            .expect("the selector parses");
+        assert!(
+            doc.select(&selector).next().is_some(),
+            "the sidebar must reach {href}"
+        );
+    }
+
+    assert!(
+        doc.select(&Selector::parse("[data-nav-toggle]").expect("the selector parses"))
+            .next()
+            .is_some(),
+        "the top bar must carry the menu button"
+    );
+    assert!(
+        doc.select(&Selector::parse("[data-nav-backdrop]").expect("the selector parses"))
+            .next()
+            .is_some(),
+        "the overlay drawer must carry a backdrop"
+    );
+
+    let header = doc
+        .select(&Selector::parse("header").expect("the selector parses"))
+        .next()
+        .expect("the overview must carry the top bar");
+    let classes: Vec<&str> = header
+        .value()
+        .attr("class")
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    assert!(
+        classes.contains(&"h-[60px]"),
+        "the top bar must stay 60 pixels tall: {classes:?}"
+    );
+    assert!(
+        body.contains("by KynoCDN") && body.contains("/assets/logo.png"),
+        "the overview must carry the brand lockup"
+    );
+    let mark = doc
+        .select(&Selector::parse("[data-nav-panel] img[src=\"/assets/logo.png\"]").expect("the selector parses"))
+        .next()
+        .expect("the sidebar must carry the brand mark");
+    assert_eq!(
+        mark.value().attr("width"),
+        Some("24"),
+        "the sidebar mark must be 24 pixels wide"
+    );
+    assert_eq!(
+        mark.value().attr("height"),
+        Some("24"),
+        "the sidebar mark must be 24 pixels tall"
+    );
+    assert!(
+        doc.select(&Selector::parse("[data-nav-collapse]").expect("the selector parses"))
+            .next()
+            .is_some(),
+        "the sidebar must carry the collapse control"
+    );
+    let rail_classes: Vec<&str> = sidebar
+        .value()
+        .attr("class")
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    assert!(
+        rail_classes.contains(&"lg:w-16"),
+        "the desktop sidebar must open as an icon rail: {rail_classes:?}"
+    );
+    assert!(
+        rail_classes.contains(&"h-screen") && rail_classes.contains(&"lg:sticky"),
+        "the desktop sidebar must stay pinned to the viewport: {rail_classes:?}"
+    );
+    let collapse = doc
+        .select(&Selector::parse("[data-nav-collapse]").expect("the selector parses"))
+        .next()
+        .expect("the sidebar must carry the collapse control");
+    let collapse_classes: Vec<&str> = collapse
+        .value()
+        .attr("class")
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    assert!(
+        collapse_classes.contains(&"top-1/2") && collapse_classes.contains(&"left-16"),
+        "the collapse control must sit on the divider: {collapse_classes:?}"
+    );
+}
+
+/// The admin listener serves the KynoCDN favicon without a session.
+#[tokio::test]
+async fn the_admin_favicon_is_public() {
+    let ngx = start_ngx().await;
+    let client = new_client_no_redirect();
+    let resp = client
+        .get(&ngx.admin_url("/favicon.ico"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/x-icon")
+    );
+}
+
 // ── §4 — Correct login sets session cookies ──────────────────────────────────
 
 #[tokio::test]
@@ -4104,16 +4237,16 @@ fn assert_wide_main(body: &str) {
     let class = element.value().attr("class").unwrap_or_default();
     let classes: Vec<&str> = class.split_whitespace().collect();
     assert!(
-        classes.contains(&"max-w-7xl"),
-        "the <main> must be the wide one: {class}"
+        classes.contains(&"w-full") && classes.contains(&"min-w-0"),
+        "the <main> must fill the content column: {class}"
     );
     assert!(
-        !classes.contains(&"max-w-2xl"),
-        "the <main> must not be the narrow one any more: {class}"
+        !classes.contains(&"max-w-7xl") && !classes.contains(&"max-w-2xl"),
+        "the <main> must not be capped: {class}"
     );
 }
 
-/// The site form is a **wide** page — the same `max-w-7xl` the other
+/// The site form fills the content column — the same `<main>` the other
 /// admin pages use.
 ///
 /// The form carries more fields than any other page of the UI (the
@@ -6732,11 +6865,11 @@ async fn every_form_page_carries_the_form_header() {
     }
 }
 
-/// The site form's header sticks below the application bar.
+/// The site form's header sticks below the top bar.
 ///
-/// The application bar is 60 pixels tall (a 36-pixel logo plus `py-3`),
-/// so the header's top edge is at 60 and its bottom edge at 104 — the
-/// offset the bot filter row sticks to.
+/// The top bar is 60 pixels tall (`h-[60px]`), so the header sticks
+/// at 60. The buttons sit above the tabs, and the bot filter row
+/// sticks below the stacked header.
 #[tokio::test]
 async fn the_site_form_header_sticks_below_the_application_bar() {
     let ngx = start_ngx().await;
@@ -6758,11 +6891,17 @@ async fn the_site_form_header_sticks_below_the_application_bar() {
             .collect();
         assert!(
             classes.contains(&"sticky") && classes.contains(&"top-[60px]"),
-            "the form header of {path} must stick below the application bar: {classes:?}"
+            "the form header of {path} must stick below the top bar: {classes:?}"
         );
+        let actions_at = body
+            .find("data-form-header-actions")
+            .unwrap_or_else(|| panic!("{path} must carry the form header actions"));
+        let nav_at = body
+            .find("data-form-header-nav")
+            .unwrap_or_else(|| panic!("{path} must carry the form header navigation"));
         assert!(
-            classes.contains(&"min-h-11"),
-            "the form header of {path} must have a minimum height of 44 pixels: {classes:?}"
+            actions_at < nav_at,
+            "the form header of {path} must put the buttons above the tabs: {body}"
         );
         assert!(
             classes.iter().any(|c| c.starts_with("bg-")),
@@ -7448,8 +7587,8 @@ async fn the_bot_list_spans_the_page_and_its_filter_row_sticks() {
         .expect("the site form must carry the bot list");
 
     // The two classes are looked for in the bot list, not in the whole
-    // page: the application bar's drawer is a scroll container of its
-    // own (the nav row is taller than a small screen), and that has
+    // page: the sidebar is a scroll container of its own (the
+    // destination list is taller than a small screen), and that has
     // nothing to do with the table. The bot list is the element the
     // box used to wrap, so a box inside it is still a regression.
     let list_html = list.html();
@@ -7469,7 +7608,7 @@ async fn the_bot_list_spans_the_page_and_its_filter_row_sticks() {
     );
 
     // The filter row sticks right below the form header: 60 pixels for
-    // the application bar plus 44 pixels for the header.
+    // the top bar plus 91 pixels for the stacked header.
     let row = doc
         .select(&Selector::parse("[data-bot-list] div").unwrap())
         .find(|el| {
@@ -7479,7 +7618,7 @@ async fn the_bot_list_spans_the_page_and_its_filter_row_sticks() {
                 .unwrap_or_default()
                 .split_whitespace()
                 .collect();
-            classes.contains(&"sticky") && classes.contains(&"top-[104px]")
+            classes.contains(&"sticky") && classes.contains(&"top-[151px]")
         })
         .expect("the bot filter row must stick below the form header");
     assert!(

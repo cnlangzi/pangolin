@@ -1,55 +1,125 @@
 {#
-components/_nav_items.html — the application bar's destinations (issue #413).
+components/_nav_items.html — the sidebar's destinations.
 
-One list of the destinations, written once and included twice: by the
-desktop row and by the drawer. The bar used to carry two hand-written
-lists of thirteen anchors each, and the two were free to drift apart.
+One list of the destinations, written once and included by the
+sidebar. The desktop sidebar and the mobile drawer are the same
+panel, so a destination cannot appear in one and not the other.
 
-The nine top-level entries and the Logs group. The four log pages are
-one family — each carries the same Live/History/Stats subnav — so they
-hang under one `<details>` disclosure instead of taking four slots in
-the row. The disclosure is a native element, so it opens without
-JavaScript.
+The destinations fall into four groups. The four log pages are one
+family — each carries the same Live/History/Stats subnav — so they
+sit under Observability as ordinary entries, named by the title keys
+their own pages use. Resources, Observability and System fold, and
+only one of them stays open, so the list is less likely to scroll.
+The section of the current page opens with the page.
 
-The vertical padding is responsive on purpose. `py-3` gives the
-drawer's rows their 44-pixel touch target; `xl:py-0 xl:h-9` gives the
-desktop row 36 pixels — the logo's height — so the bar stays 60 pixels
-tall and the six sticky offsets keep their values.
-
-Every entry is `whitespace-nowrap` and `shrink-0`: a label that
-wrapped put the bar on two rows, and the sticky offsets stopped
-describing the layout.
-
-The active entry is white over a 2-pixel accent underline and carries
+Every row is `py-3` on the overlay drawer — 44 pixels, a touch
+target — and `lg:py-2` on the desktop rail, where a pointer does
+not need that height.
+The current entry carries a 2-pixel accent bar, a slate fill, and
 `aria-current="page"`. The class string is written out per entry:
-askama 0.16 cannot call a macro from an included fragment, and a macro
-that the layout itself called would put the list in the layout twice —
-the drift the fragment exists to prevent.
+askama 0.16 cannot call a macro from an included fragment.
 #}
-<a href="/" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "dashboard" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "dashboard" %} aria-current="page"{% endif %}>{{ lang.t("nav.dashboard") }}</a>
-<a href="/sites" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "sites" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "sites" %} aria-current="page"{% endif %}>{{ lang.t("nav.sites") }}</a>
-<a href="/domains" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "domains" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "domains" %} aria-current="page"{% endif %}>{{ lang.t("nav.domains") }}</a>
-<a href="/tun" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "tun" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "tun" %} aria-current="page"{% endif %}>{{ lang.t("nav.tunnels") }}</a>
-<a href="/certs" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "certs" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "certs" %} aria-current="page"{% endif %}>{{ lang.t("nav.certs") }}</a>
-<a href="/dns" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "dns" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "dns" %} aria-current="page"{% endif %}>DNS</a>
-<a href="/traffic" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "traffic" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "traffic" %} aria-current="page"{% endif %}>{{ lang.t("nav.traffic") }}</a>
-<a href="/ratelimit" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "ratelimit" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "ratelimit" %} aria-current="page"{% endif %}>{{ lang.t("nav.rate_limit") }}</a>
-{# The Logs group: the four log pages, named by the title keys their own
-   pages use, so the navigation and the page heading say the same thing
-   in one place. The panel is `static xl:absolute` — in the drawer it
-   expands in flow, in the desktop bar it floats below the trigger. #}
-<details class="relative">
-  <summary class="flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer list-none rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "logs" || active_nav == "logs-bots" || active_nav == "logs-referers" || active_nav == "logs-tun" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}">
-    <span>{{ lang.t("nav.logs") }}</span>
-    <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
-      <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
-    </svg>
-  </summary>
-  <div class="static xl:absolute z-40 right-0 mt-1 w-48 rounded-lg border border-slate-700 bg-slate-800 shadow-lg py-1">
-    <a href="/logs" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "logs" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "logs" %} aria-current="page"{% endif %}>{{ lang.t("logs.title") }}</a>
-    <a href="/logs/bots" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "logs-bots" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "logs-bots" %} aria-current="page"{% endif %}>{{ lang.t("bots.title") }}</a>
-    <a href="/logs/referers" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "logs-referers" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "logs-referers" %} aria-current="page"{% endif %}>{{ lang.t("referers.title") }}</a>
-    <a href="/logs/tun" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "logs-tun" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "logs-tun" %} aria-current="page"{% endif %}>{{ lang.t("logs_tun.title") }}</a>
-  </div>
+<a data-nav-item title="{{ lang.t("nav.dashboard") }}" href="/" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "dashboard" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "dashboard" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6A2.25 2.25 0 016 3.75h2.25A2.25 2.25 0 0110.5 6v2.25a2.25 2.25 0 01-2.25 2.25H6A2.25 2.25 0 013.75 8.25V6zM13.5 15.75A2.25 2.25 0 0115.75 13.5H18a2.25 2.25 0 012.25 2.25V18A2.25 2.25 0 0118 20.25h-2.25A2.25 2.25 0 0113.5 18v-2.25zM3.75 15.75A2.25 2.25 0 016 13.5h2.25a2.25 2.25 0 012.25 2.25V18A2.25 2.25 0 018.25 20.25H6A2.25 2.25 0 013.75 18v-2.25zM13.5 6A2.25 2.25 0 0115.75 3.75H18A2.25 2.25 0 0120.25 6v2.25A2.25 2.25 0 0118 10.5h-2.25A2.25 2.25 0 0113.5 8.25V6z"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">{{ lang.t("nav.dashboard") }}</span>
+</a>
+
+<details data-nav-section class="group" {% if active_nav == "sites" || active_nav == "domains" || active_nav == "tun" || active_nav == "certs" || active_nav == "dns" %}open{% endif %}>
+<summary data-nav-group class="lg:hidden flex items-center justify-between gap-2 cursor-pointer list-none px-3 pt-5 lg:pt-3 pb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+  <span>{{ lang.t("nav.group.resources") }}</span>
+  <svg class="w-3.5 h-3.5 shrink-0 transition-transform group-open:rotate-90" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg>
+</summary>
+<a data-nav-item title="{{ lang.t("nav.sites") }}" href="/sites" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "sites" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "sites" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M12 21a9 9 0 100-18 9 9 0 000 18z"/>
+    <path stroke-linecap="round" stroke-linejoin="round" d="M3.6 9h16.8M3.6 15h16.8M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9s1.3-6.3 3.8-9z"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">{{ lang.t("nav.sites") }}</span>
+</a>
+<a data-nav-item title="{{ lang.t("nav.domains") }}" href="/domains" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "domains" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "domains" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M12 21a9 9 0 100-18 9 9 0 000 18z"/>
+    <path stroke-linecap="round" stroke-linejoin="round" d="M3 12h18M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">{{ lang.t("nav.domains") }}</span>
+</a>
+<a data-nav-item title="{{ lang.t("nav.tunnels") }}" href="/tun" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "tun" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "tun" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M8.288 15.038a5.25 5.25 0 017.424 0M5.106 11.856c3.807-3.808 9.98-3.808 13.788 0M1.924 8.674c5.565-5.565 14.587-5.565 20.152 0"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">{{ lang.t("nav.tunnels") }}</span>
+</a>
+<a data-nav-item title="{{ lang.t("nav.certs") }}" href="/certs" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "certs" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "certs" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.763c-1.615 1.115-3.174 1.872-4.68 2.238z"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">{{ lang.t("nav.certs") }}</span>
+</a>
+<a data-nav-item title="DNS" href="/dns" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "dns" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "dns" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M5.25 14.25h13.5m-13.5 0a3 3 0 01-3-3V6.75a3 3 0 013-3h13.5a3 3 0 013 3v4.5a3 3 0 01-3 3m-16.5 0v3.75A2.25 2.25 0 007.5 20.25h9a2.25 2.25 0 002.25-2.25V14.25"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">DNS</span>
+</a>
+
 </details>
-<a href="/settings" class="flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg px-3 py-3 xl:py-0 xl:h-9 text-sm font-medium transition-colors border-b-2 hover:text-white hover:bg-slate-800 {% if active_nav == "settings" %}border-accent-500 text-white{% else %}border-transparent text-slate-300{% endif %}"{% if active_nav == "settings" %} aria-current="page"{% endif %}>{{ lang.t("nav.settings") }}</a>
+<details data-nav-section class="group" {% if active_nav == "traffic" || active_nav == "ratelimit" || active_nav == "logs" || active_nav == "logs-bots" || active_nav == "logs-referers" || active_nav == "logs-tun" %}open{% endif %}>
+<summary data-nav-group class="lg:hidden flex items-center justify-between gap-2 cursor-pointer list-none px-3 pt-5 lg:pt-3 pb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+  <span>{{ lang.t("nav.group.observability") }}</span>
+  <svg class="w-3.5 h-3.5 shrink-0 transition-transform group-open:rotate-90" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg>
+</summary>
+<a data-nav-item title="{{ lang.t("nav.traffic") }}" href="/traffic" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "traffic" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "traffic" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M3 13.5l4.5-4.5 3 3L16.5 6 21 10.5"/>
+    <path stroke-linecap="round" stroke-linejoin="round" d="M3 19.5h18"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">{{ lang.t("nav.traffic") }}</span>
+</a>
+<a data-nav-item title="{{ lang.t("nav.rate_limit") }}" href="/ratelimit" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "ratelimit" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "ratelimit" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6l3.75 2.25M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">{{ lang.t("nav.rate_limit") }}</span>
+</a>
+<p data-nav-group class="lg:hidden px-3 pt-3 pb-1 text-xs font-medium text-slate-500">{{ lang.t("nav.logs") }}</p>
+<a data-nav-item title="{{ lang.t("logs.title") }}" href="/logs" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "logs" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "logs" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M8.25 6.75h12M8.25 12h12M8.25 17.25h12M3.75 6.75h.008v.008H3.75V6.75zm0 5.25h.008v.008H3.75V12zm0 5.25h.008v.008H3.75v-.008z"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">{{ lang.t("logs.title") }}</span>
+</a>
+<a data-nav-item title="{{ lang.t("bots.title") }}" href="/logs/bots" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "logs-bots" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "logs-bots" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M9.75 9.75h.008v.008H9.75V9.75zm4.5 0h.008v.008H14.25V9.75zM8.25 15.75c1.05.9 2.4 1.5 3.75 1.5s2.7-.6 3.75-1.5M12 3.75c-4.556 0-8.25 3.358-8.25 7.5 0 2.137.99 4.06 2.572 5.404L5.25 20.25l3.21-1.07A9.3 9.3 0 0012 19.5c4.556 0 8.25-3.358 8.25-7.5S16.556 3.75 12 3.75z"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">{{ lang.t("bots.title") }}</span>
+</a>
+<a data-nav-item title="{{ lang.t("referers.title") }}" href="/logs/referers" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "logs-referers" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "logs-referers" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M13.19 8.688a4.5 4.5 0 011.242 7.244l-4.5 4.5a4.5 4.5 0 01-6.364-6.364l1.757-1.757m13.35-.622l1.757-1.757a4.5 4.5 0 00-6.364-6.364l-4.5 4.5a4.5 4.5 0 001.242 7.244"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">{{ lang.t("referers.title") }}</span>
+</a>
+<a data-nav-item title="{{ lang.t("logs_tun.title") }}" href="/logs/tun" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "logs-tun" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "logs-tun" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">{{ lang.t("logs_tun.title") }}</span>
+</a>
+
+</details>
+<details data-nav-section class="group" {% if active_nav == "settings" %}open{% endif %}>
+<summary data-nav-group class="lg:hidden flex items-center justify-between gap-2 cursor-pointer list-none px-3 pt-5 lg:pt-3 pb-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+  <span>{{ lang.t("nav.group.system") }}</span>
+  <svg class="w-3.5 h-3.5 shrink-0 transition-transform group-open:rotate-90" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg>
+</summary>
+<a data-nav-item title="{{ lang.t("nav.settings") }}" href="/settings" class="flex items-center lg:justify-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3 lg:py-2 text-sm font-medium border-l-2 transition-colors {% if active_nav == "settings" %}border-accent-500 bg-slate-800 text-white{% else %}border-transparent text-slate-300 hover:text-white hover:bg-slate-800{% endif %}"{% if active_nav == "settings" %} aria-current="page"{% endif %}>
+  <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+    <path stroke-linecap="round" stroke-linejoin="round" d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.324.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 011.37.49l1.296 2.247a1.125 1.125 0 01-.26 1.431l-1.003.827c-.293.24-.438.613-.431.992a6.759 6.759 0 010 .255c-.007.378.138.75.43.99l1.005.828c.424.35.534.954.26 1.43l-1.298 2.247a1.125 1.125 0 01-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.57 6.57 0 01-.22.128c-.331.183-.581.495-.644.869l-.213 1.28c-.09.543-.56.941-1.11.941h-2.594c-.55 0-1.02-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 01-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 01-1.369-.49l-1.297-2.247a1.125 1.125 0 01.26-1.431l1.004-.827c.292-.24.437-.613.43-.992a6.932 6.932 0 010-.255c.007-.378-.138-.75-.43-.99l-1.004-.828a1.125 1.125 0 01-.26-1.43l1.297-2.247a1.125 1.125 0 011.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.087.22-.128.332-.183.582-.495.644-.869l.214-1.281z"/>
+    <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>
+  </svg>
+  <span data-nav-label class="lg:hidden">{{ lang.t("nav.settings") }}</span>
+</a>
+</details>

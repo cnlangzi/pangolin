@@ -5,10 +5,10 @@
    work without any client-side JavaScript. `active_tab` is set by
    the page template.
 
-   The subnav is the left slot of the page's form header (issue #396);
-   it carries no border of its own — the header's border is the rule
-   under the whole bar. #}
-<nav class="flex flex-wrap gap-6">
+   The subnav is the navigation slot of the page's form header
+   (issue #396); it carries no border of its own — the slot's
+   border is the rule under the tabs. #}
+<nav class="flex flex-wrap gap-6 -mb-px">
   <a href="/settings?tab=gateway" class="px-1 py-2 text-sm font-medium border-b-2 transition-colors
     {% if active_tab == "gateway" %}
       border-accent-500 text-accent-600 dark:text-accent-400

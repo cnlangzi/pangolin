@@ -3,11 +3,11 @@
 {% block title %}{{ lang.t("bots.page_title") }} — Pangolin{% endblock %}
 
 {% block content %}
-<main class="px-4 py-6 md:px-6 lg:px-8 max-w-7xl mx-auto">
+<main class="min-w-0 w-full px-4 py-6 md:px-6 lg:px-8">
   <div class="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
     <div>
       <h1 class="text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">{{ lang.t("bots.title") }}</h1>
-      <p class="text-slate-600 dark:text-gray-300 text-sm md:text-base mt-1">
+      <p class="text-slate-600 dark:text-slate-300 text-sm md:text-base mt-1">
         {{ lang.t("bots.subtitle") }}
       </p>
     </div>
@@ -31,7 +31,7 @@
   {# "where are my crawlers?" dead end this panel closes. The counts #}
   {# cover every bot in the registry; the table lists only the ones #}
   {# that need attention (the whole registry would bury them). #}
-  <div class="card overflow-hidden mb-6">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden mb-6">
     <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3">
       <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("bots.verification_title") }}</h2>
       {# The badge is the unmissable form of the degraded state. A bot #}
@@ -49,9 +49,9 @@
     </div>
     <div class="p-4">
       {% if !health.available %}
-        <p class="text-sm text-slate-600 dark:text-gray-300">{{ lang.t("bots.verification_unavailable") }}</p>
+        <p class="text-sm text-slate-600 dark:text-slate-300">{{ lang.t("bots.verification_unavailable") }}</p>
       {% else %}
-        <p class="text-sm text-slate-600 dark:text-gray-300">
+        <p class="text-sm text-slate-600 dark:text-slate-300">
           <span class="font-semibold tabular-nums">{{ health.ready_count() }}</span> {{ lang.t("bots.ready_label") }}
           <span class="font-semibold tabular-nums">{{ health.cold_count() }}</span> {{ lang.t("bots.cold_label") }}
           <span class="font-semibold tabular-nums">{{ health.failed_count() }}</span> {{ lang.t("bots.failed_label") }}
@@ -120,7 +120,7 @@
   </div>
 
   {# ── Live tail table (client-side SSE) ───────────────────────────────── #}
-  <div id="bots-table" class="card overflow-hidden">
+  <div id="bots-table" class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden">
     <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
       <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("bots.live_tail") }}</h2>
       <span class="text-xs text-slate-500 dark:text-slate-400">{{ lang.t("bots.bounded_buffer") }}</span>

@@ -76,6 +76,15 @@ pub async fn handle(
         });
     }
 
+    // Browsers ask for `/favicon.ico` on their own. The admin listener
+    // would otherwise redirect that request to `/login`.
+    if trimmed_path == "favicon.ico" {
+        return Ok(match serve_static_asset("assets/favicon.ico") {
+            Some(resp) => resp,
+            None => not_found(lang),
+        });
+    }
+
     // ── Auth check ──────────────────────────────────────────────────
     let parsed_cookie = cookie_header.and_then(state::parse_session_cookie);
     let session_token = match parsed_cookie {
