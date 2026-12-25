@@ -145,7 +145,10 @@ async fn the_overview_renders_the_sidebar_shell() {
         "the overview must carry the brand lockup"
     );
     let mark = doc
-        .select(&Selector::parse("[data-nav-panel] img[src=\"/assets/logo.png\"]").expect("the selector parses"))
+        .select(
+            &Selector::parse("[data-nav-panel] img[src=\"/assets/logo.png\"]")
+                .expect("the selector parses"),
+        )
         .next()
         .expect("the sidebar must carry the brand mark");
     assert_eq!(
