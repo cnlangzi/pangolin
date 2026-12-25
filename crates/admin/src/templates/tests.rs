@@ -935,30 +935,25 @@ fn the_form_header_buttons_match_the_list_page_and_sit_above_the_tabs() {
     .render()
     .expect("the site form renders");
     assert_header_actions_match_the_list_page(&sites, "site");
-    let actions_at = sites
+    // The `<noscript>` fallback names the tab hooks in its CSS rules, so a
+    // search in the raw HTML finds the rule, not the element.
+    let page = without_noscript(&sites);
+    let actions_at = page
         .find("data-form-header-actions")
         .expect("the site form carries its header actions");
-    let tabs_at = sites
+    let tabs_at = page
         .find("data-tab-strip")
         .expect("the site form carries its tab strip");
     assert!(
         actions_at < tabs_at,
-        "the site form buttons are not above the tabs: {sites}"
+        "the site form buttons are not above the tabs: {page}"
     );
-    let nav = sites
-        .split("data-form-header-nav")
-        .nth(1)
-        .expect("the site form carries its navigation slot");
-    let nav_tag = nav.split('>').next().unwrap_or(nav);
+    let nav_tag = tag_of(&page, "data-form-header-nav");
     assert!(
         nav_tag.contains("border-b"),
         "the site form lost the rule under the tabs: {nav_tag}"
     );
-    let strip = sites
-        .split("data-tab-strip")
-        .nth(1)
-        .expect("the site form carries its tab strip");
-    let strip_tag = strip.split('>').next().unwrap_or(strip);
+    let strip_tag = tag_of(&page, "data-tab-strip");
     assert!(
         !strip_tag.contains("border-b"),
         "the tab strip still draws a second rule inside the header: {strip_tag}"
@@ -987,4 +982,39 @@ fn assert_header_actions_match_the_list_page(html: &str, page: &str) {
         actions.contains("rounded-lg border"),
         "the {page} form header cancel is not the secondary button: {actions}"
     );
+}
+
+/// The page's HTML without its `<noscript>` fallback block.
+///
+/// The block names the tab hooks in its CSS rules, so a search for
+/// `data-tab-strip` in the raw HTML finds the rule, not the element.
+fn without_noscript(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("<noscript>") {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find("</noscript>") else {
+            return out;
+        };
+        rest = &rest[start + end + "</noscript>".len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The opening tag that carries the marker.
+///
+/// A marker at the end of the tag (`<div data-tab-strip>`) and one in the
+/// middle of it (`<div data-form-header-nav class="…">`) both yield the
+/// whole tag, so the classes on it can be read.
+fn tag_of(html: &str, marker: &str) -> String {
+    let at = html
+        .find(marker)
+        .unwrap_or_else(|| panic!("the page carries {marker}"));
+    let open = html[..at].rfind('<').unwrap_or(0);
+    let close = html[at..]
+        .find('>')
+        .map(|i| at + i + 1)
+        .unwrap_or(html.len());
+    html[open..close].to_string()
 }
