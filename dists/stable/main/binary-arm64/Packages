@@ -1,32 +1,32 @@
 Package: pangolin-ngx
-Version: 0.0.7-1
+Version: 0.0.8-1
 Architecture: arm64
 Maintainer: Pangolin maintainers <noreply@github.com>
-Installed-Size: 30658
+Installed-Size: 31564
 Depends: libc6 (>= 2.34), ca-certificates
-Filename: pool/main/p/pangolin-ngx/pangolin-ngx_0.0.7-1_arm64.deb
-Size: 14700054
-MD5sum: 1b7245a23bafc72619977e01f6554c5a
-SHA1: dc7a3b872ea526f81a2244a2a0e32d0b4386137a
-SHA256: 474b0008b9ff9f0e9e570fd96bdae095de6de2ae24d290d429872276bd181a9d
+Filename: pool/main/p/pangolin-ngx/pangolin-ngx_0.0.8-1_arm64.deb
+Size: 15112072
+MD5sum: 54b21965e109d1b2fe91814f73517730
+SHA1: fa7417f1493f162d8deb41d9ad840cb47f7761fa
+SHA256: 75d6c9dd6c679d1079530ee7da3a49326af5e8d6868faf302c446ddd2434e015
 Section: net
 Priority: optional
-Homepage: https://github.com/cnlangzi/pangolin
-Description: Pangolin gateway — reverse proxy with crawler logging, rate limiting and referral attribution
+Homepage: https://github.com/kynocdn/pangolin
+Description: Pangolin gateway: a self-hosted reverse proxy with verified bot logs and per-site rate limiting
 
 Package: pangolin-tun
-Version: 0.0.7-1
+Version: 0.0.8-1
 Architecture: arm64
 Maintainer: Pangolin maintainers <noreply@github.com>
-Installed-Size: 4847
+Installed-Size: 4863
 Depends: libc6 (>= 2.34), ca-certificates
-Filename: pool/main/p/pangolin-tun/pangolin-tun_0.0.7-1_arm64.deb
-Size: 2395662
-MD5sum: 10b0040a53ab545dad50f0e442e858b6
-SHA1: 0ce1fa61cfa3b7611eb7b1017e629a2554bcef5f
-SHA256: c4b6496575ac4acf0f26ee75e61cb632e9146da85b904a4859bc2b600137e465
+Filename: pool/main/p/pangolin-tun/pangolin-tun_0.0.8-1_arm64.deb
+Size: 2406150
+MD5sum: 7697affb4c18e9a0429a2678dc58a504
+SHA1: eb0c8f5debae52fca72512e663df4359b02718e7
+SHA256: b305ae2a5e1536613f7879d07757c0ddbafb222aa0b2c22b558ec70513c3e218
 Section: net
 Priority: optional
-Homepage: https://github.com/cnlangzi/pangolin
-Description: Pangolin tunnel node — connects customer traffic to a Pangolin gateway
+Homepage: https://github.com/kynocdn/pangolin
+Description: Pangolin tunnel client: connects private backends to a Pangolin gateway
 

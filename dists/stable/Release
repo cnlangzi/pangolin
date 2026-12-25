@@ -2,12 +2,12 @@ Origin: Pangolin
 Label: Pangolin
 Suite: stable
 Codename: stable
-Version: 0.0.7
+Version: 0.0.8
 Architectures: amd64 arm64
 Components: main
-Date: Sun, 20 Dec 2026 15:06:48 +0000
+Date: Fri, 25 Dec 2026 05:42:47 +0000
 SHA256:
- f2067c352fccb2dd47ddc100c3ff31501ce2450d1019ef8ccd5be68b898382de 1191 main/binary-amd64/Packages
- df4397955a29ca001801031d482100f96c9e73fa6df18248aad83e81b5636021 599 main/binary-amd64/Packages.gz
- 5ebcecb0647ac5e22f81cefc230f6c6805c0f7e18fd06a54ce17648d8328fdc6 1191 main/binary-arm64/Packages
- 1004c6ca3853455b2b990af5f5ce9bb1a9ed62de1081fecbd3923bbcb8c93eb4 596 main/binary-arm64/Packages.gz
+ 8c3ca685449fdfc970c09076f83857afd7365bc6f15fb408bc18e2b5f1beb7a1 1188 main/binary-amd64/Packages
+ d11e823fcc5d77d786d00582ea021a37cb965e4833ffa8ddb661efbf7a99ccdf 589 main/binary-amd64/Packages.gz
+ 647873ff29431c33caac28dec9eda07a46c1a9fa315ff7a0993889cf56d39bd1 1188 main/binary-arm64/Packages
+ 1385f538d19f112ddfe831c46ee234af12f1eda6140dd68c0bb20e6c8c092526 592 main/binary-arm64/Packages.gz
