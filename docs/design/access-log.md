@@ -271,6 +271,14 @@ the retired `log.bot.max_age_days` had. A cleanup interval of `0`
 turns the periodic sweep off: the files are then only cleaned when the
 retention values are written.
 
+The values are bounded before they are written: a retention is `0` …
+`3650` days and the cleanup interval is `0` or `60` … `31536000`
+seconds. A value outside the range is refused, and so is an **empty**
+one — the operator who cleared a box gets an error instead of a save
+that silently keeps the old value. The bounds also keep the values
+inside the `INTEGER` the row stores them in, so a write can never
+produce a row the gateway cannot read back.
+
 The operator edits the four values on the `/settings` page (the "log
 retention" card of the gateway panel) and the dashboard pushes them
 through `PUT /api/v1/system_config`. Both writes republish the row into
@@ -662,6 +670,9 @@ misconfigured key must not take the gateway down.
 | The card shows the stored values | `crates/admin/src/routes/settings/tests.rs::the_settings_page_shows_the_log_retention_values` |
 | A rejected retention leaves the row alone | `crates/admin/src/routes/settings/tests.rs::an_invalid_log_retention_re_renders_the_panel_and_leaves_the_row_alone` |
 | The dashboard pushes the retention | `tests/src/management_api.rs::the_dashboard_push_stores_the_log_retention` |
+| A value that does not fit the row is refused | `crates/pangolin-core/src/db/tests.rs::a_cleanup_interval_that_does_not_fit_the_row_is_refused` |
+| An empty field is refused instead of silently kept | `crates/admin/src/routes/system/tests.rs::an_empty_retention_is_refused` |
+| The migration's defaults are the code's defaults | `crates/pangolin-core/src/db/tests.rs::the_migration_defaults_are_the_ones_the_code_carries` |
 
 ## References
 
