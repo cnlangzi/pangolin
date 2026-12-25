@@ -542,6 +542,13 @@ jobs:
           name: pangolin-linux-amd64
           path: bin
 
+      - name: Make the binaries executable
+        # The artifact is a zip, and zipping drops the mode bits:
+        # `actions/download-artifact` extracts every file with 644.
+        # The harness spawns the binaries directly, so without this
+        # step every `real_e2e_*` test dies with "Permission denied".
+        run: chmod +x bin/pangolin-ngx bin/pangolin-tun
+
       - name: Build the admin CSS
         # `assets/app.css` is generated and gitignored, and the admin
         # crate reads `assets/` from disk in a debug build. The local

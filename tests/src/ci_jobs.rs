@@ -433,15 +433,16 @@ fn the_e2e_job_downloads_the_binaries_it_tests() {
     let job = jobs.get("e2e").expect("the e2e job");
 
     let steps = steps_of(job);
-    let download = steps
+    let download_at = steps
         .iter()
-        .find(|step| {
+        .position(|step| {
             step.get("uses")
                 .and_then(Value::as_str)
                 .map(|uses| uses.starts_with("actions/download-artifact"))
                 .unwrap_or(false)
         })
         .expect("the e2e job downloads the artifact");
+    let download = &steps[download_at];
 
     assert_eq!(
         download
@@ -458,6 +459,22 @@ fn the_e2e_job_downloads_the_binaries_it_tests() {
             .and_then(Value::as_str),
         Some("bin"),
         "the artifact lands in the directory the harness looks in"
+    );
+
+    // The artifact is a zip, and zipping drops the mode bits: the
+    // extracted binaries carry 644 and the harness spawns them
+    // directly, so every `real_e2e_*` test would die with "Permission
+    // denied".  The job has to make them executable again.
+    let chmod = steps
+        .iter()
+        .position(|step| {
+            let run = run_of(step);
+            run.contains("chmod") && run.contains("pangolin-ngx") && run.contains("pangolin-tun")
+        })
+        .expect("the e2e job makes the downloaded binaries executable");
+    assert!(
+        download_at < chmod,
+        "the binaries have to be made executable after they are downloaded"
     );
 
     let targets = make_targets(job);
