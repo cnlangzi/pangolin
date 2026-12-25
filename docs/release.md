@@ -244,7 +244,9 @@ turns the PR checks red instead of the release run. The smoke job
 uses `cargo build`, not `cargo check`: under a cross `--target`,
 `check` never links, and link-time failures in the C dependencies
 (ring, rusqlite's bundled sqlite, the vendored OpenSSL) would slip
-through to release day.
+through to release day. The `windows-amd64` entry also runs the tun's
+unit tests: the Windows half of the single-instance lock (issue #290)
+is a property of the kernel's lock and cannot be checked from Linux.
 
 ## The tailwindcss CLI
 

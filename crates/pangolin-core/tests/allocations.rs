@@ -1,9 +1,16 @@
 //! The request path does not allocate what it does not have to
-//! (issue #338).
+//! (issue #338), and the warning registry does not allocate on the
+//! repeat path (issue #327).
 //!
 //! The tests live in an integration-test binary of their own because
 //! they install a counting global allocator: the allocator is process
 //! wide, and a binary of its own keeps it away from every other test.
+//!
+//! One binary per package carries one global allocator: the warning
+//! registry tests had a binary of their own — and a copy of the
+//! allocator with it — and they are merged in here.  The counter is
+//! thread local and off by default, so the tests of one file cannot
+//! pollute the counts of another.
 
 mod common;
 
@@ -22,6 +29,7 @@ use pangolin_core::ratelimit::{
     DEFAULT_403_PAGE_BYTES, ErrorPages, RateLimitPolicy, default_429_page_bytes,
 };
 use pangolin_core::types::Site;
+use pangolin_core::warnings::WarnOnce;
 
 /// A host that is already lower-case ASCII is **borrowed**: the
 /// request path normalizes the host of every request, and a copy of
@@ -131,6 +139,64 @@ fn the_default_429_page_costs_one_allocation() {
     assert_eq!(
         allocations, 1,
         "the default page is built once per rejection"
+    );
+}
+
+/// The registry sits on the **flooding** path: a site whose allowlist
+/// is empty produces a warning on every request that reaches it. The
+/// point of the registry is that only the **first** request allocates
+/// — the rest are answered from the map.
+#[test]
+fn the_repeat_path_does_not_allocate() {
+    let w = WarnOnce::new();
+
+    // The first sighting pays for the entry.
+    assert!(w.should_warn("site-a", "origin-guard/empty-allowlist"));
+
+    let allocations = common::allocations_of(|| {
+        for _ in 0..64 {
+            assert!(!w.should_warn("site-a", "origin-guard/empty-allowlist"));
+        }
+    });
+    assert_eq!(
+        allocations, 0,
+        "a suppressed warning must not touch the allocator"
+    );
+}
+
+/// The same holds for a warning that names a **target** — the tunnel's
+/// two warnings are of that shape, and the target is a separate
+/// argument so that the caller does not have to assemble it into the
+/// reason on every call.
+#[test]
+fn the_repeat_path_does_not_allocate_with_a_target() {
+    let w = WarnOnce::new();
+    let target = String::from("10.0.0.7:8080");
+
+    // The first sighting pays for the entry.
+    assert!(w.should_warn_for("office", "backend-refused", &target));
+
+    let allocations = common::allocations_of(|| {
+        for _ in 0..64 {
+            assert!(!w.should_warn_for("office", "backend-refused", &target));
+        }
+    });
+    assert_eq!(
+        allocations, 0,
+        "a suppressed warning must not touch the allocator"
+    );
+}
+
+/// A **new** triple allocates — the entry has to be created.
+#[test]
+fn a_new_triple_allocates() {
+    let w = WarnOnce::new();
+    let allocations = common::allocations_of(|| {
+        assert!(w.should_warn("site-a", "origin-guard/empty-allowlist"));
+    });
+    assert!(
+        allocations > 0,
+        "the first sighting of a pair has to store it"
     );
 }
 

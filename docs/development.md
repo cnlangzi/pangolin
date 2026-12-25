@@ -456,18 +456,54 @@ other.
 
 ---
 
+## The CI job graph
+
+The pull-request workflow runs the workspace's test tiers in stages:
+the cheap gate first, and every test exactly once.
+
+```
+lint ─┬─ build ─┬─ packaging          needs: [build]
+      │         └─ smoke-cross        needs: [build, tests]     ┐ stage 3, in parallel
+      └─ tests ─┴─ e2e                needs: [build, tests]     ┘
+```
+
+| Job | Check name | Runs | Test tier |
+| --- | --- | --- | --- |
+| `lint` | Lint (fmt + clippy + test) | `make lint` | unit tier, hermetic tier, client-side tier |
+| `build` | Build (release compile) | `make build` | — |
+| `tests` | Integration tests | `cargo test -p pangolin-core --test allocations` and `cargo test -p ngx --test allocations --test cert_link` | integration-target tier |
+| `smoke-cross` | Compile smoke (`<slug>`) | `cargo build` on all four entries, `cargo test -p tun` on the `windows-amd64` one | the tun's unit tests on Windows |
+| `e2e` | E2E tests (Pebble) | the build job's artifact, then `cargo test -p pangolin-integration-tests --features integration --lib` and `cargo test -p ngx --features integration --test acme` | e2e tier, hermetic tier, ACME tier |
+| `packaging` | Packaging (apt + rpm) | unchanged | — |
+
+A pull request that fails the lint gate costs the gate and nothing
+else: the other five jobs never start, so a red pull request spends
+no runner-minutes on the macOS/Windows compile smoke, on the e2e suite
+or on the Windows unit tests. The packaging job waits only for the
+artifact it packages, so it runs alongside the third stage instead of
+behind it.
+
+The `tests` job names every integration-test target under
+`crates/<crate>/tests/` explicitly, and `tests/src/ci_jobs.rs` pins
+that: a target no command names would never run, and a target two
+commands name would run twice. The hermetic tier runs twice — in the
+lint job and in the e2e job — because it shares a lib target with the
+e2e tier and cargo cannot select the modules behind a feature.
+
+---
+
 ## The four test tiers
 
 Every nontrivial code change needs a regression test that fails before
 the change and passes afterward. Choose the narrowest tier that covers
 the behavior:
 
-| Tier | Where it lives | What it needs |
-| --- | --- | --- |
-| Unit test | `#[cfg(test)] mod tests;` in the module under test, with the tests in a sibling `tests.rs` (see [Where a unit test lives](#where-a-unit-test-lives)) | nothing — pure-logic functions, parsers, helpers, the shared `pangolin_core::is_streaming_request`-style heuristics |
-| Integration test | `tests/src/<topic>.rs` | in-process only — the `harness.rs` helpers (`init_pangolin_db`, `seed_site`, …) without spawning the binary |
-| E2E test | `real_e2e_*` in `tests/src/` | the real `pangolin-ngx` / `pangolin-tun` binaries, real TCP, real ACME, real filesystem, real signal |
-| Client-side test | `tests/js/*.test.js` | node — the admin UI has no browser automation, so the test drives `assets/app.js` itself in a `vm` context with a DOM stub |
+| Tier | Where it lives | What it needs | Where it runs in CI |
+| --- | --- | --- | --- |
+| Unit test | `#[cfg(test)] mod tests;` in the module under test, with the tests in a sibling `tests.rs` (see [Where a unit test lives](#where-a-unit-test-lives)) | nothing — pure-logic functions, parsers, helpers, the shared `pangolin_core::is_streaming_request`-style heuristics | the `lint` job; the tun's unit tests also run in the `smoke-cross` matrix, on Windows |
+| Integration test | `tests/src/<topic>.rs` | in-process only — the `harness.rs` helpers (`init_pangolin_db`, `seed_site`, …) without spawning the binary | the `lint` job for the modules that need no feature, the `e2e` job for the ones behind `integration` |
+| E2E test | `real_e2e_*` in `tests/src/` | the real `pangolin-ngx` / `pangolin-tun` binaries, real TCP, real ACME, real filesystem, real signal | the `e2e` job |
+| Client-side test | `tests/js/*.test.js` | node — the admin UI has no browser automation, so the test drives `assets/app.js` itself in a `vm` context with a DOM stub | the `lint` job |
 
 - The e2e tier is gated behind `--features integration`, so
   day-to-day `cargo test --lib` skips it.
@@ -475,6 +511,9 @@ the behavior:
   dependencies, no `package.json`. `make test-js` skips it when node is
   missing, so a machine without node can still run `make lint`; CI
   installs node, so the tests are enforced there.
+- The integration-test targets under `crates/<crate>/tests/` are a
+  fifth kind: they run in the `tests` job, which names every one of
+  them. See [The CI job graph](#the-ci-job-graph).
 
 ### Where a unit test lives
 

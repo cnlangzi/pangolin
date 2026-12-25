@@ -86,7 +86,7 @@ impl WarnOnce {
     /// triple allocates. A caller that has to build the target itself
     /// pays for that build — pass a target it already owns where it
     /// can. See `the_repeat_path_does_not_allocate` in
-    /// `crates/pangolin-core/tests/warn_once.rs`.
+    /// `crates/pangolin-core/tests/allocations.rs`.
     pub fn should_warn_for(&self, key: &str, reason: &str, target: &str) -> bool {
         let mut entries = self.entries.lock();
         let Some(reasons) = entries.get_mut(key) else {

@@ -185,6 +185,15 @@ mod bench_script;
 #[cfg(test)]
 mod play_tun_config;
 
+// The CI job graph and the test tiers it owns (issue #410).  Like the
+// build-system tests above, these need neither the `integration`
+// feature nor a real binary: they parse the pull-request workflow and
+// the Makefile, and they pin that every integration-test target under
+// `crates/<crate>/tests/` is claimed by exactly one of the workflow's
+// cargo commands.
+#[cfg(test)]
+mod ci_jobs;
+
 #[cfg(feature = "integration")]
 mod backend;
 

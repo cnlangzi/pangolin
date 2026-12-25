@@ -14,8 +14,7 @@
 //! - the **binary** installs it as the global allocator. The library
 //!   must not: the library is linked into the integration test suite,
 //!   whose own test binaries install their own allocator
-//!   (`crates/ngx/tests/header_rewrite.rs` and
-//!   `crates/ngx/tests/allocations.rs`), and a process cannot carry
+//!   (`crates/ngx/tests/allocations.rs`), and a process cannot carry
 //!   two global allocators.
 //!
 //! The tests are deliberately cheap and hermetic — they parse the
@@ -183,9 +182,8 @@ fn there_is_exactly_one_copy_of_the_allocator() {
 ///
 /// The declaration belongs in `crates/ngx/src/main.rs` and nowhere
 /// else: the library is linked into the integration test suite, and
-/// `crates/ngx/tests/header_rewrite.rs` and
-/// `crates/ngx/tests/allocations.rs` install a counting allocator of
-/// their own — two global allocators cannot share a process.
+/// `crates/ngx/tests/allocations.rs` installs a counting allocator of
+/// its own — two global allocators cannot share a process.
 ///
 /// The release profile strips the symbols (`strip = "symbols"`), so
 /// the check cannot look for a symbol in the binary; it reads the
@@ -206,9 +204,8 @@ fn the_gateway_binary_installs_the_allocator() {
 
     // The **library** must not declare one: the library is linked
     // into the integration test suite, and
-    // `crates/ngx/tests/header_rewrite.rs` and
-    // `crates/ngx/tests/allocations.rs` install a counting allocator
-    // of their own — a process cannot carry two global allocators, so
+    // `crates/ngx/tests/allocations.rs` installs a counting allocator
+    // of its own — a process cannot carry two global allocators, so
     // the test binary would not even link.
     let library = read_repo_file("crates/ngx/src/lib.rs");
     assert!(

@@ -89,7 +89,7 @@ use tokio_util::sync::CancellationToken;
 ///
 /// It is declared in the **binary**, not the library: the library is
 /// linked into the test suite, whose test binaries install an
-/// allocator of their own (`crates/ngx/tests/header_rewrite.rs`), and
+/// allocator of their own (`crates/ngx/tests/allocations.rs`), and
 /// a process cannot carry two.
 ///
 /// Why mimalloc, and why the dependency carries no feature, is in
