@@ -44,9 +44,9 @@ Pangolin 是一个反向代理网关：终结 HTTP/HTTPS，按域名把请求分
 
 **domain** 可以是精确主机名，也可以是只有一个前导 `*` 标签的通配：`*.example.com` 接受，`*.*.example.com` 与 `foo.*.com` 不接受。
 
-**backend** 写作 `[tun_name:]url`，按**第一个**冒号切分 —— `home:https://10.0.0.5:443` 表示隧道节点 `home` 和地址 `https://10.0.0.5:443`。scheme 有 `http://`、`https://`（反向代理到该地址）和 `file:///`（网关自己读本地目录并返回静态文件 —— 只能走直连路径）。`file://` 后端挂在隧道后面会被拒绝，返回 `501`：隧道是把字节转给一个主机加一个端口，本地文件两样都不是。
+**backend** 写作 `[tun_name:]url`：以 scheme（`http://`、`https://`、`file:///`）开头的串没有前缀，其余的按**第一个**冒号切分 —— `home:https://10.0.0.5:443` 表示隧道节点 `home` 和地址 `https://10.0.0.5:443`。scheme 有 `http://`、`https://`（反向代理到该地址）和 `file:///`（网关自己读本地目录并返回静态文件 —— 只能走直连路径）。`file://` 后端挂在隧道后面会被拒绝，返回 `501`：隧道是把字节转给一个主机加一个端口，本地文件两样都不是。
 
-请求的解析方式：先把 `Host` 头归一化（去掉端口、转小写），**精确**查一次；查不到就**通配**逐级向左走：`foo.bar.example.com` 依次试 `*.bar.example.com`、`*.example.com`、`*.com`。第一个命中为准，所以更长的后缀优先。
+请求的解析方式：先把 `Host` 头归一化（去掉端口、转小写），**精确**查一次；查不到就**通配**逐级向左走：`foo.bar.example.com` 依次试 `*.bar.example.com`、`*.example.com`、`*.com`。第一个命中为准，所以更长的后缀优先。证书这一侧更严：裸 TLD 的通配（`*.com`）永远不会被链接到证书，所以这样的域名能被路由，但拿不到 TLS。
 
 - 设计文档：[docs/design/routing-and-index.md](./docs/design/routing-and-index.md)；`backend` 字段格式见 [docs/features.md](./docs/features.md)
 
@@ -140,7 +140,7 @@ User-Agent 里的爬虫标记逐字节命中（大小写敏感、词边界匹配
 
 ## 公网边缘的 HTTP/3
 
-网关自己终结 HTTP/3 —— **走 UDP，和 `addr.https` 用同一个端口号**：不新增端口，也不新增配置项。只有 provider 为 `direct` 的站点会被服务：挂在前置 CDN 后面的站点根本见不到客户端，这类握手会被拒绝。开关是 `tls.enable_h3`（默认 `true`）；`addr.https` 没带端口时，这个端点根本不会启动。
+网关自己终结 HTTP/3 —— **走 UDP，和 `addr.https` 用同一个端口号**：端口号本身不是一个单独的设置项。只有 provider 为 `direct` 的站点会被服务：挂在前置 CDN 后面的站点根本见不到客户端，这类握手会被拒绝。开关是 `tls.enable_h3`（默认 `true`）；`addr.https` 没带端口时，这个端点根本不会启动。
 
 `tls.alt_svc_port` **默认不填**，也就意味着网关**完全不发 `Alt-Svc` 头**。网关不知道客户端实际连的是哪个端口（前置负载均衡器可能改过），填错端口会让每个客户端先去撞一个死端点，才回落到 TCP。填上客户端真正到达的 UDP 端口，整条通告就是一个响应头：
 
@@ -152,9 +152,9 @@ Alt-Svc: h3=":443"; ma=300
 
 ## 不停机重载
 
-`systemctl reload pangolin-ngx`（或 `pangolin-ngx --reload`）给 supervisor 发 `SIGUSR2`：supervisor 启动**第二代**进程，等它把每个监听点都绑好，才让在跑的那一代排空退场 —— 端口全程都有主。默认预算是 30 秒等新的一代就绪、20 秒让旧的一代排空。交接失败时，正在跑的网关原样不动。
+`systemctl reload pangolin-ngx`（或 `pangolin-ngx --reload`）给 supervisor 发 `SIGUSR2`：supervisor 启动**第二代**进程，等它把每个监听点都绑好，才让在跑的那一代排空退场 —— 端口全程都有主。默认预算是 30 秒等新的一代就绪、20 秒让旧的一代排空。交接失败时，正在跑的网关原样不动。有一种情况会让交接一直不成功：默认 `tls.enable_h3: true` 时，新的一代还必须绑上 HTTP/3 端点，绑不到那个 UDP 端口对它就是致命的（全新启动只告警）。绑不了该 UDP 端口的主机需要设 `tls.enable_h3: false`。
 
-`pangolin-ngx --check` 离线校验配置：不绑端口、不启动服务、不写 PID 文件，而且**校验通过时什么也不打印 —— 退出码就是答案**。
+`pangolin-ngx --check` 离线校验配置：不绑端口、不启动服务、不写 PID 文件，而且**校验通过时什么也不打印 —— 退出码就是答案**。但它**不是只读操作**：它走的是真实启动那条路，因此会打开数据库（并应用待执行的迁移）、把磁盘上的证书对进 `certs` 表。请在网关停下时、在服务的工作目录下运行 —— 数据库就在那里。
 
 PID 文件默认取配置文件自身路径推导出来的路径：`ngx.yml` 对应 `ngx.pid`。打包部署会显式写死（`/var/lib/pangolin/pangolin-ngx.pid`），因为它的配置放在服务用户无权写入的目录里。
 
@@ -168,7 +168,7 @@ PID 文件默认取配置文件自身路径推导出来的路径：`ngx.yml` 对
 
 ## 管理界面逐页导览
 
-管理界面是节点自己的浏览器界面，监听 `admin.addr`（默认 `0.0.0.0:9081`），一共十三页：
+管理界面是节点自己的浏览器界面，监听 `admin.addr`（默认 `0.0.0.0:9081`）。导航里有十三个条目，日志页各自还带历史与统计视图：
 
 | 页面 | 用来做什么 |
 | --- | --- |
@@ -178,9 +178,9 @@ PID 文件默认取配置文件自身路径推导出来的路径：`ngx.yml` 对
 | `/tun` | 隧道节点与它们的 `(name, token)` 行 |
 | `/certs` | 证书状态、失败原因、手工上传与重试 |
 | `/dns` | `dns-01` 挑战需要的 DNS provider 凭证 |
-| `/logs` | 实时访问日志 |
-| `/logs/bots` | 爬虫日志 |
-| `/logs/referers` | 引荐日志 |
+| `/logs` | 实时访问日志，以及它的历史（`/logs/access/history`）与统计（`/logs/access/stats`）视图 |
+| `/logs/bots` | 爬虫日志，以及 `/logs/bots/history` 与 `/logs/bots/stats` |
+| `/logs/referers` | 引荐日志，以及 `/logs/referers/history` 与 `/logs/referers/stats` |
 | `/logs/tun` | 隧道日志 |
 | `/traffic` | 流量面板 |
 | `/ratelimit` | 被拒最多的客户端与允许 / 阻止规则 |

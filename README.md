@@ -44,9 +44,9 @@ Four words carry the whole model:
 
 A **domain** is an exact hostname or a wildcard with a single leading `*` label: `*.example.com` is accepted, `*.*.example.com` and `foo.*.com` are not.
 
-A **backend** is written `[tun_name:]url` and split at the **first** colon — `home:https://10.0.0.5:443` means the tunnel node `home` and the url `https://10.0.0.5:443`. The schemes are `http://` and `https://` (reverse-proxied to that address) and `file:///`, a local directory the gateway reads itself and serves as static files — direct path only. A `file://` backend behind a tunnel is refused with `501`: the tunnel relays bytes to a host and a port, and a local file has neither.
+A **backend** is written `[tun_name:]url`: a string that starts with a scheme (`http://`, `https://`, `file:///`) carries no prefix, and anything else is split at the **first** colon — `home:https://10.0.0.5:443` means the tunnel node `home` and the url `https://10.0.0.5:443`. The schemes are `http://` and `https://` (reverse-proxied to that address) and `file:///`, a local directory the gateway reads itself and serves as static files — direct path only. A `file://` backend behind a tunnel is refused with `501`: the tunnel relays bytes to a host and a port, and a local file has neither.
 
-A request is resolved by normalising the `Host` header (strip the port, lower-case it), looking the name up **exactly**, and — on a miss — walking the **wildcard** one label at a time from the left: `foo.bar.example.com` tries `*.bar.example.com`, then `*.example.com`, then `*.com`. The first hit wins, so the longest suffix is preferred.
+A request is resolved by normalising the `Host` header (strip the port, lower-case it), looking the name up **exactly**, and — on a miss — walking the **wildcard** one label at a time from the left: `foo.bar.example.com` tries `*.bar.example.com`, then `*.example.com`, then `*.com`. The first hit wins, so the longest suffix is preferred. The certificate side is stricter: a wildcard over a bare TLD (`*.com`) is never certificate-linked, so such a domain routes but never serves TLS.
 
 - Design document: [docs/design/routing-and-index.md](./docs/design/routing-and-index.md); the `backend` field format is in [docs/features.en-US.md](./docs/features.en-US.md)
 
@@ -140,7 +140,7 @@ On by default: a 64 MB memory tier in front of a 1 GB disk tier; only static-ass
 
 ## HTTP/3 on the public edge
 
-The gateway terminates HTTP/3 itself, over **UDP on the same port number as `addr.https`** — no new port and no new key. Only the sites whose provider is `direct` are served: a site behind a front CDN never sees the client, so the handshake for it is refused. The switch is `tls.enable_h3` (default `true`), and the endpoint does not start at all when `addr.https` carries no port.
+The gateway terminates HTTP/3 itself, over **UDP on the same port number as `addr.https`** — the port number is not a setting of its own. Only the sites whose provider is `direct` are served: a site behind a front CDN never sees the client, so the handshake for it is refused. The switch is `tls.enable_h3` (default `true`), and the endpoint does not start at all when `addr.https` carries no port.
 
 `tls.alt_svc_port` is **unset by default**, which means the gateway advertises **no `Alt-Svc` header at all**. The gateway cannot know which port the client reaches — a front load balancer may have rewritten it — and a wrong port would send every client to a dead endpoint before it falls back to TCP. Set it to the UDP port the client reaches, and the whole advertisement is one header:
 
@@ -152,9 +152,9 @@ Alt-Svc: h3=":443"; ma=300
 
 ## Reloading without a gap
 
-`systemctl reload pangolin-ngx` (or `pangolin-ngx --reload`) sends `SIGUSR2` to the supervisor. The supervisor starts a **second generation**, waits for it to bind every listener, and only then lets the running one drain away — the port is never without an owner. The default budgets are 30 s for the incoming generation to become ready and 20 s for the outgoing one to drain. A handover that fails leaves the running gateway exactly as it was.
+`systemctl reload pangolin-ngx` (or `pangolin-ngx --reload`) sends `SIGUSR2` to the supervisor. The supervisor starts a **second generation**, waits for it to bind every listener, and only then lets the running one drain away — the port is never without an owner. The default budgets are 30 s for the incoming generation to become ready and 20 s for the outgoing one to drain. A handover that fails leaves the running gateway exactly as it was. One cause of a handover that never succeeds: with the default `tls.enable_h3: true` the incoming generation must also bind the HTTP/3 endpoint, and a UDP port it cannot take is fatal for it (a fresh start only warns). A host that cannot bind that UDP port needs `tls.enable_h3: false`.
 
-`pangolin-ngx --check` validates a configuration offline: it binds no port, starts no service and writes no PID file, and **a successful check prints nothing — the exit code is the answer**.
+`pangolin-ngx --check` validates a configuration offline: it binds no port, starts no service and writes no PID file, and **a successful check prints nothing — the exit code is the answer**. It is **not** a read-only operation, though: it follows the real startup, so it opens the database — which applies the pending migrations — and reconciles the certificates on disk. Run it while the gateway is stopped, and from the service's working directory, where the database lives.
 
 The PID file defaults to a path derived from the configuration file's own path: `ngx.yml` becomes `ngx.pid`. A packaged deployment names it explicitly (`/var/lib/pangolin/pangolin-ngx.pid`), because its configuration lives in a directory the service user cannot write to.
 
@@ -168,7 +168,7 @@ The dashboard is the central product that manages a fleet of gateways, and it is
 
 ## The admin UI, page by page
 
-The admin UI is the node's own browser interface, served on `admin.addr` (`0.0.0.0:9081` by default). Thirteen pages:
+The admin UI is the node's own browser interface, served on `admin.addr` (`0.0.0.0:9081` by default). The navigation has thirteen entries; the log pages carry history and stats views of their own:
 
 | Page | What it is for |
 | --- | --- |
@@ -178,9 +178,9 @@ The admin UI is the node's own browser interface, served on `admin.addr` (`0.0.0
 | `/tun` | The tunnel nodes and their `(name, token)` rows |
 | `/certs` | The certificate state, the failure reason, the manual upload and the retry |
 | `/dns` | The DNS provider credentials a `dns-01` challenge needs |
-| `/logs` | The live access log |
-| `/logs/bots` | The crawler log |
-| `/logs/referers` | The referral log |
+| `/logs` | The live access log, plus its history (`/logs/access/history`) and stats (`/logs/access/stats`) views |
+| `/logs/bots` | The crawler log, plus `/logs/bots/history` and `/logs/bots/stats` |
+| `/logs/referers` | The referral log, plus `/logs/referers/history` and `/logs/referers/stats` |
 | `/logs/tun` | The tunnel log |
 | `/traffic` | The traffic panel |
 | `/ratelimit` | The most-rejected clients and the allow / block rules |
