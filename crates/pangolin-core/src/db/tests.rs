@@ -2131,3 +2131,62 @@ fn system_config_check_constraint_blocks_bogus_mode() {
         "expected CHECK constraint violation, got: {msg}"
     );
 }
+
+/// The defaults the migration seeds are the ones the code carries
+/// (issue #406).
+///
+/// The four defaults live in two places — the V23 migration and the
+/// `DEFAULT_LOG_*` constants — and nothing else ties them together.
+/// This test is the tie: a fresh database has to read the values the
+/// code says the product ships.
+#[test]
+fn the_migration_defaults_are_the_ones_the_code_carries() {
+    let conn = make_conn();
+
+    let cfg = get_system_config(&conn).expect("system_config row exists post-V23");
+
+    assert_eq!(
+        cfg.log_access_retention_days,
+        crate::log_retention::DEFAULT_LOG_ACCESS_RETENTION_DAYS
+    );
+    assert_eq!(
+        cfg.log_bot_retention_days,
+        crate::log_retention::DEFAULT_LOG_BOT_RETENTION_DAYS
+    );
+    assert_eq!(
+        cfg.log_referer_retention_days,
+        crate::log_retention::DEFAULT_LOG_REFERER_RETENTION_DAYS
+    );
+    assert_eq!(
+        cfg.log_cleanup_interval_secs,
+        crate::log_retention::DEFAULT_LOG_CLEANUP_INTERVAL_SECS
+    );
+}
+
+/// A cleanup interval that does not fit the row's integer is refused
+/// instead of wrapped (issue #406).
+///
+/// The interval counts seconds and is a `u64`, so it is wider than
+/// SQLite's `INTEGER`. A wrapped negative would make the row
+/// unreadable — and the next start of the gateway would fail on it,
+/// which means a hand-written `UPDATE` to repair it. The write has
+/// to fail first, with the stored row untouched.
+#[test]
+fn a_cleanup_interval_that_does_not_fit_the_row_is_refused() {
+    let conn = make_conn();
+    let mut cfg = get_system_config(&conn).expect("the row exists");
+    cfg.log_cleanup_interval_secs = u64::MAX;
+
+    let err = update_system_config(&conn, &cfg, ConfigWriteSource::Admin)
+        .expect_err("the interval does not fit an integer");
+    assert!(
+        err.to_string().contains("log_cleanup_interval_secs"),
+        "the error names the column: {err}"
+    );
+
+    let back = get_system_config(&conn).expect("the row is still readable");
+    assert_eq!(
+        back.log_cleanup_interval_secs, 3600,
+        "the stored row is unchanged"
+    );
+}

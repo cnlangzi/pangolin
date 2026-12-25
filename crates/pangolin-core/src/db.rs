@@ -1070,10 +1070,10 @@ pub fn update_system_config(
             cfg.client_country_header,
             cfg.client_region_header,
             cfg.origin_guard_enabled as i64,
-            cfg.log_access_retention_days as i64,
-            cfg.log_bot_retention_days as i64,
-            cfg.log_referer_retention_days as i64,
-            cfg.log_cleanup_interval_secs as i64,
+            retention_column(cfg.log_access_retention_days),
+            retention_column(cfg.log_bot_retention_days),
+            retention_column(cfg.log_referer_retention_days),
+            interval_column(cfg.log_cleanup_interval_secs, "log_cleanup_interval_secs")?,
             revision,
             synced_revision,
             cfg.updated_at.to_rfc3339(),
@@ -2023,6 +2023,27 @@ fn row_to_system_config(row: &rusqlite::Row<'_>) -> rusqlite::Result<SystemConfi
         revision,
         synced_revision,
         updated_at: parse_dt(&updated_at)?,
+    })
+}
+
+/// One log-retention column as the integer the row stores it in.
+///
+/// A retention in days is a `u32`, so it always fits an `INTEGER` —
+/// the conversion is infallible (issue #406).
+fn retention_column(value: u32) -> i64 {
+    i64::from(value)
+}
+
+/// The cleanup interval as the integer the row stores it in.
+///
+/// The interval counts seconds and is a `u64`, so it can be wider
+/// than SQLite's `INTEGER`. A value that does not fit is **refused**
+/// here: a silent cast would store a wrapped negative, and the next
+/// read of the row would fail — which stops the gateway from
+/// booting until somebody repairs the row by hand (issue #406).
+fn interval_column(value: u64, column: &str) -> rusqlite::Result<i64> {
+    i64::try_from(value).map_err(|_| {
+        rusqlite::Error::InvalidParameterName(format!("{column} does not fit an integer: {value}"))
     })
 }
 
