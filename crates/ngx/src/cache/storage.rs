@@ -38,6 +38,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::CONTENT_LENGTH;
 use log::{debug, error, warn};
+use pangolin_core::cache::{
+    CacheEntryLabel, CacheEntryPage, CacheEntryQuery, CachePurgeResult, CachePurgeScope,
+};
 use pingora::cache::key::CacheHashKey;
 use pingora::cache::storage::{
     HandleHit, HandleMiss, HitHandler, MissFinishType, MissHandler, PurgeOutcome, PurgeTarget,
@@ -48,6 +51,7 @@ use pingora::cache::{CacheKey, CacheMeta};
 use pingora_core::prelude::*;
 use tokio::sync::Semaphore;
 
+use super::catalog::{self, TierEntry};
 use super::key;
 use super::stats::CacheCounters;
 
@@ -82,11 +86,51 @@ const SPILL_WRITES: usize = 4;
 const SPILL_SLOTS: usize = 16;
 
 /// The magic at the head of an entry's metadata file.
-const META_MAGIC: [u8; 4] = *b"PGLM";
+///
+/// The previous format's magic was `PGLM`. A file that does not
+/// carry this one belongs to a format this gateway does not
+/// understand, and the startup sweep discards it (issue #418).
+const META_MAGIC: [u8; 4] = *b"PGLN";
+
+/// The version of the metadata format.
+///
+/// The byte sits right after the magic: a format that changes bumps
+/// it, and the sweep discards the files of the older versions.
+const META_VERSION: u8 = 1;
+
+/// The flag bit that says the entry occupies its path's primary slot.
+///
+/// The primary slot is the entry stored under the path's primary
+/// digest — the first variant stored for that path. The other
+/// encodings live under the combined digest, and the flag is what
+/// tells the two apart after a restart (issue #418).
+const META_FLAG_PRIMARY: u8 = 1;
 
 /// The size of the header of an entry's metadata file: the magic, the
-/// two metadata lengths and the length of the body.
-const META_HEADER_LEN: usize = 20;
+/// version, the flags, the label's length, the length of the body,
+/// the creation time, the fresh-until time and the two metadata
+/// lengths.
+const META_HEADER_LEN: usize = 42;
+
+/// The size of a label's own header: the three component lengths.
+///
+/// The components are length-prefixed, so no separator can be
+/// ambiguous: a path may hold any byte a URL may hold.
+const LABEL_HEADER_LEN: usize = 12;
+
+/// The biggest label the tier accepts.
+///
+/// The length comes out of the file, so it is bounded before anything
+/// is allocated for it: a corrupt file must not be able to make the
+/// gateway reserve a gigabyte.
+const MAX_LABEL_LEN: usize = 64 * 1024;
+
+/// How many removals the storage remembers.
+///
+/// The set exists to stop a queued spill from writing a removed
+/// object back. A spill lives for milliseconds, so a few thousand
+/// entries are far more than the window it has to cover.
+const REMOVED_TRACKED: usize = 4096;
 
 /// How long an entry keeps its place in the eviction order.
 ///
@@ -94,6 +138,38 @@ const META_HEADER_LEN: usize = 20;
 /// many times a second, and every one of them would take the index's
 /// write lock.
 const TOUCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What an entry carries besides its body.
+///
+/// The label and the two timestamps travel together: they are the
+/// entry's own address and its freshness, and the disk tier writes
+/// them into one header (issue #418).
+///
+/// They are one value so the storage's functions do not grow an
+/// argument per field.
+#[derive(Debug, Clone)]
+struct EntryStamp {
+    /// The object's own address.
+    label: Arc<CacheEntryLabel>,
+    /// When the object was created, in unix seconds.
+    created: u64,
+    /// When the object stays fresh until, in unix seconds.
+    fresh_until: u64,
+    /// Whether the object occupies its path's primary slot.
+    is_primary: bool,
+}
+
+impl EntryStamp {
+    /// The stamp of a stored object.
+    fn new(label: Arc<CacheEntryLabel>, created: u64, fresh_until: u64, is_primary: bool) -> Self {
+        Self {
+            label,
+            created,
+            fresh_until,
+            is_primary,
+        }
+    }
+}
 
 /// The edge cache's storage.
 pub struct EdgeCacheStorage {
@@ -118,6 +194,17 @@ pub struct EdgeCacheStorage {
     /// burst of evictions would otherwise write a warning per
     /// eviction.
     dropped_spills: AtomicU64,
+    /// The digests a scoped removal took out of the cache.
+    ///
+    /// A spill that was queued before the removal must not write the
+    /// removed object back to the disk tier. The **epoch** drops every
+    /// queued spill — the right answer for a clear, but too coarse for
+    /// a scoped removal: it would drop the spills of unrelated objects
+    /// and lose them (issue #418).
+    ///
+    /// The set is bounded: it holds the last removals, which is far
+    /// more than the window a queued spill can live in.
+    removed: parking_lot::Mutex<std::collections::HashSet<u128>>,
 }
 
 impl EdgeCacheStorage {
@@ -145,6 +232,7 @@ impl EdgeCacheStorage {
             spill_slots: Arc::new(Semaphore::new(SPILL_SLOTS)),
             epoch: AtomicU64::new(0),
             dropped_spills: AtomicU64::new(0),
+            removed: parking_lot::Mutex::new(std::collections::HashSet::new()),
         };
         storage.publish_usage();
         storage
@@ -181,6 +269,9 @@ impl EdgeCacheStorage {
     pub fn clear_all(&self) {
         self.memory.clear();
         self.disk.clear();
+        // Every object is gone: the removals the set remembered are
+        // part of it.
+        self.removed.lock().clear();
         // The generation moves on: the spills that were queued before
         // the clear are dropped, so a cleared entry does not come
         // back from the background.
@@ -203,6 +294,7 @@ impl EdgeCacheStorage {
     async fn commit(
         &'static self,
         digest: u128,
+        stamp: EntryStamp,
         meta: (Vec<u8>, Vec<u8>),
         body: Vec<u8>,
     ) -> Result<()> {
@@ -215,14 +307,15 @@ impl EdgeCacheStorage {
         if self.memory.accepts(size as u64) {
             // The body becomes the tier's buffer as it is: the
             // accumulated `Vec` is handed over, not copied.
-            let spilled = self.memory.store(digest, meta, Bytes::from(body));
+            let spilled = self.memory.store(digest, stamp, meta, Bytes::from(body));
             // The spill is a background write: the request that
             // emptied the memory tier is not held up by the disk.
             self.spill(spilled);
         } else {
             let hex = key::digest_hex(digest);
             let disk = &self.disk;
-            let outcome = tokio::task::spawn_blocking(move || disk.put(&hex, &meta, &body)).await;
+            let outcome =
+                tokio::task::spawn_blocking(move || disk.put(&hex, &stamp, 0, &meta, &body)).await;
             match outcome {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => return Err(e),
@@ -238,6 +331,133 @@ impl EdgeCacheStorage {
         self.counters.record_store();
         self.publish_usage();
         Ok(())
+    }
+
+    /// The catalog of the cached objects (issue #418).
+    ///
+    /// The scan holds the two tiers' **read** locks, copies no
+    /// entry's strings and does no disk I/O: the listing must not
+    /// slow a hit down.
+    pub fn catalog(&self, query: &CacheEntryQuery) -> CacheEntryPage {
+        let memory = self.memory.snapshot();
+        let disk = self.disk.snapshot();
+        catalog::page(memory, disk, query)
+    }
+
+    /// Remove a set of digests from both tiers.
+    ///
+    /// One removal path serves the admin's three scopes and the
+    /// engine's own purge (issue #418): the digests are taken out of
+    /// the memory tier and out of the disk tier, the storage's
+    /// generation moves on so a queued spill cannot bring a removed
+    /// entry back, and the occupancy is republished.
+    ///
+    /// The disk deletion is **blocking I/O**: the caller runs this on
+    /// the blocking pool, the way the admin's clear does.
+    ///
+    /// The answer is how many objects were removed and how many bytes
+    /// they held.
+    pub fn remove_digests(&self, digests: &[u128]) -> (usize, u64) {
+        let mut removed = 0usize;
+        let mut bytes = 0u64;
+        let mut taken: Vec<u128> = Vec::new();
+        for digest in digests {
+            let in_memory = self.memory.remove(*digest);
+            let hex = key::digest_hex(*digest);
+            let on_disk = self.disk.remove(&hex);
+            // The object is one object, even when both tiers hold it:
+            // its size is counted once.
+            let size = in_memory
+                .map(|entry| entry.body.len() as u64)
+                .into_iter()
+                .chain(on_disk)
+                .max();
+            let Some(size) = size else {
+                continue;
+            };
+            removed += 1;
+            bytes += size;
+            taken.push(*digest);
+        }
+        if !taken.is_empty() {
+            // The removed digests are remembered: a spill that was
+            // queued before the removal must not write them back, but
+            // the spills of the **other** objects must go through.
+            let mut known = self.removed.lock();
+            if known.len() >= REMOVED_TRACKED {
+                // The oldest removals are long past any queued spill.
+                known.clear();
+            }
+            known.extend(taken);
+        }
+        self.publish_usage();
+        (removed, bytes)
+    }
+
+    /// The digests a scope names, and how many objects the scope
+    /// named.
+    ///
+    /// The path and the site scopes are resolved **by label**: the
+    /// catalog knows each object's address, and the address is what
+    /// the scope names. The path scope therefore reaches the path's
+    /// primary slot and every one of its variants — a digest of a
+    /// single object could not (issue #418).
+    fn scope_digests(&self, scope: &CachePurgeScope) -> (Vec<u128>, usize) {
+        match scope {
+            CachePurgeScope::Entry { digest } => {
+                match u128::from_str_radix(digest.trim(), 16) {
+                    Ok(value) => (vec![value], 1),
+                    // A digest that is not one is an object that is
+                    // not there.
+                    Err(_) => (Vec::new(), 1),
+                }
+            }
+            CachePurgeScope::Path { host, path } => {
+                let matching = self
+                    .memory
+                    .snapshot()
+                    .into_iter()
+                    .chain(self.disk.snapshot())
+                    .filter(|entry| entry.label.host == *host && entry.label.path == *path)
+                    .map(|entry| entry.digest)
+                    .collect::<Vec<u128>>();
+                let digests = dedup_digests(matching);
+                let named = digests.len();
+                (digests, named)
+            }
+            CachePurgeScope::Site { domains } => {
+                let matching = self
+                    .memory
+                    .snapshot()
+                    .into_iter()
+                    .chain(self.disk.snapshot())
+                    .filter(|entry| {
+                        // The router's own wildcard rule: a wildcard
+                        // domain covers the hosts under it.
+                        pangolin_core::index::host_matches_domains(domains, &entry.label.host)
+                    })
+                    .map(|entry| entry.digest)
+                    .collect::<Vec<u128>>();
+                let digests = dedup_digests(matching);
+                let named = digests.len();
+                (digests, named)
+            }
+        }
+    }
+
+    /// Drop the cached objects the scope names.
+    ///
+    /// The call is **fail-safe by contract**: an object that is
+    /// already gone is counted as missing, and the rest of the scope
+    /// is still deleted.
+    pub fn purge_scope(&self, scope: &CachePurgeScope) -> CachePurgeResult {
+        let (digests, named) = self.scope_digests(scope);
+        let (removed, bytes) = self.remove_digests(&digests);
+        CachePurgeResult {
+            removed,
+            missing: named.saturating_sub(removed),
+            bytes,
+        }
     }
 
     /// Write the objects the memory tier dropped into the disk tier.
@@ -302,12 +522,18 @@ impl EdgeCacheStorage {
             let inner = counters.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 for victim in spilled {
+                    // The object was removed while the spill waited:
+                    // it must not come back from the background.
+                    if storage.removed.lock().contains(&victim.digest) {
+                        debug!("cache: dropping a spilled object: it was removed");
+                        continue;
+                    }
                     // An entry whose metadata cannot be read is dropped
                     // rather than spilled: the disk copy would be
                     // unreadable too.
                     let Some(meta) = victim.meta else { continue };
                     let hex = key::digest_hex(victim.digest);
-                    match disk.put(&hex, &meta, &victim.body) {
+                    match disk.put(&hex, &victim.stamp, victim.hits, &meta, &victim.body) {
                         Ok(()) => inner.record_eviction(),
                         Err(e) => {
                             inner.record_error();
@@ -344,6 +570,9 @@ impl Storage for EdgeCacheStorage {
             // The entry is served: it earns the second chance of the
             // eviction.
             entry.mark_used();
+            // The per-entry hit counter is a relaxed atomic: the hit
+            // path adds one increment and takes no lock (issue #418).
+            entry.record_hit();
             self.counters.record_hit();
             return Ok(Some((
                 meta,
@@ -380,14 +609,21 @@ impl Storage for EdgeCacheStorage {
                 internal,
                 header,
                 body,
+                label,
+                created,
+                fresh_until,
+                is_primary,
             } => {
                 // A disk hit warms the memory tier: the next read of
                 // this key is served from RAM. An object the tier does
                 // not take is served from here, and the tier is not
                 // touched for it — not even for its write lock.
-                let (entry, spilled) =
-                    self.memory
-                        .entry(digest, (internal, header), Bytes::from(body));
+                let (entry, spilled) = self.memory.entry(
+                    digest,
+                    EntryStamp::new(label, created, fresh_until, is_primary),
+                    (internal, header),
+                    Bytes::from(body),
+                );
                 // The spill is a background write: this hit does not
                 // wait for the disk.
                 self.spill(spilled);
@@ -442,9 +678,22 @@ impl Storage for EdgeCacheStorage {
         // be able to abort the process.
         let mut body = Vec::new();
         let _ = body.try_reserve(self.expected_size(meta));
+        // The label travels with the key: the entry has to know its
+        // own address, and the key is the only place the address
+        // exists at store time (issue #418).
+        let label = Arc::new(key::label(key).cloned().unwrap_or_default());
+        // A key without a variance names the path's **primary slot**;
+        // a key that carries one names a variant.
+        let stamp = EntryStamp::new(
+            label,
+            unix_secs(meta.created()),
+            unix_secs(meta.fresh_until()),
+            key::is_primary(key),
+        );
         Ok(Box::new(EdgeMissHandler {
             storage: self,
             digest,
+            stamp,
             meta: serialized,
             body,
             max_size: self.max_object_size,
@@ -458,32 +707,22 @@ impl Storage for EdgeCacheStorage {
         _trace: &SpanHandle,
     ) -> Result<PurgeOutcome> {
         let digest = u128::from_be_bytes(target.key().combined_bin());
-        let removed_memory = self.memory.remove(digest);
-        // The index answers first: an entry the tier does not hold
-        // costs no I/O at all. Only a key that is there is worth a
-        // trip to the disk.
-        let hex = key::digest_hex(digest);
-        let removed_disk = if self.disk.contains(&hex) {
-            let disk = &self.disk;
-            match tokio::task::spawn_blocking(move || disk.remove(&hex)).await {
-                Ok(removed) => removed,
-                Err(e) => {
-                    self.counters.record_error();
-                    warn!("cache: the cache reader died: {e}");
-                    false
-                }
+        // The removal path is the shared one: the admin's three
+        // scopes go through it as well (issue #418).
+        //
+        // The disk deletion is **blocking I/O**, so it runs on the
+        // blocking pool.
+        let storage = self;
+        let outcome = tokio::task::spawn_blocking(move || storage.remove_digests(&[digest])).await;
+        let removed = match outcome {
+            Ok((removed, _bytes)) => removed,
+            Err(e) => {
+                self.counters.record_error();
+                warn!("cache: the cache reader died: {e}");
+                0
             }
-        } else {
-            false
         };
-        if removed_memory.is_some() || removed_disk {
-            // The generation moves on: a spill that was queued before
-            // the purge is dropped, so the entry the operator removed
-            // does not come back from the background.
-            self.epoch.fetch_add(1, Ordering::Relaxed);
-        }
-        self.publish_usage();
-        if removed_memory.is_some() || removed_disk {
+        if removed > 0 {
             Ok(PurgeOutcome::Purged(None))
         } else {
             Ok(PurgeOutcome::NotFound)
@@ -498,7 +737,8 @@ impl Storage for EdgeCacheStorage {
     ) -> Result<bool> {
         let digest = key::digest(key);
         let serialized = meta.serialize()?;
-        if self.memory.update_meta(digest, &serialized) {
+        let fresh_until = unix_secs(meta.fresh_until());
+        if self.memory.update_meta(digest, &serialized, fresh_until) {
             return Ok(true);
         }
         // The revalidation of an object on the disk rewrites its
@@ -507,17 +747,20 @@ impl Storage for EdgeCacheStorage {
         // blocking pool.
         let hex = key::digest_hex(digest);
         let disk = &self.disk;
-        let updated =
-            match tokio::task::spawn_blocking(move || disk.rewrite_meta(&hex, &serialized)).await {
-                Ok(updated) => updated?,
-                Err(e) => {
-                    self.counters.record_error();
-                    return Error::e_explain(
-                        ErrorType::InternalError,
-                        format!("cache: the cache writer died: {e}"),
-                    );
-                }
-            };
+        let updated = match tokio::task::spawn_blocking(move || {
+            disk.rewrite_meta(&hex, &serialized, fresh_until)
+        })
+        .await
+        {
+            Ok(updated) => updated?,
+            Err(e) => {
+                self.counters.record_error();
+                return Error::e_explain(
+                    ErrorType::InternalError,
+                    format!("cache: the cache writer died: {e}"),
+                );
+            }
+        };
         self.publish_usage();
         Ok(updated)
     }
@@ -590,6 +833,12 @@ struct MemoryEntry {
     /// needs the digest to take the object out of the index and to
     /// name the file it spills to.
     digest: u128,
+    /// The object's own address.
+    ///
+    /// The label is behind a shared pointer: the catalog clones the
+    /// pointer and copies no text while the tier's lock is held
+    /// (issue #418).
+    label: Arc<CacheEntryLabel>,
     /// The serialized metadata. It is behind a lock because a
     /// revalidation rewrites it in place.
     meta: RwLock<(Vec<u8>, Vec<u8>)>,
@@ -607,17 +856,43 @@ struct MemoryEntry {
     /// A ring only grows and a freed slot is reused in place, so the
     /// slot of an entry never moves.
     slot: AtomicU64,
+    /// When the object was created, in unix seconds.
+    created: u64,
+    /// When the object stays fresh until, in unix seconds.
+    ///
+    /// A revalidation rewrites it: the freshness the origin gave the
+    /// new response replaces the old one.
+    fresh_until: AtomicU64,
+    /// When the object was last served, in unix seconds.
+    ///
+    /// The stamp is refreshed at most once a second: a hot key is
+    /// read many times a second, and every one of them would write to
+    /// the entry's cache line (issue #418).
+    last_used: AtomicU64,
+    /// How often the object was served.
+    ///
+    /// A relaxed atomic and no lock: the hit path must not take the
+    /// tier's write lock (issue #418).
+    hits: AtomicU64,
+    /// Whether the object occupies its path's primary slot.
+    is_primary: bool,
 }
 
 impl MemoryEntry {
     /// An entry for `digest`.
-    fn new(digest: u128, meta: (Vec<u8>, Vec<u8>), body: Bytes) -> Self {
+    fn new(digest: u128, stamp: EntryStamp, meta: (Vec<u8>, Vec<u8>), body: Bytes) -> Self {
         Self {
             digest,
+            label: stamp.label,
             meta: RwLock::new(meta),
             body,
             referenced: AtomicBool::new(false),
             slot: AtomicU64::new(SLOT_NONE),
+            created: stamp.created,
+            fresh_until: AtomicU64::new(stamp.fresh_until),
+            last_used: AtomicU64::new(stamp.created),
+            hits: AtomicU64::new(0),
+            is_primary: stamp.is_primary,
         }
     }
 
@@ -646,6 +921,29 @@ impl MemoryEntry {
     /// its bytes in the tier for ever.
     fn mark_used(&self) {
         self.referenced.store(true, Ordering::Relaxed);
+        self.touch();
+    }
+
+    /// Record that the entry was served.
+    ///
+    /// The counter is a relaxed atomic: the hit path adds one
+    /// increment and takes no lock (issue #418).
+    fn record_hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Refresh the entry's last-use stamp, at most once a second.
+    ///
+    /// The stamp is what the catalog sorts by, and it is coarse on
+    /// purpose: a hot key is read many times a second, and every one
+    /// of them would write to the entry's cache line.
+    fn touch(&self) {
+        let now = now_secs();
+        let last = self.last_used.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 1 {
+            return;
+        }
+        self.last_used.store(now, Ordering::Relaxed);
     }
 }
 
@@ -975,10 +1273,11 @@ impl MemoryTier {
     fn entry(
         &self,
         digest: u128,
+        stamp: EntryStamp,
         meta: (Vec<u8>, Vec<u8>),
         body: Bytes,
     ) -> (Arc<MemoryEntry>, Vec<SpilledEntry>) {
-        let entry = Arc::new(MemoryEntry::new(digest, meta, body));
+        let entry = Arc::new(MemoryEntry::new(digest, stamp, meta, body));
         let mut victims = Vec::new();
         {
             let Ok(mut state) = self.state.write() else {
@@ -1033,6 +1332,13 @@ impl MemoryTier {
                 let meta = victim.meta.read().ok().map(|guard| guard.clone());
                 SpilledEntry {
                     digest: victim.digest,
+                    stamp: EntryStamp::new(
+                        victim.label.clone(),
+                        victim.created,
+                        victim.fresh_until.load(Ordering::Relaxed),
+                        victim.is_primary,
+                    ),
+                    hits: victim.hits.load(Ordering::Relaxed),
                     meta,
                     body: victim.body.clone(),
                 }
@@ -1043,8 +1349,14 @@ impl MemoryTier {
 
     /// Store an object, returning the objects that had to be dropped
     /// to stay inside the budget.
-    fn store(&self, digest: u128, meta: (Vec<u8>, Vec<u8>), body: Bytes) -> Vec<SpilledEntry> {
-        let (_entry, spilled) = self.entry(digest, meta, body);
+    fn store(
+        &self,
+        digest: u128,
+        stamp: EntryStamp,
+        meta: (Vec<u8>, Vec<u8>),
+        body: Bytes,
+    ) -> Vec<SpilledEntry> {
+        let (_entry, spilled) = self.entry(digest, stamp, meta, body);
         spilled
     }
 
@@ -1062,7 +1374,10 @@ impl MemoryTier {
     }
 
     /// Rewrite an object's metadata in place.
-    fn update_meta(&self, digest: u128, meta: &(Vec<u8>, Vec<u8>)) -> bool {
+    ///
+    /// The freshness moves with the metadata: a revalidation gives the
+    /// object a new fresh-until, and the catalog has to show it.
+    fn update_meta(&self, digest: u128, meta: &(Vec<u8>, Vec<u8>), fresh_until: u64) -> bool {
         let Ok(state) = self.state.read() else {
             return false;
         };
@@ -1073,7 +1388,33 @@ impl MemoryTier {
             return false;
         };
         *guard = meta.clone();
+        entry.fresh_until.store(fresh_until, Ordering::Relaxed);
         true
+    }
+
+    /// The tier's entries, as a snapshot.
+    ///
+    /// The read lock is held while the **handles** are cloned, and the
+    /// handles are shared pointers: no text is copied while the lock
+    /// is held, so the listing cannot slow a hit down (issue #418).
+    fn snapshot(&self) -> Vec<TierEntry> {
+        let Ok(state) = self.state.read() else {
+            return Vec::new();
+        };
+        state
+            .entries
+            .iter()
+            .map(|(digest, entry)| TierEntry {
+                digest: *digest,
+                label: entry.label.clone(),
+                size: entry.body.len() as u64,
+                created: entry.created,
+                fresh_until: entry.fresh_until.load(Ordering::Relaxed),
+                last_used: entry.last_used.load(Ordering::Relaxed),
+                hits: entry.hits.load(Ordering::Relaxed),
+                is_primary: entry.is_primary,
+            })
+            .collect()
     }
 
     /// Drop every object the tier holds.
@@ -1101,6 +1442,15 @@ impl MemoryTier {
 /// when the object was popped, under the lock that popped it.
 struct SpilledEntry {
     digest: u128,
+    /// The object's own address and its freshness — the disk tier
+    /// persists them.
+    stamp: EntryStamp,
+    /// How often the object was served before it was spilled.
+    ///
+    /// The counter travels with the object: the disk tier is where a
+    /// hot object ends up, and a hot object that loses its count on
+    /// the way is the one the operator wants to see (issue #418).
+    hits: u64,
     /// The serialized metadata, or `None` when it could not be read
     /// (a poisoned lock) — such an object cannot be spilled.
     meta: Option<(Vec<u8>, Vec<u8>)>,
@@ -1141,6 +1491,14 @@ enum DiskEntry {
         internal: Vec<u8>,
         header: Vec<u8>,
         body: Vec<u8>,
+        /// The object's own address.
+        label: Arc<CacheEntryLabel>,
+        /// When the object was created, in unix seconds.
+        created: u64,
+        /// When the object stays fresh until, in unix seconds.
+        fresh_until: u64,
+        /// Whether the object occupies its path's primary slot.
+        is_primary: bool,
     },
     /// The entry's metadata; the body is too big for the memory tier
     /// and is streamed from the disk.
@@ -1158,7 +1516,7 @@ enum DiskEntry {
 /// What the disk tier knows about its files.
 #[derive(Default)]
 struct DiskIndex {
-    entries: HashMap<String, DiskEntryRow>,
+    entries: HashMap<String, Arc<DiskEntryRow>>,
     /// The eviction order: the largest file first, and the oldest
     /// within the same size.
     ///
@@ -1171,30 +1529,73 @@ struct DiskIndex {
 }
 
 /// One file of the disk tier.
+///
+/// The row is behind a shared pointer: the hit counter and the
+/// last-use stamp are atomics inside it, so the hit path can record a
+/// use without taking the index's write lock (issue #418).
 struct DiskEntryRow {
+    /// The bytes the file occupies.
+    ///
+    /// The file is the body **and** the metadata, so this is the
+    /// tier's occupancy — what the budget and the eviction order
+    /// count.
     size: u64,
-    last_used: u64,
+    /// The bytes the object's body occupies.
+    ///
+    /// This is the object's own size: the metadata file is the
+    /// tier's overhead, not the object's. The catalog shows this one
+    /// (issue #418).
+    body_size: u64,
+    /// When the file was last used, in nanoseconds since the epoch.
+    ///
+    /// The stamp is written at most once a second: a hot key is read
+    /// many times a second, and every one of them would take the
+    /// index's write lock.
+    last_used: AtomicU64,
+    /// The object's own address.
+    label: Arc<CacheEntryLabel>,
+    /// When the object was created, in unix seconds.
+    created: u64,
+    /// When the object stays fresh until, in unix seconds.
+    fresh_until: u64,
+    /// Whether the object occupies its path's primary slot.
+    is_primary: bool,
+    /// How often the object was served.
+    ///
+    /// A relaxed atomic and no lock: the hit path must not take the
+    /// index's write lock.
+    hits: AtomicU64,
 }
 
 impl DiskIndex {
     /// Record a file, returning the entry it replaced.
-    fn insert(&mut self, digest: String, size: u64, last_used: u64) -> Option<DiskEntryRow> {
-        let replaced = self
-            .entries
-            .insert(digest.clone(), DiskEntryRow { size, last_used });
+    fn insert(&mut self, digest: String, row: DiskEntryRow) -> Option<Arc<DiskEntryRow>> {
+        let row = Arc::new(row);
+        let order_key = (
+            Reverse(row.size),
+            row.last_used.load(Ordering::Relaxed),
+            digest.clone(),
+        );
+        let replaced = self.entries.insert(digest.clone(), row);
         if let Some(old) = &replaced {
-            self.order
-                .remove(&(Reverse(old.size), old.last_used, digest.clone()));
+            self.order.remove(&(
+                Reverse(old.size),
+                old.last_used.load(Ordering::Relaxed),
+                digest.clone(),
+            ));
         }
-        self.order.insert((Reverse(size), last_used, digest));
+        self.order.insert(order_key);
         replaced
     }
 
     /// Forget a file, returning what it was.
-    fn remove(&mut self, digest: &str) -> Option<DiskEntryRow> {
+    fn remove(&mut self, digest: &str) -> Option<Arc<DiskEntryRow>> {
         let old = self.entries.remove(digest)?;
-        self.order
-            .remove(&(Reverse(old.size), old.last_used, digest.to_string()));
+        self.order.remove(&(
+            Reverse(old.size),
+            old.last_used.load(Ordering::Relaxed),
+            digest.to_string(),
+        ));
         Some(old)
     }
 
@@ -1204,12 +1605,10 @@ impl DiskIndex {
             return;
         };
         let size = entry.size;
-        let old_used = entry.last_used;
+        let old_used = entry.last_used.load(Ordering::Relaxed);
         self.order
             .remove(&(Reverse(size), old_used, digest.to_string()));
-        if let Some(entry) = self.entries.get_mut(digest) {
-            entry.last_used = last_used;
-        }
+        entry.last_used.store(last_used, Ordering::Relaxed);
         self.order
             .insert((Reverse(size), last_used, digest.to_string()));
     }
@@ -1297,6 +1696,11 @@ impl DiskTier {
     /// A `.meta` file and a `.body` file of the same digest are one
     /// entry; either of them alone is the leftover of a write that
     /// was killed.
+    ///
+    /// A `.meta` file of a **previous format** is discarded with its
+    /// body: the label has to survive a restart, and an entry of the
+    /// old format has no address — the same precedent as the change
+    /// from the `.bin` format (issue #418).
     fn sweep_shard(&self, shard: &Path, opened: u64) {
         let Ok(files) = fs::read_dir(shard) else {
             return;
@@ -1338,13 +1742,35 @@ impl DiskTier {
                 self.remove_entry_file(meta_path);
                 continue;
             };
+            // The header is a bounded prefix: the fixed header and
+            // the label. The pingora blocks are never parsed by the
+            // sweep — it has no use for them.
+            let Some(header) = read_meta_header(meta_path) else {
+                // A file of a format this gateway does not know: the
+                // pair is discarded.
+                self.remove_entry_file(meta_path);
+                self.remove_entry_file(body_path);
+                continue;
+            };
             let Ok(meta) = fs::metadata(meta_path) else {
                 continue;
             };
             let Ok(body) = fs::metadata(body_path) else {
                 continue;
             };
-            self.index_entry(digest.clone(), meta.len() + body.len(), opened);
+            self.index_entry(
+                digest.clone(),
+                DiskEntryRow {
+                    size: meta.len() + body.len(),
+                    body_size: body.len(),
+                    last_used: AtomicU64::new(opened),
+                    label: Arc::new(header.label),
+                    created: header.created,
+                    fresh_until: header.fresh_until,
+                    is_primary: header.is_primary,
+                    hits: AtomicU64::new(0),
+                },
+            );
         }
         for (digest, body_path) in &bodies {
             if !metas.contains_key(digest) {
@@ -1414,11 +1840,22 @@ impl DiskTier {
     }
 
     /// Record a file in the index.
-    fn index_entry(&self, digest: String, size: u64, last_used: u64) {
+    fn index_entry(&self, digest: String, row: DiskEntryRow) {
         let Some(mut index) = self.write_index() else {
             return;
         };
-        if let Some(old) = index.insert(digest, size, last_used) {
+        let size = row.size;
+        // The object's hit count never goes down: a revalidation does
+        // not un-serve the object, and a spill carries the count the
+        // memory tier accumulated (issue #418).
+        let hits = index
+            .entries
+            .get(&digest)
+            .map(|old| old.hits.load(Ordering::Relaxed))
+            .unwrap_or(0)
+            + row.hits.load(Ordering::Relaxed);
+        row.hits.store(hits, Ordering::Relaxed);
+        if let Some(old) = index.insert(digest, row) {
             self.bytes.fetch_sub(old.size, Ordering::Relaxed);
             self.entries.fetch_sub(1, Ordering::Relaxed);
         }
@@ -1427,23 +1864,22 @@ impl DiskTier {
     }
 
     /// Forget a file.
-    fn forget(&self, digest: &str) {
-        let Some(mut index) = self.write_index() else {
-            return;
-        };
-        if let Some(old) = index.remove(digest) {
-            self.bytes.fetch_sub(old.size, Ordering::Relaxed);
-            self.entries.fetch_sub(1, Ordering::Relaxed);
-        }
+    fn forget(&self, digest: &str) -> Option<Arc<DiskEntryRow>> {
+        let mut index = self.write_index()?;
+        let old = index.remove(digest)?;
+        self.bytes.fetch_sub(old.size, Ordering::Relaxed);
+        self.entries.fetch_sub(1, Ordering::Relaxed);
+        Some(old)
     }
 
-    /// Mark a file as used, so it is the last one evicted.
+    /// Record a use of the file: the hit counter goes up, and the
+    /// eviction order's stamp is refreshed.
     ///
-    /// The stamp is written at most once a second: a hot key is read
-    /// many times a second, and every one of them would take the
-    /// index's write lock. The reader checks the stamp under the read
-    /// lock and only takes the write lock when it is old enough.
-    fn touch(&self, digest: &str) {
+    /// The counter is a relaxed atomic inside the row, so the hit
+    /// path adds one increment and takes no lock. The stamp is
+    /// written at most once a second: the reader checks it under the
+    /// read lock and only takes the write lock when it is old enough.
+    fn record_use(&self, digest: &str) {
         let now = now_nanos();
         {
             let Some(index) = self.read_index() else {
@@ -1452,7 +1888,10 @@ impl DiskTier {
             let Some(entry) = index.entries.get(digest) else {
                 return;
             };
-            if now.saturating_sub(entry.last_used) < TOUCH_INTERVAL.as_nanos() as u64 {
+            entry.hits.fetch_add(1, Ordering::Relaxed);
+            if now.saturating_sub(entry.last_used.load(Ordering::Relaxed))
+                < TOUCH_INTERVAL.as_nanos() as u64
+            {
                 return;
             }
         }
@@ -1460,6 +1899,36 @@ impl DiskTier {
             return;
         };
         index.touch(digest, now);
+    }
+
+    /// The tier's entries, as a snapshot.
+    ///
+    /// The read lock is held while the **handles** are cloned, and the
+    /// handles are shared pointers: no text is copied while the lock
+    /// is held, so the listing cannot slow a hit down (issue #418).
+    fn snapshot(&self) -> Vec<TierEntry> {
+        let Some(index) = self.read_index() else {
+            return Vec::new();
+        };
+        index
+            .entries
+            .iter()
+            .filter_map(|(digest, row)| {
+                let value = u128::from_str_radix(digest, 16).ok()?;
+                Some(TierEntry {
+                    digest: value,
+                    label: row.label.clone(),
+                    // The object's own size: the metadata file is the
+                    // tier's overhead, not the object's.
+                    size: row.body_size,
+                    created: row.created,
+                    fresh_until: row.fresh_until,
+                    last_used: nanos_to_secs(row.last_used.load(Ordering::Relaxed)),
+                    hits: row.hits.load(Ordering::Relaxed),
+                    is_primary: row.is_primary,
+                })
+            })
+            .collect()
     }
 
     /// Read an entry.
@@ -1482,15 +1951,18 @@ impl DiskTier {
         let Ok(bytes) = fs::read(meta_path_for(root, digest)) else {
             return DiskEntry::Missing;
         };
-        let Some((internal, header, body_len)) = decode_meta(&bytes) else {
+        let Some(decoded) = decode_meta(&bytes) else {
             self.remove(digest);
             return DiskEntry::Damaged;
         };
-        let Ok(meta) = CacheMeta::deserialize(&internal, &header) else {
+        let Ok(meta) = CacheMeta::deserialize(&decoded.internal, &decoded.header_block) else {
             self.remove(digest);
             return DiskEntry::Damaged;
         };
-        self.touch(digest);
+        // The entry was served: the counter goes up and the eviction
+        // order's stamp is refreshed.
+        self.record_use(digest);
+        let body_len = decoded.header.body_len;
         if body_len <= memory_max {
             // The body fits the memory tier: read it whole.
             let Ok(body) = fs::read(body_path_for(root, digest)) else {
@@ -1507,9 +1979,13 @@ impl DiskTier {
             }
             return DiskEntry::Whole {
                 meta,
-                internal,
-                header,
+                internal: decoded.internal,
+                header: decoded.header_block,
                 body,
+                label: Arc::new(decoded.header.label),
+                created: decoded.header.created,
+                fresh_until: decoded.header.fresh_until,
+                is_primary: decoded.header.is_primary,
             };
         }
         // The body is too big for the memory tier: it is streamed
@@ -1540,7 +2016,14 @@ impl DiskTier {
     /// written first: the metadata that names it appears only after
     /// the body is complete, so a reader never sees half an entry.
     /// Both writes go to a temporary file that is renamed into place.
-    fn put(&self, digest: &str, meta: &(Vec<u8>, Vec<u8>), body: &[u8]) -> Result<()> {
+    fn put(
+        &self,
+        digest: &str,
+        stamp: &EntryStamp,
+        hits: u64,
+        meta: &(Vec<u8>, Vec<u8>),
+        body: &[u8],
+    ) -> Result<()> {
         let Some(root) = self.root.as_ref() else {
             // The disk tier is off: the entry is simply not stored.
             return Ok(());
@@ -1560,9 +2043,28 @@ impl DiskTier {
         }
         let body_size = self.write_file(&dir, &format!("{digest}.body"), body)?;
         // The metadata names the body: it is written after it.
-        let encoded = encode_meta(meta, body_size as u64);
+        let encoded = encode_meta(
+            &stamp.label,
+            stamp.created,
+            stamp.fresh_until,
+            stamp.is_primary,
+            meta,
+            body_size as u64,
+        );
         let meta_size = self.write_file(&dir, &format!("{digest}.meta"), &encoded)?;
-        self.index_entry(digest.to_string(), body_size + meta_size, now_nanos());
+        self.index_entry(
+            digest.to_string(),
+            DiskEntryRow {
+                size: body_size + meta_size,
+                body_size: body_size as u64,
+                last_used: AtomicU64::new(now_nanos()),
+                label: stamp.label.clone(),
+                created: stamp.created,
+                fresh_until: stamp.fresh_until,
+                is_primary: stamp.is_primary,
+                hits: AtomicU64::new(hits),
+            },
+        );
         self.enforce_budget();
         Ok(())
     }
@@ -1597,17 +2099,24 @@ impl DiskTier {
     /// The body is not read and not written: the revalidation of a
     /// big object must not cost a copy of it. The old metadata says
     /// how big the body is — the new metadata says the same.
-    fn rewrite_meta(&self, digest: &str, meta: &(Vec<u8>, Vec<u8>)) -> Result<bool> {
+    ///
+    /// The **label** is kept: the rewrite reads the entry's header and
+    /// writes it back with the new pingora blocks and the new
+    /// freshness. An entry that lost its address could not be listed
+    /// any more (issue #418).
+    fn rewrite_meta(
+        &self,
+        digest: &str,
+        meta: &(Vec<u8>, Vec<u8>),
+        fresh_until: u64,
+    ) -> Result<bool> {
         let Some(root) = self.root.as_ref() else {
             return Ok(false);
         };
         if !is_digest(digest) {
             return Ok(false);
         }
-        let Ok(bytes) = fs::read(meta_path_for(root, digest)) else {
-            return Ok(false);
-        };
-        let Some((_, _, _)) = decode_meta(&bytes) else {
+        let Some(header) = read_meta_header(&meta_path_for(root, digest)) else {
             return Ok(false);
         };
         // The body must be there: an entry whose body was removed is
@@ -1616,33 +2125,59 @@ impl DiskTier {
             return Ok(false);
         };
         let dir = root.join(&digest[..2]);
-        let encoded = encode_meta(meta, body.len());
+        let encoded = encode_meta(
+            &header.label,
+            header.created,
+            fresh_until,
+            header.is_primary,
+            meta,
+            body.len(),
+        );
         let meta_size = self.write_file(&dir, &format!("{digest}.meta"), &encoded)?;
-        self.index_entry(digest.to_string(), body.len() + meta_size, now_nanos());
+        self.index_entry(
+            digest.to_string(),
+            DiskEntryRow {
+                size: body.len() + meta_size,
+                body_size: body.len(),
+                last_used: AtomicU64::new(now_nanos()),
+                label: Arc::new(header.label),
+                created: header.created,
+                fresh_until,
+                is_primary: header.is_primary,
+                hits: AtomicU64::new(0),
+            },
+        );
         self.enforce_budget();
         Ok(true)
     }
 
     /// Delete an entry: both of its files.
-    fn remove(&self, digest: &str) -> bool {
+    ///
+    /// The answer is the entry's size when the tier held it, and
+    /// `None` when it did not: the caller counts the objects it
+    /// removed, and an object that is already gone is not one of them.
+    fn remove(&self, digest: &str) -> Option<u64> {
         if !is_digest(digest) {
-            return false;
+            return None;
         }
-        let Some(root) = self.root.as_ref() else {
-            return false;
-        };
-        let mut removed = false;
+        let root = self.root.as_ref()?;
+        let mut deleted = false;
         for path in [meta_path_for(root, digest), body_path_for(root, digest)] {
             match fs::remove_file(&path) {
-                Ok(()) => removed = true,
+                Ok(()) => deleted = true,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
                     debug!("cache: cannot delete {}: {e}", path.display());
                 }
             }
         }
-        self.forget(digest);
-        removed
+        let row = self.forget(digest);
+        match (deleted, row) {
+            (true, Some(row)) => Some(row.body_size),
+            (true, None) => Some(0),
+            (false, Some(row)) => Some(row.body_size),
+            (false, None) => None,
+        }
     }
 
     /// Drop the biggest files until the tier is inside its budget.
@@ -1716,44 +2251,185 @@ impl DiskTier {
     }
 }
 
+/// The header of an entry's metadata file.
+///
+/// The header carries what the operator reads and what the startup
+/// sweep needs: the object's **address**, the length of the body, the
+/// creation time and the fresh-until time. The two pingora blocks
+/// follow it, unchanged (issue #418).
+#[derive(Debug, Clone)]
+struct MetaHeader {
+    /// The object's address.
+    label: CacheEntryLabel,
+    /// The length of the body.
+    body_len: u64,
+    /// When the object was created, in unix seconds.
+    created: u64,
+    /// When the object stays fresh until, in unix seconds.
+    fresh_until: u64,
+    /// Whether the object occupies its path's primary slot.
+    is_primary: bool,
+}
+
+/// An entry's metadata file, decoded.
+struct DecodedMeta {
+    /// The header.
+    header: MetaHeader,
+    /// pingora's internal metadata block.
+    internal: Vec<u8>,
+    /// pingora's response-header block.
+    header_block: Vec<u8>,
+}
+
 /// The bytes of an entry's metadata file.
 ///
-/// The header is the magic, the two metadata lengths and the length of
-/// the body: the reader learns the size of the body from it, without
-/// opening the body file.
-fn encode_meta(meta: &(Vec<u8>, Vec<u8>), body_len: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(META_HEADER_LEN + meta.0.len() + meta.1.len());
+/// The layout is the magic, the version, the flags, the label's
+/// length, the length of the body, the creation time, the fresh-until
+/// time, the two metadata lengths, the label and the two pingora
+/// blocks. The label sits at the front, so the startup sweep reads a
+/// bounded prefix and never parses the pingora blocks.
+fn encode_meta(
+    label: &CacheEntryLabel,
+    created: u64,
+    fresh_until: u64,
+    is_primary: bool,
+    meta: &(Vec<u8>, Vec<u8>),
+    body_len: u64,
+) -> Vec<u8> {
+    let label_bytes = encode_label(label);
+    let mut out =
+        Vec::with_capacity(META_HEADER_LEN + label_bytes.len() + meta.0.len() + meta.1.len());
     out.extend_from_slice(&META_MAGIC);
+    out.push(META_VERSION);
+    out.push(if is_primary { META_FLAG_PRIMARY } else { 0 });
+    out.extend_from_slice(&(label_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body_len.to_le_bytes());
+    out.extend_from_slice(&created.to_le_bytes());
+    out.extend_from_slice(&fresh_until.to_le_bytes());
     out.extend_from_slice(&(meta.0.len() as u32).to_le_bytes());
     out.extend_from_slice(&(meta.1.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body_len.to_le_bytes());
+    out.extend_from_slice(&label_bytes);
     out.extend_from_slice(&meta.0);
     out.extend_from_slice(&meta.1);
     out
 }
 
-/// The metadata of an entry, read from its metadata file.
+/// The bytes of an entry's label.
 ///
-/// `None` when the file is not one of ours: the magic is wrong, the
-/// header is too short, or the metadata does not fit in it.
-fn decode_meta(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u64)> {
-    if bytes.len() < META_HEADER_LEN || bytes[..4] != META_MAGIC {
+/// The three components are length-prefixed, so no separator can be
+/// ambiguous: a path may hold any byte a URL may hold.
+fn encode_label(label: &CacheEntryLabel) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        LABEL_HEADER_LEN + label.host.len() + label.path.len() + label.encoding.len(),
+    );
+    out.extend_from_slice(&(label.host.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(label.path.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(label.encoding.len() as u32).to_le_bytes());
+    out.extend_from_slice(label.host.as_bytes());
+    out.extend_from_slice(label.path.as_bytes());
+    out.extend_from_slice(label.encoding.as_bytes());
+    out
+}
+
+/// The label in a label block.
+///
+/// `None` when the block is too short or does not hold valid UTF-8.
+fn decode_label(bytes: &[u8]) -> Option<CacheEntryLabel> {
+    if bytes.len() < LABEL_HEADER_LEN {
         return None;
     }
-    let internal_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
-    let header_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
-    let body_len = u64::from_le_bytes(bytes[12..20].try_into().ok()?);
+    let host_len = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let path_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let encoding_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
     // The lengths come out of the file: their sum must not overflow,
-    // or the slice below would panic on a corrupt entry.
-    let head = META_HEADER_LEN
-        .checked_add(internal_len)
-        .and_then(|head| head.checked_add(header_len))?;
+    // or the slices below would panic on a corrupt entry.
+    let head = LABEL_HEADER_LEN
+        .checked_add(host_len)?
+        .checked_add(path_len)?
+        .checked_add(encoding_len)?;
     if bytes.len() < head {
         return None;
     }
-    let internal = bytes[META_HEADER_LEN..META_HEADER_LEN + internal_len].to_vec();
-    let header = bytes[META_HEADER_LEN + internal_len..head].to_vec();
-    Some((internal, header, body_len))
+    let host_end = LABEL_HEADER_LEN + host_len;
+    let path_end = host_end + path_len;
+    let host = std::str::from_utf8(&bytes[LABEL_HEADER_LEN..host_end]).ok()?;
+    let path = std::str::from_utf8(&bytes[host_end..path_end]).ok()?;
+    let encoding = std::str::from_utf8(&bytes[path_end..head]).ok()?;
+    Some(CacheEntryLabel::new(host, path, encoding))
+}
+
+/// The header of an entry's metadata file, read from the file itself.
+///
+/// The read is a **bounded prefix**: the fixed header and the label.
+/// The pingora blocks are not read and not parsed — the sweep has no
+/// use for them, and a file of the previous format is rejected by the
+/// magic before anything is allocated for it.
+fn read_meta_header(path: &Path) -> Option<MetaHeader> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut fixed = [0u8; META_HEADER_LEN];
+    file.read_exact(&mut fixed).ok()?;
+    if fixed[..4] != META_MAGIC || fixed[4] != META_VERSION {
+        return None;
+    }
+    let flags = fixed[5];
+    let label_len = u32::from_le_bytes(fixed[6..10].try_into().ok()?) as usize;
+    if label_len > MAX_LABEL_LEN {
+        return None;
+    }
+    let body_len = u64::from_le_bytes(fixed[10..18].try_into().ok()?);
+    let created = u64::from_le_bytes(fixed[18..26].try_into().ok()?);
+    let fresh_until = u64::from_le_bytes(fixed[26..34].try_into().ok()?);
+    let mut label_bytes = vec![0u8; label_len];
+    file.read_exact(&mut label_bytes).ok()?;
+    let label = decode_label(&label_bytes)?;
+    Some(MetaHeader {
+        label,
+        body_len,
+        created,
+        fresh_until,
+        is_primary: flags & META_FLAG_PRIMARY != 0,
+    })
+}
+
+/// The metadata of an entry, read from its metadata file.
+///
+/// `None` when the file is not one of ours: the magic is wrong, the
+/// version is one we do not know, the header is too short, or the
+/// blocks do not fit in it.
+fn decode_meta(bytes: &[u8]) -> Option<DecodedMeta> {
+    if bytes.len() < META_HEADER_LEN || bytes[..4] != META_MAGIC || bytes[4] != META_VERSION {
+        return None;
+    }
+    let flags = bytes[5];
+    let label_len = u32::from_le_bytes(bytes[6..10].try_into().ok()?) as usize;
+    let body_len = u64::from_le_bytes(bytes[10..18].try_into().ok()?);
+    let created = u64::from_le_bytes(bytes[18..26].try_into().ok()?);
+    let fresh_until = u64::from_le_bytes(bytes[26..34].try_into().ok()?);
+    let internal_len = u32::from_le_bytes(bytes[34..38].try_into().ok()?) as usize;
+    let header_len = u32::from_le_bytes(bytes[38..42].try_into().ok()?) as usize;
+    // The lengths come out of the file: their sum must not overflow,
+    // or the slices below would panic on a corrupt entry.
+    let label_end = META_HEADER_LEN.checked_add(label_len)?;
+    let head = label_end
+        .checked_add(internal_len)?
+        .checked_add(header_len)?;
+    if bytes.len() < head {
+        return None;
+    }
+    let label = decode_label(&bytes[META_HEADER_LEN..label_end])?;
+    let internal = bytes[label_end..label_end + internal_len].to_vec();
+    let header_block = bytes[label_end + internal_len..head].to_vec();
+    Some(DecodedMeta {
+        header: MetaHeader {
+            label,
+            body_len,
+            created,
+            fresh_until,
+            is_primary: flags & META_FLAG_PRIMARY != 0,
+        },
+        internal,
+        header_block,
+    })
 }
 
 /// Write bytes to a file.
@@ -1778,6 +2454,21 @@ fn is_digest(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// The digests, without the repeats.
+///
+/// An object that sits in both tiers is listed twice by the two
+/// snapshots; it is one object, and it is removed once.
+fn dedup_digests(digests: Vec<u128>) -> Vec<u128> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(digests.len());
+    for digest in digests {
+        if seen.insert(digest) {
+            out.push(digest);
+        }
+    }
+    out
+}
+
 /// The current time in nanoseconds since the epoch.
 ///
 /// The disk tier's eviction order breaks a tie between two files of
@@ -1788,6 +2479,29 @@ fn now_nanos() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// The current time in unix seconds.
+///
+/// The catalog shows the age and the freshness of an object, and a
+/// second is the resolution an operator reads them at.
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The unix seconds a nanosecond stamp names.
+fn nanos_to_secs(nanos: u64) -> u64 {
+    nanos / 1_000_000_000
+}
+
+/// The unix seconds a time names.
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
@@ -2008,6 +2722,8 @@ impl HandleHit for EdgeHitHandler {
 struct EdgeMissHandler {
     storage: &'static EdgeCacheStorage,
     digest: u128,
+    /// The object's own address and its freshness.
+    stamp: EntryStamp,
     meta: (Vec<u8>, Vec<u8>),
     body: Vec<u8>,
     max_size: usize,
@@ -2031,7 +2747,7 @@ impl HandleMiss for EdgeMissHandler {
         // A failed write is reported, but it never fails the request:
         // the response has already been sent to the client.
         self.storage
-            .commit(self.digest, self.meta, self.body)
+            .commit(self.digest, self.stamp, self.meta, self.body)
             .await?;
         Ok(MissFinishType::Created(size))
     }

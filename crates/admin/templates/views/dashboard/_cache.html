@@ -5,7 +5,10 @@
    number, so a test can read it without scraping the rendered cell. #}
 <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4 md:p-5">
   <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
-    <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("cache.title") }}</h2>
+    <div class="flex items-center gap-2">
+      <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("cache.title") }}</h2>
+      <a href="/cache" class="text-xs font-medium text-accent-600 hover:underline dark:text-accent-400">{{ lang.t("cache.open_page") }}</a>
+    </div>
     <button hx-post="/cache/clear"
             hx-vals='{"_csrf": "__CSRF__"}'
             hx-swap="none"

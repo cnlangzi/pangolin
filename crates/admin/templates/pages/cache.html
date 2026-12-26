@@ -1,0 +1,81 @@
+{% extends "layouts/base.html" %}
+
+{% block title %}{{ lang.t("cache.title") }} — Pangolin{% endblock %}
+
+{% block content %}
+<main class="min-w-0 w-full px-4 py-6 md:px-6 lg:px-8">
+  {# ── Page toolbar ──────────────────────────────────────────────── #}
+  <div class="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+    <div>
+      <h1 class="text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">{{ lang.t("cache.title") }}</h1>
+      <p class="text-slate-600 dark:text-slate-300 text-sm md:text-base mt-1">
+        {{ lang.t("cache.subtitle") }}
+      </p>
+    </div>
+    {# The clear empties the whole cache: the table below has to show
+       it. The endpoint answers with JSON, so the table is fetched
+       again once the request is done — with the filters the operator
+       is looking at. #}
+    <button hx-post="/cache/clear"
+            hx-vals='{"_csrf": "{{ csrf_token }}"}'
+            hx-swap="none"
+            hx-confirm="{{ lang.t("cache.clear_confirm") }}"
+            hx-on::after-request="htmx.ajax('GET', '/api/cache/entries' + window.location.search, {target: '#cache-entries', swap: 'innerHTML'})"
+            class="px-3 py-1.5 rounded-lg text-sm font-medium border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
+      {{ lang.t("cache.clear") }}
+    </button>
+  </div>
+
+  {% if !cache_enabled %}
+  <div role="note" class="mb-4 flex items-start gap-3 rounded-lg border-l-4 border-amber-500 bg-amber-50 dark:bg-amber-900/20 px-4 py-3 text-sm text-amber-900 dark:text-amber-100">
+    {{ lang.t("cache.disabled") }}
+  </div>
+  {% endif %}
+
+  {# ── Filters ───────────────────────────────────────────────────── #}
+  {# The filters are a plain GET form: they survive a reload and a
+     shared link. #}
+  <form method="GET" action="/cache" class="mb-4 flex flex-wrap items-end gap-3">
+    <div>
+      <label for="cache-filter-host" class="block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400 mb-1">{{ lang.t("cache.filter_host") }}</label>
+      <input id="cache-filter-host" type="text" name="host" value="{{ filter_host }}"
+             placeholder="{{ lang.t("cache.filter_host_placeholder") }}"
+             class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 text-sm text-slate-900 dark:text-white">
+    </div>
+    <div>
+      <label for="cache-filter-path" class="block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400 mb-1">{{ lang.t("cache.filter_path") }}</label>
+      <input id="cache-filter-path" type="text" name="path" value="{{ filter_path }}"
+             placeholder="{{ lang.t("cache.filter_path_placeholder") }}"
+             class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 text-sm text-slate-900 dark:text-white">
+    </div>
+    <div>
+      <label for="cache-filter-tier" class="block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400 mb-1">{{ lang.t("cache.filter_tier") }}</label>
+      <select id="cache-filter-tier" name="tier"
+              class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 text-sm text-slate-900 dark:text-white">
+        <option value="" {% if filter_tier == "" %}selected{% endif %}>{{ lang.t("cache.filter_tier_all") }}</option>
+        <option value="memory" {% if filter_tier == "memory" %}selected{% endif %}>{{ lang.t("cache.tier_memory") }}</option>
+        <option value="disk" {% if filter_tier == "disk" %}selected{% endif %}>{{ lang.t("cache.tier_disk") }}</option>
+      </select>
+    </div>
+    <div>
+      <label for="cache-filter-sort" class="block text-xs font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400 mb-1">{{ lang.t("cache.filter_sort") }}</label>
+      <select id="cache-filter-sort" name="sort"
+              class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 text-sm text-slate-900 dark:text-white">
+        <option value="size" {% if filter_sort == "size" %}selected{% endif %}>{{ lang.t("cache.filter_sort_size") }}</option>
+        <option value="last_used" {% if filter_sort == "last_used" %}selected{% endif %}>{{ lang.t("cache.filter_sort_last_used") }}</option>
+      </select>
+    </div>
+    <button type="submit"
+            class="px-3 py-1.5 rounded-lg text-sm font-medium border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
+      {{ lang.t("cache.filter_apply") }}
+    </button>
+  </form>
+
+  {# ── The catalog table ─────────────────────────────────────────── #}
+  {# The region is the swap target of the delete buttons: a deletion
+     answers with the refreshed table. #}
+  <div id="cache-entries">
+    {% include "views/cache/_entries.html" %}
+  </div>
+</main>
+{% endblock %}

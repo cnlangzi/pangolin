@@ -28,6 +28,9 @@ pub mod routes;
 pub mod state;
 pub mod templates;
 
+#[cfg(test)]
+mod tests;
+
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -294,6 +297,14 @@ pub async fn handle(
         // The clear empties the cache; the card shows what the cache
         // is doing. The CSRF check above covers the POST.
         ("cache/clear", "POST") => routes::cache::handle_clear(&app).await?,
+        // ── The edge cache's catalog (issue #418) ───────────────────
+        // The page lists the cached objects; the purge removes one
+        // entry, one path or one site. The CSRF check above covers
+        // the POST.
+        ("cache", "GET") => routes::cache::render(&app, &csrf_token, &merged_params, lang).await?,
+        ("cache/purge", "POST") => {
+            routes::cache::handle_purge(&app, &csrf_token, &merged_params, lang).await?
+        }
         // ── Rate limits + IP rules (issue #117) ───────────────────
         ("ratelimit", "GET") => {
             routes::ratelimit::render(
@@ -497,6 +508,11 @@ pub async fn handle(
                     // (issue #260). The button needs the CSRF token,
                     // so the fragment carries a substituted one.
                     routes::cache::api_card(&app, &csrf_token, lang).await?
+                } else if rest == "cache/entries" && method == "GET" {
+                    // The catalog table of the /cache page (issue
+                    // #418). The delete buttons need the CSRF token,
+                    // so the fragment carries a substituted one.
+                    routes::cache::api_entries(&app, &csrf_token, &merged_params, lang).await?
                 } else if rest == "logs/referers/summary" && method == "GET" {
                     // The polled summary region of `/logs/referers`:
                     // the same partial the page inlined, scoped to the
@@ -808,11 +824,32 @@ pub fn render_with_assets(html: String) -> String {
 /// session CSRF token. Templates use this to embed a hidden field in every
 /// POST/PUT/DELETE form, enabling CSRF protection on mutating actions.
 pub fn render_with_csrf(html: String, csrf: &str) -> String {
-    // Escape the CSRF token for safe inclusion in HTML attribute values.
-    // Hex-encoded tokens only contain [0-9a-f] so escaping is a no-op, but
-    // we still apply minimal sanitisation for defence in depth.
-    let safe: String = csrf.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    html.replace("__CSRF__", &safe)
+    let safe = safe_csrf(csrf);
+    // The placeholder is replaced **only where the templates put a
+    // token**: the hidden field of a form — recognised by its
+    // `name="_csrf"` — and the `hx-vals` of a button.
+    //
+    // A blind replacement would also hit the text a page renders
+    // from the data it holds: the cache catalog renders the paths the
+    // clients asked for, and a path that carries the literal
+    // `__CSRF__` would have the session's token written into it —
+    // into the page and into the URL the row's button posts to
+    // (issue #418).
+    html.replace(
+        "name=\"_csrf\" value=\"__CSRF__\"",
+        &format!("name=\"_csrf\" value=\"{safe}\""),
+    )
+    .replace("\"_csrf\": \"__CSRF__\"", &format!("\"_csrf\": \"{safe}\""))
+    .replace("\"_csrf\":\"__CSRF__\"", &format!("\"_csrf\":\"{safe}\""))
+}
+
+/// The CSRF token, stripped of everything but alphanumerics.
+///
+/// The token is embedded in an HTML attribute and in a JSON string:
+/// hex-encoded tokens only contain [0-9a-f], so the filter is a no-op
+/// — but it is applied anyway, for defence in depth.
+pub fn safe_csrf(csrf: &str) -> String {
+    csrf.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }
 
 /// Apply both asset URL and CSRF placeholder substitution.

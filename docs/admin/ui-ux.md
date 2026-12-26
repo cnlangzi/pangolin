@@ -246,6 +246,7 @@ the menu sits at the bottom of the sidebar.
 | **Form** | `/sites/new`, `/domains/new`, `/dns/new`, `/tun/new`, `/certs/new` | the form header, the error summary, the form body (§4) |
 | **Summary** | `/` (Overview), `/traffic` (Traffic), `/ratelimit` (Rate limiting) | a grid of widgets, each polled or static |
 | **Log** | `/logs`, `/logs/access/history`, `/logs/access/stats`, `/logs/bots`, `/logs/referers`, `/logs/tun` | live counters plus a table or a stream |
+| **Catalog** | `/cache` (Edge cache) | a filter row, a table of the cached objects, the pagination and the per-row delete actions |
 | **Login** | `/login` | a centred brand stack and the sign-in card; the language switcher sits in the page corner |
 
 This document describes the **form** pages in full. The other types
@@ -270,6 +271,70 @@ card, the live **Blocked clients** list, and **Recent ACME
 activity**. The blocked list sits above the activity feed so an
 attack is the first live panel the operator reads; the ACME feed
 is the longer log and stays at the bottom of the page.
+
+The edge-cache card links to the `/cache` page: the card answers
+"how much", the page answers "what" (issue #418).
+
+### The cache page
+
+The `/cache` page is a **catalog** (issue #418). It opens with the
+page toolbar: the title, the subtitle, and the **clear the cache**
+button — the same action the overview's card carries. A gateway that
+runs without a cache shows the disabled banner under the toolbar, the
+way the traffic page shows its disabled banner, and the table is
+empty.
+
+The **clear the cache** button empties the whole cache. The endpoint
+answers with JSON, so the table is fetched again through
+`GET /api/cache/entries` once the request is done — with the filters
+the operator is looking at. The table below the toolbar is therefore
+never stale: a cleared cache shows an empty table at once.
+
+Under the toolbar sits the **filter row**: the host filter, the path
+filter, the tier filter, the sort order and the "apply" button. The
+filters are a plain GET form, so they survive a reload and a shared
+link. The tier filter offers "all tiers", "memory" and "disk"; the
+sort order offers "largest first" and "recently used".
+
+Under the filter row sit the **totals** and the **table**, and under the
+table the **pagination**. The totals carry the number of matching
+objects and their total size, formatted the way the rest of the admin
+formats a size. The region is `aria-live="polite"`: the numbers
+change in place after every deletion, and the operator reads them.
+
+The table's columns are:
+
+| Column | What it carries |
+| --- | --- |
+| URL | the host and the path; the primary slot wears a badge |
+| Encoding | the `Accept-Encoding` the object was stored for |
+| Tier | one badge per tier that holds the object |
+| Size | the object's size |
+| Age | how long ago the object was stored |
+| Fresh until | when the object stops being fresh |
+| Hits | how often the object was served |
+| Actions | delete this entry, delete this path, delete this site |
+
+The three delete actions sit in the row's last cell, right-aligned,
+and each one posts to `/cache/purge` with its scope. The answer is
+the refreshed table, so the row disappears without a full page
+reload. The "delete this site" action only appears when the row's
+host belongs to a site: there is no site to delete otherwise.
+
+Each delete action asks for a confirmation that **names its target**:
+the object's address for the entry and the path, the site's name for
+the site. A table of a hundred rows must not offer a hundred
+identical "are you sure?" questions.
+
+The pagination shows the pages around the current one — five of them
+— plus the **first** and the **last** page and the two that turn the
+page. A page the operator cannot reach is a page that does not exist.
+
+A filter that matches nothing renders the **no match** state, not an
+empty table with no explanation. An unfiltered catalog that holds
+nothing renders the **empty** state, and a gateway that runs without
+a cache renders neither: the disabled banner above already says it
+all.
 
 ## 4. Form pages
 

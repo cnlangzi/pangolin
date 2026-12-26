@@ -46,7 +46,7 @@ use http::header::HeaderValue;
 use log::{debug, error, warn};
 use pingora::cache::cache_control::CacheControl;
 use pingora::cache::key::HashBinary;
-use pingora::cache::{CacheKey, CacheMeta, NoCacheReason, PurgeAction, RespCacheable};
+use pingora::cache::{CacheKey, CacheMeta, NoCacheReason, RespCacheable};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::{HttpProxy, ProxyHttp, Session};
 use pingora::upstreams::peer::HttpPeer;
@@ -321,8 +321,8 @@ pub struct RequestState {
     /// the responses the cache never had a hand in.
     ///
     /// A `PURGE` is not a `GET` and does not set it either: the
-    /// engine is wired up so it can drop the entry, but the request
-    /// neither serves nor stores a body (issue #260).
+    /// request is refused before the site lookup, so it neither
+    /// serves nor stores a body (issue #418).
     pub cache_enabled: bool,
     /// Whether the response was served from the cache.
     ///
@@ -431,6 +431,26 @@ impl ProxyHttp for AppProxy {
         // allocation per request (issue #338).
         ctx.path = session.req_header().uri.path().to_string();
         ctx.host = host_from_session(session, ctx);
+
+        // ── The `PURGE` refusal (issue #418) ──────────────────
+        //
+        // The cache has **no** clearing entry point that does not
+        // require an admin session, so the public listener refuses the
+        // method for every path.
+        //
+        // The refusal comes **before** the site lookup: the answer
+        // must not depend on the cache being enabled, must not
+        // consume a site's rate-limit budget, and must never reach
+        // the origin. The site's traffic counters do not move either:
+        // the host is not known to be one of ours at this point.
+        if ctx.method == PURGE_METHOD {
+            debug!(
+                "PROXY: refusing a PURGE for {}: the cache is managed by the admin UI",
+                ctx.path
+            );
+            refuse_purge(session).await;
+            return Ok(true);
+        }
 
         let is_upgrade = session.is_upgrade_req();
         log::debug!(
@@ -1487,36 +1507,11 @@ impl ProxyHttp for AppProxy {
     /// the engine's cache stays disabled and the request path pays
     /// nothing for it.
     ///
-    /// A `PURGE` is the one exception: it needs the cache **wired
-    /// up** so the engine can act on it, but it neither reads nor
-    /// writes an entry (issue #260).
     fn request_cache_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<()> {
         let Some(cache) = self.cache.as_ref() else {
             return Ok(());
         };
         let request = session.req_header();
-        // A purge needs the cache enabled: the engine refuses to act
-        // on a request whose cache is disabled, and answers "405 —
-        // not purgeable" instead (issue #260).
-        //
-        // The flag stays down: a purge neither serves a body nor
-        // stores one, so the request had no hand in the cache's
-        // contents and the access log says nothing about a hit.
-        if request.method.as_str() == PURGE_METHOD {
-            // A path the cache could never hold has nothing to purge.
-            // The cache stays disabled and the engine answers 405.
-            if !cache.types.allows(request.uri.path()) {
-                return Ok(());
-            }
-            session.cache.enable(
-                cache.storage,
-                None,
-                Some(cache.predictor),
-                Some(cache.lock),
-                None,
-            );
-            return Ok(());
-        }
         // Only `GET` is cacheable: a `HEAD` answers with the same
         // headers but no body, and the other methods change the
         // origin's state.
@@ -1553,33 +1548,6 @@ impl ProxyHttp for AppProxy {
         Ok(())
     }
 
-    /// Whether the request invalidates a cache entry (issue #260).
-    ///
-    /// The method is the whole decision: a `PURGE` for a path the
-    /// cache could hold asks the engine to drop that entry. Every
-    /// other request is a normal request.
-    ///
-    /// The answer does not depend on the whitelist: a `PURGE` for a
-    /// path the cache never holds is answered "405 — not purgeable"
-    /// by the engine, which is the operator's answer too.
-    fn is_purge(&self, session: &Session, _ctx: &Self::CTX) -> bool {
-        session.req_header().method.as_str() == PURGE_METHOD
-    }
-
-    /// What a purge does to the entry it names.
-    ///
-    /// The entry is **deleted**: a static asset that was published
-    /// again has to take effect at once, and a conditional request to
-    /// the origin would only buy one more round trip to say the same
-    /// thing (issue #260).
-    ///
-    /// The alternative — [`PurgeAction::Expire`], which keeps the
-    /// entry and marks it stale — is one line away, for the day the
-    /// gateway wants to revalidate instead of refetching.
-    fn purge_action(&self, _session: &Session, _ctx: &Self::CTX) -> PurgeAction {
-        PurgeAction::Delete
-    }
-
     /// The cache key of a request: the scheme, the normalized host
     /// and the path — **without** the query string.
     ///
@@ -1590,7 +1558,24 @@ impl ProxyHttp for AppProxy {
         let request = session.req_header();
         let scheme = request.uri.scheme_str().unwrap_or("http");
         let host = pangolin_core::normalize::normalize_host(&ctx.host);
-        Ok(cache::key::primary_key(scheme, &host, request.uri.path()))
+        let mut key = cache::key::primary_key(scheme, &host, request.uri.path());
+        // The label rides along with the key: the storage is keyed by
+        // a digest and by nothing else, so an entry that does not
+        // carry its own address could not be listed (issue #418).
+        //
+        // The encoding is the request's own `Accept-Encoding` — the
+        // header the variance is computed from, so the label and the
+        // variance always agree.
+        let encoding = request
+            .headers
+            .get("accept-encoding")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        cache::key::set_label(
+            &mut key,
+            pangolin_core::cache::CacheEntryLabel::new(host.as_ref(), request.uri.path(), encoding),
+        );
+        Ok(key)
     }
 
     /// Decide whether a response may be stored, and how fresh it is.
@@ -2486,6 +2471,47 @@ async fn respond_rejection(
     }
     if let Err(e) = session.write_response_body(Some(body.clone()), true).await {
         warn!("failed to write {status} response body: {e}");
+    }
+}
+
+/// The answer to a `PURGE` on the public listener.
+///
+/// The method is not one the gateway serves: the cache is managed by
+/// the admin UI, and the admin UI asks for a session (issue #418).
+///
+/// The body is a short plain text that names the endpoint that does
+/// the job — the operator who sent the `PURGE` learns where to go.
+async fn refuse_purge(session: &mut Session) {
+    let body = "PURGE is not allowed on the public listener. The edge cache is managed by \
+                the admin UI: open /cache and use the delete actions there.";
+    let mut header = match ResponseHeader::build(405, None) {
+        Ok(header) => header,
+        Err(e) => {
+            error!("failed to build the PURGE refusal: {}", e);
+            let _ = session.respond_error(405).await;
+            return;
+        }
+    };
+    header
+        .insert_header("Content-Type", "text/plain; charset=utf-8")
+        .ok();
+    header
+        .insert_header("Content-Length", body.len().to_string().as_bytes())
+        .ok();
+    // A 405 has to name the methods the resource does serve
+    // (RFC 9110, 15.5.6).
+    header
+        .insert_header("Allow", "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS")
+        .ok();
+    if let Err(e) = session.write_response_header(Box::new(header), false).await {
+        error!("failed to write the PURGE refusal header: {}", e);
+        return;
+    }
+    if let Err(e) = session
+        .write_response_body(Some(Bytes::from(body)), true)
+        .await
+    {
+        error!("failed to write the PURGE refusal body: {}", e);
     }
 }
 
