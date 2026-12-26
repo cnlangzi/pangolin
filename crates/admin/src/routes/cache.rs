@@ -1,22 +1,27 @@
-//! `/cache` — the edge cache's statistics card and the "clear the
-//! cache" action (issue #260).
+//! `/cache` — the edge cache's catalog and its deletion actions
+//! (issue #418).
 //!
-//! Two endpoints live here:
+//! Three endpoints live here:
 //!
-//! * `GET /api/cache/card` — the card itself, an HTMX fragment the
-//!   dashboard polls. The operator reads the hit rate and the two
-//!   tiers' occupancy here; without the numbers there is no way to
-//!   tell whether the cache is doing anything.
-//! * `POST /cache/clear` — empties the cache.
+//! * `GET /cache` — the catalog page: the toolbar, the filters, the
+//!   table, the pagination, the delete actions and the "clear the
+//!   cache" button.
+//! * `GET /api/cache/entries` — the table, an HTMX fragment. The
+//!   answer carries `Cache-Control: no-store`: it is a snapshot of
+//!   the cache's contents.
+//! * `POST /cache/purge` — the deletion. The body carries the scope
+//!   and the target; the answer is the refreshed table, so the row
+//!   that was deleted disappears without a full page reload.
 //!
-//! The clear goes through the [`pangolin_core::CacheAdmin`] bridge
-//! the gateway installs on the [`App`]: the admin crate cannot depend
-//! on `ngx` (that would pull pingora and the TLS stack into the
-//! admin library), so the cache answers through a trait.
+//! The cache answers through the [`pangolin_core::CacheAdmin`]
+//! bridge the gateway installs on the [`App`]: the admin crate
+//! cannot depend on `ngx` (that would pull pingora and the TLS stack
+//! into the admin library), so the cache answers through a trait.
 //!
 //! CSRF is enforced globally in `lib.rs` for every POST, so this
 //! module does not check it itself.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use askama::Template;
@@ -24,10 +29,13 @@ use bytes::Bytes;
 use http::{Response, StatusCode};
 use http_body_util::Full;
 use pangolin_core::App;
+use pangolin_core::cache::{CacheEntryQuery, CacheEntrySort, CachePurgeScope, CacheTier};
 
 use crate::i18n::Lang;
-use crate::routes::helpers::ok_html_no_store;
-use crate::templates::CacheCardView;
+use crate::routes::helpers::{ok_html_no_store, parse_form};
+use crate::templates::{
+    CacheCardView, CacheEntriesView, CacheEntryRow, CachePageTemplate, PageLink,
+};
 
 /// The response body of a POST.
 type Resp = Response<Full<Bytes>>;
@@ -81,6 +89,344 @@ pub async fn handle_clear(app: &Arc<App>) -> http::Result<Resp> {
         .status(StatusCode::OK)
         .header("Content-Type", "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
+}
+
+/// `GET /cache` — the catalog page.
+///
+/// The page renders the table server-side: the filters are a plain
+/// GET form, so the operator's filters survive a reload and a shared
+/// link (issue #418).
+pub async fn render(app: &Arc<App>, csrf: &str, params: &[u8], lang: Lang) -> http::Result<Resp> {
+    let query = query_from(params, "");
+    let page = app.cache_entries(&query);
+    let html = CachePageTemplate {
+        csrf_token: csrf.to_string(),
+        active_nav: "cache",
+        lang,
+        cache_enabled: app.cache_admin.read().is_some(),
+        filter_host: query.host.clone().unwrap_or_default(),
+        filter_path: query.path.clone().unwrap_or_default(),
+        filter_tier: tier_param(query.tier),
+        filter_sort: sort_param(query.sort),
+        page: page.clone(),
+        rows: rows_for(app, &page, lang, &query),
+        pages: page_links(&query, page.page_count),
+        filter_query: filter_query(&query, ""),
+    }
+    .render()
+    .unwrap_or_default();
+    crate::ok_html_with_csrf(html, csrf)
+}
+
+/// `GET /api/cache/entries` — the catalog table, as an HTMX fragment.
+///
+/// The fragment is a snapshot of the cache's contents, so the answer
+/// says `no-store`: a cached table would show the operator objects
+/// that are already gone.
+pub async fn api_entries(
+    app: &Arc<App>,
+    csrf: &str,
+    params: &[u8],
+    lang: Lang,
+) -> http::Result<Resp> {
+    let query = query_from(params, "");
+    let page = app.cache_entries(&query);
+    let html = CacheEntriesView {
+        lang,
+        rows: rows_for(app, &page, lang, &query),
+        page: page.clone(),
+        pages: page_links(&query, page.page_count),
+        filter_query: filter_query(&query, ""),
+    }
+    .render()
+    .unwrap_or_default();
+    ok_html_no_store(crate::render_with_csrf(html, csrf))
+}
+
+/// `POST /cache/purge` — drop the cached objects the scope names.
+///
+/// The body carries the scope and the target:
+///
+/// * `scope=entry` — `digest`
+/// * `scope=path` — `host` and `path`
+/// * `scope=site` — `site`, the site's name
+///
+/// The answer is the refreshed table: the row that was deleted
+/// disappears without a full page reload.
+pub async fn handle_purge(
+    app: &Arc<App>,
+    csrf: &str,
+    params: &[u8],
+    lang: Lang,
+) -> http::Result<Resp> {
+    let scope = scope_from(app, &parse_form(params));
+    let result = app.purge_cache(&scope).await;
+    if result.removed > 0 {
+        log::info!(
+            "cache: an operator removed {} cached objects",
+            result.removed
+        );
+    } else {
+        log::info!("cache: an operator removed nothing");
+    }
+    // The refreshed table: the filters of the request survive the
+    // deletion, so the operator lands on the view they asked for.
+    let query = query_from(params, "filter_");
+    let page = app.cache_entries(&query);
+    let html = CacheEntriesView {
+        lang,
+        rows: rows_for(app, &page, lang, &query),
+        page: page.clone(),
+        pages: page_links(&query, page.page_count),
+        filter_query: filter_query(&query, ""),
+    }
+    .render()
+    .unwrap_or_default();
+    ok_html_no_store(crate::render_with_csrf(html, csrf))
+}
+
+/// The query the catalog answers, read from the request's parameters.
+///
+/// The filters ride under a **prefix**: the GET links carry them
+/// under their own names, and the deletion's URL carries them under
+/// prefixed ones — the scope's own `host` and `path` would
+/// otherwise collide with the filters.
+fn query_from(params: &[u8], prefix: &str) -> CacheEntryQuery {
+    let params = parse_form(params);
+    CacheEntryQuery {
+        host: param(&params, &format!("{prefix}host")),
+        path: param(&params, &format!("{prefix}path")),
+        tier: match param(&params, &format!("{prefix}tier")).as_deref() {
+            Some("memory") => Some(CacheTier::Memory),
+            Some("disk") => Some(CacheTier::Disk),
+            _ => None,
+        },
+        sort: match param(&params, &format!("{prefix}sort")).as_deref() {
+            Some("last_used") => CacheEntrySort::LastUsed,
+            _ => CacheEntrySort::Size,
+        },
+        page: param(&params, &format!("{prefix}page"))
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0),
+    }
+}
+
+/// The scope a deletion names, read from the request's parameters.
+///
+/// The **site** scope names the site's name; the admin resolves it to
+/// the site's domain literals from the live routing index, the way
+/// the log pages' site selector does (issue #418).
+fn scope_from(app: &Arc<App>, params: &HashMap<String, String>) -> CachePurgeScope {
+    match param(params, "scope").as_deref() {
+        Some("path") => CachePurgeScope::Path {
+            host: param(params, "host").unwrap_or_default(),
+            path: param(params, "path").unwrap_or_default(),
+        },
+        Some("site") => CachePurgeScope::Site {
+            domains: site_domains(app, &param(params, "site").unwrap_or_default()),
+        },
+        _ => CachePurgeScope::Entry {
+            digest: param(params, "digest").unwrap_or_default(),
+        },
+    }
+}
+
+/// The domain literals of a site.
+///
+/// The index maps a domain literal to its owning site; grouping the
+/// keys by site name yields the site → domains mapping the scope
+/// needs. A site that is not in the index removes nothing.
+fn site_domains(app: &Arc<App>, site: &str) -> Vec<String> {
+    if site.is_empty() {
+        return Vec::new();
+    }
+    let indexes = app.indexes.load_full();
+    let mut domains: Vec<String> = indexes
+        .domain
+        .iter()
+        .filter(|(_, owner)| owner.name == site)
+        .map(|(domain, _)| domain.clone())
+        .collect();
+    domains.sort();
+    domains
+}
+
+/// The rows of the catalog table.
+///
+/// The row knows the site that owns its host: the "delete this site"
+/// action names the site, and the router's own lookup resolves the
+/// host to it.
+fn rows_for(
+    app: &Arc<App>,
+    page: &pangolin_core::cache::CacheEntryPage,
+    lang: Lang,
+    query: &CacheEntryQuery,
+) -> Vec<CacheEntryRow> {
+    let indexes = app.indexes.load_full();
+    let now = chrono::Utc::now();
+    page.entries
+        .iter()
+        .map(|entry| {
+            let site = pangolin_core::index::lookup_site(&indexes, &entry.label.host)
+                .map(|site| site.name.clone())
+                .unwrap_or_default();
+            CacheEntryRow {
+                digest: entry.digest.clone(),
+                host: entry.label.host.clone(),
+                path: entry.label.path.clone(),
+                encoding: entry.label.encoding.clone(),
+                in_memory: entry.in_memory,
+                on_disk: entry.on_disk,
+                is_primary: entry.is_primary,
+                size: entry.size,
+                size_display: pangolin_core::traffic::format_bytes(entry.size),
+                age: age_display(entry.created, now, lang),
+                fresh_until: timestamp_display(entry.fresh_until),
+                hits: entry.hits,
+                site: site.clone(),
+                purge_entry_url: purge_url("entry", &[("digest", &entry.digest)], query),
+                purge_path_url: purge_url(
+                    "path",
+                    &[("host", &entry.label.host), ("path", &entry.label.path)],
+                    query,
+                ),
+                purge_site_url: purge_url("site", &[("site", &site)], query),
+            }
+        })
+        .collect()
+}
+
+/// The pages the operator can pick.
+///
+/// The list is bounded: a cache with a thousand pages does not render
+/// a thousand links, it renders the pages around the current one.
+fn page_links(query: &CacheEntryQuery, page_count: usize) -> Vec<PageLink> {
+    if page_count == 0 {
+        return Vec::new();
+    }
+    let current = query.page.min(page_count.saturating_sub(1));
+    let first = current.saturating_sub(2);
+    let last = (current + 2).min(page_count.saturating_sub(1));
+    (first..=last)
+        .map(|number| PageLink {
+            number,
+            current: number == current,
+            href: page_href(query, number),
+        })
+        .collect()
+}
+
+/// The link to one page of the catalog.
+///
+/// The filters ride along: the operator must not lose them by
+/// turning the page.
+fn page_href(query: &CacheEntryQuery, number: usize) -> String {
+    // The page rides as the link's own parameter: the filters keep
+    // theirs, and the page never rides twice.
+    let mut filters = query.clone();
+    filters.page = 0;
+    let mut href = format!("/cache?{}", filter_query(&filters, ""));
+    if number > 0 {
+        href.push_str(&format!("&page={number}"));
+    }
+    href
+}
+
+/// The query string that keeps the filters.
+///
+/// The prefix lets the same filters ride in two places: the GET
+/// links carry them under their own names, and the deletion's URL
+/// carries them under prefixed ones — the scope's own `host` and
+/// `path` would otherwise collide with the filters.
+fn filter_query(query: &CacheEntryQuery, prefix: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(host) = query.host.as_ref().filter(|value| !value.is_empty()) {
+        parts.push(format!("{prefix}host={}", urlencoding::encode(host)));
+    }
+    if let Some(path) = query.path.as_ref().filter(|value| !value.is_empty()) {
+        parts.push(format!("{prefix}path={}", urlencoding::encode(path)));
+    }
+    if let Some(tier) = query.tier {
+        parts.push(format!(
+            "{prefix}tier={}",
+            match tier {
+                CacheTier::Memory => "memory",
+                CacheTier::Disk => "disk",
+            }
+        ));
+    }
+    parts.push(format!(
+        "{prefix}sort={}",
+        match query.sort {
+            CacheEntrySort::Size => "size",
+            CacheEntrySort::LastUsed => "last_used",
+        }
+    ));
+    if query.page > 0 {
+        parts.push(format!("{prefix}page={}", query.page));
+    }
+    parts.join("&")
+}
+
+/// The URL a delete action posts to.
+///
+/// The scope and its target ride in the query string, percent-encoded
+/// here: a path may hold any byte a URL may hold, and a raw value
+/// would break the URL. The filters ride along, so the refreshed
+/// table keeps the view the operator was looking at.
+///
+/// The body carries the CSRF token and nothing else — the admin reads
+/// it from the body, never from the query string.
+fn purge_url(scope: &str, target: &[(&str, &str)], query: &CacheEntryQuery) -> String {
+    let mut parts: Vec<String> = vec![format!("scope={}", urlencoding::encode(scope))];
+    for (name, value) in target {
+        parts.push(format!("{name}={}", urlencoding::encode(value)));
+    }
+    let filters = filter_query(query, "filter_");
+    if !filters.is_empty() {
+        parts.push(filters);
+    }
+    format!("/cache/purge?{}", parts.join("&"))
+}
+
+/// The tier filter, as the form carries it.
+fn tier_param(tier: Option<CacheTier>) -> String {
+    match tier {
+        Some(CacheTier::Memory) => "memory".to_string(),
+        Some(CacheTier::Disk) => "disk".to_string(),
+        None => String::new(),
+    }
+}
+
+/// The sort order, as the form carries it.
+fn sort_param(sort: CacheEntrySort) -> String {
+    match sort {
+        CacheEntrySort::Size => "size".to_string(),
+        CacheEntrySort::LastUsed => "last_used".to_string(),
+    }
+}
+
+/// A parameter, when it is there and not empty.
+fn param(params: &HashMap<String, String>, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// The age of an object, as the table shows it.
+fn age_display(created: u64, now: chrono::DateTime<chrono::Utc>, lang: Lang) -> String {
+    let Some(created) = chrono::DateTime::from_timestamp(created as i64, 0) else {
+        return String::new();
+    };
+    crate::templates::relative_time(created, now, lang)
+}
+
+/// A timestamp, as the table shows it.
+fn timestamp_display(seconds: u64) -> String {
+    chrono::DateTime::from_timestamp(seconds as i64, 0)
+        .map(|time| time.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

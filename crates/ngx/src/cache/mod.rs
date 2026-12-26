@@ -12,6 +12,8 @@
 //! * [`admission::HotAdmissionPolicy`] — the hotness threshold: a
 //!   key is stored once it has been asked for often enough.
 //! * [`key`] — the cache key and its variance.
+//! * [`catalog`] — the catalog of the cached objects, merged across
+//!   the two tiers (issue #418).
 //! * [`stats::CacheCounters`] — the counters the admin statistics card
 //!   reads.
 //! * the cacheability predictor — the keys the cache has learned are
@@ -24,6 +26,7 @@
 //! [`EdgeCache::new`].
 
 pub mod admission;
+pub mod catalog;
 pub mod freshness;
 pub mod key;
 pub mod stats;
@@ -33,7 +36,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pangolin_core::cache::{CacheAdmin, CacheStats};
+use pangolin_core::cache::{
+    CacheAdmin, CacheEntryPage, CacheEntryQuery, CachePurgeResult, CachePurgeScope, CacheStats,
+};
 use pangolin_core::config::CacheConfig;
 use pangolin_core::static_asset::lower_extension;
 use pingora::cache::lock::{CacheKeyLockImpl, CacheLock};
@@ -151,6 +156,14 @@ impl CacheAdmin for EdgeCache {
 
     fn stats(&self) -> CacheStats {
         self.counters.snapshot()
+    }
+
+    fn entries(&self, query: &CacheEntryQuery) -> CacheEntryPage {
+        self.storage.catalog(query)
+    }
+
+    fn purge(&self, scope: &CachePurgeScope) -> CachePurgeResult {
+        self.storage.purge_scope(scope)
     }
 }
 

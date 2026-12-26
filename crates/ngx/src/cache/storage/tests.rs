@@ -32,8 +32,57 @@ impl MemoryTier {
 }
 
 /// The key of a request for `path`.
+///
+/// The key carries the label: the entry has to know its own address
+/// (issue #418).
 fn test_key(path: &str) -> CacheKey {
-    key::primary_key("http", "example.com", path)
+    test_key_with(path, "")
+}
+
+/// The key of a request for `path`, stored for an encoding.
+fn test_key_with(path: &str, encoding: &str) -> CacheKey {
+    let mut key = key::primary_key("http", "example.com", path);
+    key::set_label(
+        &mut key,
+        CacheEntryLabel::new("example.com", path, encoding),
+    );
+    key
+}
+
+/// The label of a test entry.
+///
+/// The label is the entry's own address: the host, the path and the
+/// encoding the entry was stored for (issue #418).
+fn test_label(path: &str) -> Arc<CacheEntryLabel> {
+    Arc::new(CacheEntryLabel::new("example.com", path, ""))
+}
+
+/// The stamp of a test entry: its address and its freshness.
+fn test_stamp(path: &str) -> EntryStamp {
+    EntryStamp::new(test_label(path), test_created(), test_fresh_until(), true)
+}
+
+/// The creation time of a test entry.
+fn test_created() -> u64 {
+    now_secs()
+}
+
+/// The fresh-until time of a test entry.
+fn test_fresh_until() -> u64 {
+    now_secs() + 60
+}
+
+/// An index row for a test.
+fn test_row(size: u64, last_used: u64) -> DiskEntryRow {
+    DiskEntryRow {
+        size,
+        last_used: AtomicU64::new(last_used),
+        label: test_label("/a.css"),
+        created: test_created(),
+        fresh_until: test_fresh_until(),
+        is_primary: true,
+        hits: AtomicU64::new(0),
+    }
 }
 
 /// A cacheable response, fresh until `fresh_until`.
@@ -424,7 +473,7 @@ async fn disk_hit_promotion_does_not_await_spill() {
     let hex = key::digest_hex(key::digest(&on_disk));
     storage
         .disk
-        .put(&hex, &serialized, &[b'd'; 512])
+        .put(&hex, &test_stamp("/on-disk.css"), &serialized, &[b'd'; 512])
         .expect("write the entry to the disk");
 
     // Every permit of the write gate is held: the background spill
@@ -628,7 +677,12 @@ fn a_clear_that_races_with_an_insert_leaves_the_counters_right() {
                     // and the ring have to agree about where it
                     // sits.
                     let digest = (worker * 20_000 + i) as u128;
-                    tier.store(digest, (Vec::new(), Vec::new()), body.clone());
+                    tier.store(
+                        digest,
+                        test_stamp("/a.css"),
+                        (Vec::new(), Vec::new()),
+                        body.clone(),
+                    );
                     // The byte counter must describe the tier:
                     // it is the sum of the entries' sizes.
                     let (bytes, sizes) = tier.occupancy();
@@ -739,6 +793,7 @@ fn memory_tier_concurrent_hits_do_not_take_write_lock() {
     let digest = 1u128;
     tier.store(
         digest,
+        test_stamp("/a.css"),
         (Vec::new(), Vec::new()),
         Bytes::from_static(b"body"),
     );
@@ -969,8 +1024,8 @@ async fn the_disk_tier_drops_the_biggest_files_first() {
 #[test]
 fn two_files_of_the_same_size_keep_two_places_in_the_order() {
     let mut index = DiskIndex::default();
-    index.insert("aaaa".into(), 100, 1_000);
-    index.insert("bbbb".into(), 100, 1_000);
+    index.insert("aaaa".into(), test_row(100, 1_000));
+    index.insert("bbbb".into(), test_row(100, 1_000));
     assert_eq!(index.order.len(), 2, "both files must be in the order");
     let mut victims: Vec<&str> = index
         .order
@@ -1029,4 +1084,273 @@ async fn a_purged_entry_is_gone() {
     assert_eq!(outcome, PurgeOutcome::Purged(None));
     let found = storage.lookup(&key, &span).await.expect("lookup");
     assert!(found.is_none());
+}
+
+/// The catalog carries the entry's label.
+///
+/// The label is the entry's own address: the request's normalized
+/// host, its path and the encoding the entry was stored for
+/// (issue #418).
+#[tokio::test]
+async fn the_catalog_carries_the_entry_label() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = storage(
+        dir.path(),
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+    );
+    let key = test_key_with("/css/a.css", "gzip");
+    store(storage, &key, b"body").await;
+
+    let page = storage.catalog(&CacheEntryQuery::default());
+    assert_eq!(page.total, 1, "the object must be listed");
+    let row = &page.entries[0];
+    assert_eq!(row.label.host, "example.com", "the normalized host");
+    assert_eq!(row.label.path, "/css/a.css", "the path");
+    assert_eq!(row.label.encoding, "gzip", "the encoding");
+    assert!(
+        row.is_primary,
+        "the first variant occupies the primary slot"
+    );
+    assert_eq!(row.hits, 0, "the object was stored, not served");
+}
+
+/// The label of a disk entry survives a restart.
+///
+/// The disk tier is the tier that survives a restart, so it is the
+/// tier that has to carry the address (issue #418).
+#[tokio::test]
+async fn the_disk_tier_adopts_the_new_format() {
+    let dir = TempDir::new().expect("tempdir");
+    // The memory tier takes objects up to 1 KiB, and the body is
+    // 64 KiB: the entry lands on the disk.
+    {
+        let storage = storage(dir.path(), 1024 * 1024, 1024 * 1024, 1024 * 1024, 1024);
+        let key = test_key_with("/css/big.css", "br");
+        store(storage, &key, &[b'x'; 64 * 1024]).await;
+    }
+
+    // A tier opened over the same directory adopts what it finds.
+    let storage = storage(dir.path(), 1024 * 1024, 1024 * 1024, 1024 * 1024, 1024);
+    let page = storage.catalog(&CacheEntryQuery::default());
+    assert_eq!(page.total, 1, "the entry must be listed");
+    let row = &page.entries[0];
+    assert_eq!(row.label.host, "example.com", "the normalized host");
+    assert_eq!(row.label.path, "/css/big.css", "the path");
+    assert_eq!(row.label.encoding, "br", "the encoding");
+    assert!(row.on_disk, "the entry is on the disk");
+}
+
+/// The sweep discards the entries of the previous format.
+///
+/// The previous format's metadata file carried no address, so the
+/// entries of that format are discarded: the pair is deleted, exactly
+/// as the previous format's `.bin` files are (issue #418).
+#[tokio::test]
+async fn the_sweep_discards_the_old_format() {
+    let dir = TempDir::new().expect("tempdir");
+    {
+        let storage = storage(dir.path(), 1024 * 1024, 1024 * 1024, 1024 * 1024, 1024);
+        let key = test_key("/css/old.css");
+        store(storage, &key, &[b'x'; 64 * 1024]).await;
+    }
+
+    // A pair of the previous format, next to the valid entry: the
+    // metadata file carries the old magic.
+    let old_digest = key::digest_hex(99);
+    let shard = dir.path().join(&old_digest[..2]);
+    fs::create_dir_all(&shard).expect("the shard");
+    let old_meta = shard.join(format!("{old_digest}.meta"));
+    fs::write(&old_meta, b"PGLM\x00\x00\x00\x00body").expect("the old metadata");
+    fs::write(shard.join(format!("{old_digest}.body")), b"the old body").expect("the old body");
+
+    // The tier opens over the directory: the old pair is discarded.
+    let storage = storage(dir.path(), 1024 * 1024, 1024 * 1024, 1024 * 1024, 1024);
+    let page = storage.catalog(&CacheEntryQuery::default());
+    assert_eq!(page.total, 1, "only the valid entry is left");
+    assert_eq!(page.entries[0].label.path, "/css/old.css");
+    assert!(
+        !old_meta.exists(),
+        "the metadata of the previous format must be gone"
+    );
+    assert!(
+        !shard.join(format!("{old_digest}.body")).exists(),
+        "the body of the previous format must be gone"
+    );
+}
+
+/// A purge of one entry drops it from both tiers.
+#[tokio::test]
+async fn a_purge_of_an_entry_drops_it_from_both_tiers() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = storage(
+        dir.path(),
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+    );
+    let key = test_key("/a.css");
+    store(storage, &key, b"body").await;
+    let digest = key::digest_hex(key::digest(&key));
+
+    let result = storage.purge_scope(&CachePurgeScope::Entry {
+        digest: digest.clone(),
+    });
+    assert_eq!(result.removed, 1, "the object must be removed");
+    assert_eq!(result.missing, 0, "the object was there");
+    assert_eq!(result.bytes, 4, "the object's bytes are reported");
+
+    let page = storage.catalog(&CacheEntryQuery::default());
+    assert_eq!(page.total, 0, "the catalog must not list it any more");
+    assert_eq!(storage.memory_usage().1, 0, "the memory tier is empty");
+    assert_eq!(storage.disk_usage().1, 0, "the disk tier is empty");
+}
+
+/// A purge of an object that is already gone says so.
+#[tokio::test]
+async fn a_purge_of_an_absent_entry_is_counted_as_missing() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = storage(
+        dir.path(),
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+    );
+    let result = storage.purge_scope(&CachePurgeScope::Entry {
+        digest: key::digest_hex(12345),
+    });
+    assert_eq!(result.removed, 0, "nothing was removed");
+    assert_eq!(result.missing, 1, "the object was not there");
+}
+
+/// A purge of a path drops its primary slot and every variant.
+///
+/// The variants live under the combined digest, so a digest of a
+/// single object cannot reach them: the scope is resolved by label
+/// (issue #418).
+#[tokio::test]
+async fn a_purge_of_a_path_drops_the_primary_and_its_variants() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = storage(
+        dir.path(),
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+    );
+    // The primary slot and one variant of the same path.
+    let primary = test_key_with("/a.css", "gzip");
+    store(storage, &primary, b"body").await;
+    let mut variant = test_key_with("/a.css", "br");
+    // The variant lives under the combined digest: the key carries
+    // the variance, so its digest is not the path's primary one.
+    variant.set_variance_key(key::encoding_variance(Some("br")));
+    store(storage, &variant, b"body").await;
+
+    let page = storage.catalog(&CacheEntryQuery::default());
+    assert_eq!(page.total, 2, "the path holds two objects");
+
+    let result = storage.purge_scope(&CachePurgeScope::Path {
+        host: "example.com".to_string(),
+        path: "/a.css".to_string(),
+    });
+    assert_eq!(result.removed, 2, "both objects must be removed");
+
+    let page = storage.catalog(&CacheEntryQuery::default());
+    assert_eq!(page.total, 0, "the catalog must not list them any more");
+    assert_eq!(storage.memory_usage().1, 0, "the memory tier is empty");
+}
+
+/// A purge of a site drops every object of its hosts.
+///
+/// The scope is resolved with the router's own wildcard rule, so a
+/// wildcard domain covers the hosts under it (issue #418).
+#[tokio::test]
+async fn a_purge_of_a_site_drops_every_object_of_its_hosts() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = storage(
+        dir.path(),
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+    );
+    let mut ours = test_key("/a.css");
+    key::set_label(
+        &mut ours,
+        CacheEntryLabel::new("www.example.com", "/a.css", ""),
+    );
+    store(storage, &ours, b"body").await;
+    let mut theirs = test_key("/b.css");
+    key::set_label(
+        &mut theirs,
+        CacheEntryLabel::new("other.test", "/b.css", ""),
+    );
+    store(storage, &theirs, b"body").await;
+
+    let result = storage.purge_scope(&CachePurgeScope::Site {
+        domains: vec!["*.example.com".to_string()],
+    });
+    assert_eq!(result.removed, 1, "only our object is removed");
+
+    let page = storage.catalog(&CacheEntryQuery::default());
+    assert_eq!(page.total, 1, "the other object is still there");
+    assert_eq!(page.entries[0].label.host, "other.test");
+}
+
+/// The catalog's row carries the object's freshness and its tier.
+#[tokio::test]
+async fn the_catalog_carries_the_freshness_and_the_tier() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = storage(
+        dir.path(),
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+    );
+    let key = test_key("/a.css");
+    store(storage, &key, b"body").await;
+
+    let span = Span::inactive().handle();
+    let _ = storage.lookup(&key, &span).await.expect("lookup");
+
+    let page = storage.catalog(&CacheEntryQuery::default());
+    let row = &page.entries[0];
+    assert!(row.in_memory, "the object is in the memory tier");
+    assert!(!row.on_disk, "the object is not on the disk");
+    assert_eq!(row.size, 4, "the object's size");
+    assert!(row.created > 0, "the object has a creation time");
+    assert!(
+        row.fresh_until >= row.created,
+        "the object stays fresh until after it was created"
+    );
+    assert_eq!(row.hits, 1, "the object was served once");
+}
+
+/// The hit counter of an entry goes up with every hit.
+#[tokio::test]
+async fn the_hit_counter_of_an_entry_goes_up() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = storage(
+        dir.path(),
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+        1024 * 1024,
+    );
+    let key = test_key("/a.css");
+    store(storage, &key, b"body").await;
+
+    let span = Span::inactive().handle();
+    for _ in 0..3 {
+        let _ = storage.lookup(&key, &span).await.expect("lookup");
+    }
+
+    let page = storage.catalog(&CacheEntryQuery::default());
+    assert_eq!(page.entries[0].hits, 3, "the counter counts the hits");
 }

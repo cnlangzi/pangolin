@@ -294,6 +294,14 @@ pub async fn handle(
         // The clear empties the cache; the card shows what the cache
         // is doing. The CSRF check above covers the POST.
         ("cache/clear", "POST") => routes::cache::handle_clear(&app).await?,
+        // ── The edge cache's catalog (issue #418) ───────────────────
+        // The page lists the cached objects; the purge removes one
+        // entry, one path or one site. The CSRF check above covers
+        // the POST.
+        ("cache", "GET") => routes::cache::render(&app, &csrf_token, &merged_params, lang).await?,
+        ("cache/purge", "POST") => {
+            routes::cache::handle_purge(&app, &csrf_token, &merged_params, lang).await?
+        }
         // ── Rate limits + IP rules (issue #117) ───────────────────
         ("ratelimit", "GET") => {
             routes::ratelimit::render(
@@ -497,6 +505,11 @@ pub async fn handle(
                     // (issue #260). The button needs the CSRF token,
                     // so the fragment carries a substituted one.
                     routes::cache::api_card(&app, &csrf_token, lang).await?
+                } else if rest == "cache/entries" && method == "GET" {
+                    // The catalog table of the /cache page (issue
+                    // #418). The delete buttons need the CSRF token,
+                    // so the fragment carries a substituted one.
+                    routes::cache::api_entries(&app, &csrf_token, &merged_params, lang).await?
                 } else if rest == "logs/referers/summary" && method == "GET" {
                     // The polled summary region of `/logs/referers`:
                     // the same partial the page inlined, scoped to the

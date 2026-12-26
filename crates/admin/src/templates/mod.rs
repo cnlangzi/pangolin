@@ -49,7 +49,7 @@ pub mod tun;
 // Re-export per-resource template structs for ergonomic use at the call site:
 // `use crate::templates::SitesListTemplate;`
 pub use auth::LoginTemplate;
-pub use cache::CacheCardView;
+pub use cache::{CacheCardView, CacheEntriesView, CacheEntryRow, CachePageTemplate, PageLink};
 pub use certs::{CertRow, CertsListTemplate, CertsNewTemplate};
 pub use dashboard::{ActivityRow, BlockedRow, DashboardBlockedView, DashboardTemplate};
 pub use dns::{
