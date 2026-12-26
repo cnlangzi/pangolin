@@ -225,21 +225,14 @@ fn language_entries(html: &str) -> Vec<(String, String)> {
     out
 }
 
-/// The shared language list is legible in both containers it is placed
-/// in — the sidebar's account panel and the login page's switcher.
+/// The shared language list is legible in the container it is placed in
+/// — the sidebar's account panel.
 ///
-/// The entries carry a light and a dark colour each: the panels they
-/// sit in follow the theme, so a colour that only works on the dark
-/// one would be white-on-white on the light one.
+/// The entries carry a light and a dark colour each: the panel they sit
+/// in follows the theme, so a colour that only works on the dark one
+/// would be white-on-white on the light one.
 #[test]
-fn the_language_list_follows_the_theme_in_both_containers() {
-    let login = LoginTemplate {
-        next: "",
-        error: "",
-        lang: Lang::En,
-    }
-    .render()
-    .expect("the login page renders");
+fn the_language_list_follows_the_theme() {
     let page = CertsNewTemplate {
         error: None,
         active_nav: "certs",
@@ -249,18 +242,21 @@ fn the_language_list_follows_the_theme_in_both_containers() {
     .expect("the page renders");
     let rail = sidebar(&page);
 
-    for (name, html) in [("the login page", login.as_str()), ("the sidebar", rail)] {
-        for (action, tag) in language_entries(html) {
-            let class = attribute(&tag, "class");
-            assert!(
-                class.contains("text-slate-"),
-                "{name}: the language entry {action} has no colour: {class}"
-            );
-            assert!(
-                class.contains("dark:text-"),
-                "{name}: the language entry {action} does not follow the theme: {class}"
-            );
-        }
+    let entries = language_entries(rail);
+    assert!(
+        !entries.is_empty(),
+        "the account panel carries no language entry: {rail}"
+    );
+    for (action, tag) in entries {
+        let class = attribute(&tag, "class");
+        assert!(
+            class.contains("text-slate-"),
+            "the language entry {action} has no colour: {class}"
+        );
+        assert!(
+            class.contains("dark:text-"),
+            "the language entry {action} does not follow the theme: {class}"
+        );
     }
 }
 
@@ -487,11 +483,23 @@ fn the_account_menu_holds_the_language_list_and_the_sign_out() {
         "the sign-out form carries no CSRF token: {menu}"
     );
 
-    // One language entry per available language.
-    for code in ["en", "zh-CN"] {
+    // One language entry per available language. The list is computed
+    // from the catalog, not hard-coded: the day a third catalog has
+    // text in it, this test follows. The menu only offers a choice
+    // when there is one — the template's own `>= 2` gate.
+    let available = Lang::available();
+    if available.len() >= 2 {
+        for lang in available {
+            assert!(
+                menu.contains(&format!("action=\"/lang/{}\"", lang.code())),
+                "the account menu does not offer {}: {menu}",
+                lang.code()
+            );
+        }
+    } else {
         assert!(
-            menu.contains(&format!("action=\"/lang/{code}\"")),
-            "the account menu does not offer {code}: {menu}"
+            !menu.contains("/lang/"),
+            "the account menu offers a one-item dropdown: {menu}"
         );
     }
 
@@ -836,13 +844,14 @@ fn the_brand_lockup_carries_the_kynocdn_byline() {
     );
 }
 
-/// The login language switcher is page chrome in the corner.
+/// The login page carries no language switcher.
 ///
-/// A switcher parked between the mark and the title is the only
-/// right-aligned control on a centred page, and it reads as a stray
-/// label.
+/// The switcher writes the language cookie, so it needs a session —
+/// and the login page is where nobody has one yet (issue #419). The
+/// page's language comes from the cookie, then `Accept-Language`, then
+/// the default.
 #[test]
-fn the_login_language_switcher_sits_in_the_page_corner() {
+fn the_login_page_carries_no_language_switcher() {
     let login = LoginTemplate {
         next: "",
         error: "",
@@ -852,23 +861,12 @@ fn the_login_language_switcher_sits_in_the_page_corner() {
     .expect("the login page renders");
 
     assert!(
-        login.contains("data-login-lang"),
-        "the login page has no corner slot for the language switcher: {login}"
+        !login.contains("/lang/"),
+        "the login page must not offer the language switcher: {login}"
     );
-    let mark = login
-        .find("width=\"64\"")
-        .expect("the login page shows the mark");
-    let title = login.find("<h1").expect("the login page has a title");
     assert!(
-        !login[mark..title].contains("<details"),
-        "the language switcher still sits between the mark and the title: {login}"
-    );
-    let slot = login
-        .find("data-login-lang")
-        .expect("the corner slot is marked");
-    assert!(
-        login[slot..].contains("<details"),
-        "the corner slot does not hold the language switcher: {login}"
+        !login.contains("data-login-lang"),
+        "the login page still has the switcher's corner slot: {login}"
     );
 }
 

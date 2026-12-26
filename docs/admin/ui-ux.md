@@ -246,7 +246,7 @@ the menu sits at the bottom of the sidebar.
 | **Form** | `/sites/new`, `/domains/new`, `/dns/new`, `/tun/new`, `/certs/new` | the form header, the error summary, the form body (§4) |
 | **Summary** | `/` (Overview), `/traffic` (Traffic), `/ratelimit` (Rate limiting) | a grid of widgets, each polled or static |
 | **Log** | `/logs`, `/logs/access/history`, `/logs/access/stats`, `/logs/bots`, `/logs/referers`, `/logs/tun` | live counters plus a table or a stream |
-| **Login** | `/login` | a centred brand stack and the sign-in card; the language switcher sits in the page corner |
+| **Login** | `/login` | a centred brand stack and the sign-in card |
 
 This document describes the **form** pages in full. The other types
 follow the same skeleton; their widgets are described where the
@@ -255,12 +255,15 @@ behaviour they show is described (`docs/design/*`).
 ### The login page
 
 The login page is a centred column: the mark, the brand lockup, the
-sign-in card, and the tagline. The language switcher sits in the
-**top-right corner of the page** (`fixed top-4 right-4`), outside
-that column. A switcher parked between the mark and the title
-breaks the stack: the control is the only right-aligned thing on a
-centred page, and it reads as a stray label rather than as page
-chrome.
+sign-in card, and the tagline. It carries **no language switcher**:
+the switcher's endpoint writes the language cookie and needs a
+session, and the login page is where nobody has one yet. The page's
+language comes from the language cookie, then the browser's
+`Accept-Language`, then the default. An `Accept-Language` tag the
+catalogs do not carry — `zh-TW`, `ja` — falls back to the default, so
+such an operator signs in in the default language and switches from
+the account menu of the sidebar afterwards. The language cookie
+outlives the sign-out, so the choice sticks on the login page.
 
 ### The Overview
 

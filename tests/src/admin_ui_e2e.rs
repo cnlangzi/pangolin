@@ -4922,10 +4922,13 @@ async fn a_rejected_client_shows_up_with_its_user_agent() {
 
 /// The language switcher remembers the operator's choice and sends
 /// them back to the dashboard.
+///
+/// The switcher writes the language cookie, so it sits behind the
+/// session like every other functional route (issue #419).
 #[tokio::test]
 async fn admin_ui_lang_switcher_sets_cookie_and_redirects() {
     let ngx = start_ngx().await;
-    let client = new_client_no_redirect();
+    let client = signed_in_client(&ngx).await;
     let resp = client
         .get(&ngx.admin_url("/lang/zh-CN"))
         .send()
@@ -4949,12 +4952,68 @@ async fn admin_ui_lang_switcher_sets_cookie_and_redirects() {
     assert_eq!(location, "/", "the switcher must land on the dashboard");
 }
 
+/// The switcher needs a session.
+///
+/// The regression this pins: `GET /lang/{code}` writes the language
+/// cookie and was reachable without a session — the one anonymous write
+/// on the listener. It now answers the same redirect as every other
+/// functional route (issue #419).
+#[tokio::test]
+async fn admin_ui_lang_switcher_requires_a_session() {
+    let ngx = start_ngx().await;
+    let client = new_client_no_redirect();
+    let resp = client
+        .get(&ngx.admin_url("/lang/zh-CN"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 302);
+    let location = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        location.starts_with("/login?next="),
+        "the switcher must redirect to the login page, got: {location}"
+    );
+    let cookies: Vec<String> = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|v| v.to_string())
+        .collect();
+    assert!(
+        !cookies.iter().any(|c| c.contains("pangolin_lang=")),
+        "the anonymous request must not write the language cookie, got: {cookies:?}"
+    );
+}
+
+/// The login page offers no language switcher.
+///
+/// The regression this pins: the switcher needed a session, so a link
+/// to it on the login page would only bounce the visitor back to the
+/// page they are already on (issue #419).
+#[tokio::test]
+async fn admin_ui_login_page_has_no_language_switcher() {
+    let ngx = start_ngx().await;
+    let client = new_client_no_redirect();
+    let resp = client.get(&ngx.admin_url("/login")).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        !body.contains("/lang/"),
+        "the login page must not offer the language switcher: {body}"
+    );
+}
+
 /// An unknown language code is a 404 — the switcher never offers one,
 /// so a request for it is a mistake, not a preference.
 #[tokio::test]
 async fn admin_ui_lang_unknown_code_is_404() {
     let ngx = start_ngx().await;
-    let client = new_client_no_redirect();
+    let client = signed_in_client(&ngx).await;
     let resp = client.get(&ngx.admin_url("/lang/xx")).send().await.unwrap();
     assert_eq!(resp.status().as_u16(), 404);
 }
@@ -4963,7 +5022,7 @@ async fn admin_ui_lang_unknown_code_is_404() {
 #[tokio::test]
 async fn admin_ui_lang_next_rejects_external_url() {
     let ngx = start_ngx().await;
-    let client = new_client_no_redirect();
+    let client = signed_in_client(&ngx).await;
     for next in ["https://evil.com", "//evil.com", "/\\evil.com", "evil.com"] {
         let resp = client
             .get(&ngx.admin_url(&format!("/lang/zh-CN?next={next}")))
@@ -4984,7 +5043,7 @@ async fn admin_ui_lang_next_rejects_external_url() {
 #[tokio::test]
 async fn admin_ui_lang_next_keeps_a_local_path() {
     let ngx = start_ngx().await;
-    let client = new_client_no_redirect();
+    let client = signed_in_client(&ngx).await;
     let resp = client
         .get(&ngx.admin_url("/lang/zh-CN?next=/sites/edit?name=a"))
         .send()
@@ -5091,7 +5150,7 @@ async fn admin_ui_lang_switcher_is_visible_and_switches_to_chinese() {
 }
 
 /// The login page is translated too — the operator has to be able to
-/// sign in before the switcher is reachable behind the login.
+/// read it before they can sign in.
 #[tokio::test]
 async fn admin_ui_login_page_renders_chinese() {
     let ngx = start_ngx().await;

@@ -92,14 +92,12 @@ pub async fn handle(
         _ => None,
     };
 
-    // Only the login page is publicly accessible. Everything else (UI, /api)
-    // requires a session. The language switcher is public too: it has
-    // to work on the login page, where the operator cannot sign in
-    // yet.
+    // Only the login page is publicly accessible. Everything else (UI,
+    // /api) requires a session — including the language switcher, which
+    // writes the language cookie (issue #419).
     let is_auth_page = path == "/login" || path == "/login/";
-    let is_lang_switch = path.starts_with("/lang/");
 
-    if session_token.is_none() && !is_auth_page && !is_lang_switch {
+    if session_token.is_none() && !is_auth_page {
         let next = if path == "/" || path.is_empty() {
             "/".to_string()
         } else {
@@ -156,8 +154,9 @@ pub async fn handle(
 
     // ── Language switcher ───────────────────────────────────────────
     // `GET /lang/{code}` — remember the operator's language choice and
-    // send them back where they came from. It is public: the switcher
-    // has to work on the login page, where nobody can sign in yet.
+    // send them back where they came from. It sits behind the session
+    // gate above like every other functional route (issue #419): it
+    // writes a cookie, so it is not one of the anonymous paths.
     if let Some(code) = path.strip_prefix("lang/") {
         if method != "GET" {
             return Ok(not_found(lang));
