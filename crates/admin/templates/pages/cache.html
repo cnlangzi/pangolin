@@ -1,6 +1,6 @@
 {% extends "layouts/base.html" %}
 
-{% block title %}{{ lang.t("cache.page_title") }} — Pangolin{% endblock %}
+{% block title %}{{ lang.t("cache.title") }} — Pangolin{% endblock %}
 
 {% block content %}
 <main class="min-w-0 w-full px-4 py-6 md:px-6 lg:px-8">
@@ -12,10 +12,15 @@
         {{ lang.t("cache.subtitle") }}
       </p>
     </div>
+    {# The clear empties the whole cache: the table below has to show
+       it. The endpoint answers with JSON, so the table is fetched
+       again once the request is done — with the filters the operator
+       is looking at. #}
     <button hx-post="/cache/clear"
-            hx-vals='{"_csrf": "__CSRF__"}'
+            hx-vals='{"_csrf": "{{ csrf_token }}"}'
             hx-swap="none"
             hx-confirm="{{ lang.t("cache.clear_confirm") }}"
+            hx-on::after-request="htmx.ajax('GET', '/api/cache/entries' + window.location.search, {target: '#cache-entries', swap: 'innerHTML'})"
             class="px-3 py-1.5 rounded-lg text-sm font-medium border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800">
       {{ lang.t("cache.clear") }}
     </button>
@@ -48,8 +53,8 @@
       <select id="cache-filter-tier" name="tier"
               class="rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 px-3 py-1.5 text-sm text-slate-900 dark:text-white">
         <option value="" {% if filter_tier == "" %}selected{% endif %}>{{ lang.t("cache.filter_tier_all") }}</option>
-        <option value="memory" {% if filter_tier == "memory" %}selected{% endif %}>{{ lang.t("cache.filter_tier_memory") }}</option>
-        <option value="disk" {% if filter_tier == "disk" %}selected{% endif %}>{{ lang.t("cache.filter_tier_disk") }}</option>
+        <option value="memory" {% if filter_tier == "memory" %}selected{% endif %}>{{ lang.t("cache.tier_memory") }}</option>
+        <option value="disk" {% if filter_tier == "disk" %}selected{% endif %}>{{ lang.t("cache.tier_disk") }}</option>
       </select>
     </div>
     <div>

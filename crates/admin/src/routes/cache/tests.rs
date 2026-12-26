@@ -246,9 +246,15 @@ async fn the_entries_fragment_is_empty_without_a_cache() {
         .expect("body")
         .to_bytes();
     let html = String::from_utf8_lossy(&bytes).into_owned();
+    // A gateway without a cache has nothing to list, and the page
+    // says so: the fragment does not claim that a filter missed.
     assert!(
-        html.contains("No cached object matches this filter."),
+        !html.contains("No cached object matches this filter."),
         "{html}"
+    );
+    assert!(
+        html.contains("Objects"),
+        "the totals are still there: {html}"
     );
 }
 
@@ -283,6 +289,71 @@ fn the_filters_are_read_from_the_parameters() {
     assert!(empty.tier.is_none());
     assert_eq!(empty.sort, CacheEntrySort::Size);
     assert_eq!(empty.page, 0);
+}
+
+/// The page carries the CSRF token as a field.
+///
+/// The token is **not** a placeholder the page substitutes: the table
+/// renders the cache's own labels, and a path that carries the
+/// literal `__CSRF__` would otherwise have the session's token
+/// written into it (issue #418).
+#[tokio::test]
+async fn the_page_carries_the_csrf_token_as_a_field() {
+    let (_dir, app) = make_test_app();
+    let resp = render(&app, "abc123", b"", Lang::En)
+        .await
+        .expect("the page");
+    let body = resp.into_body();
+    let bytes = http_body_util::BodyExt::collect(body)
+        .await
+        .expect("body")
+        .to_bytes();
+    let html = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(
+        html.contains("abc123"),
+        "the token must be in the button: {html}"
+    );
+    assert!(
+        !html.contains("__CSRF__"),
+        "the page must not carry the placeholder: {html}"
+    );
+}
+
+/// The pagination reaches every page.
+///
+/// The window around the current page is bounded, but the first and
+/// the last are in it: a page the operator cannot reach is a page
+/// that does not exist (issue #418).
+#[test]
+fn the_pagination_reaches_the_last_page() {
+    let query = CacheEntryQuery {
+        page: 20,
+        ..Default::default()
+    };
+    let links = page_links(&query, 40, Lang::En);
+    let numbers: Vec<usize> = links.iter().map(|link| link.number).collect();
+    assert!(
+        numbers.contains(&0),
+        "the first page must be reachable: {numbers:?}"
+    );
+    assert!(
+        numbers.contains(&39),
+        "the last page must be reachable: {numbers:?}"
+    );
+    assert!(
+        numbers.contains(&19),
+        "the previous page must be reachable: {numbers:?}"
+    );
+    assert!(
+        numbers.contains(&21),
+        "the next page must be reachable: {numbers:?}"
+    );
+    // The window stays bounded: a thousand pages do not render a
+    // thousand links.
+    assert!(
+        links.len() <= 9,
+        "the pagination must stay bounded: {numbers:?}"
+    );
 }
 
 /// The site's domain literals come from the live routing index.

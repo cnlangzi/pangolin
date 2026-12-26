@@ -9,9 +9,10 @@
 //! * `GET /api/cache/entries` — the table, an HTMX fragment. The
 //!   answer carries `Cache-Control: no-store`: it is a snapshot of
 //!   the cache's contents.
-//! * `POST /cache/purge` — the deletion. The body carries the scope
-//!   and the target; the answer is the refreshed table, so the row
-//!   that was deleted disappears without a full page reload.
+//! * `POST /cache/purge` — the deletion. The scope and its target
+//!   ride in the **query string** and the `_csrf` token in the body;
+//!   the answer is the refreshed table, so the row that was deleted
+//!   disappears without a full page reload.
 //!
 //! The cache answers through the [`pangolin_core::CacheAdmin`]
 //! bridge the gateway installs on the [`App`]: the admin crate
@@ -32,7 +33,7 @@ use pangolin_core::App;
 use pangolin_core::cache::{CacheEntryQuery, CacheEntrySort, CachePurgeScope, CacheTier};
 
 use crate::i18n::Lang;
-use crate::routes::helpers::{ok_html_no_store, parse_form};
+use crate::routes::helpers::{internal_error_html, ok_html, ok_html_no_store, parse_form};
 use crate::templates::{
     CacheCardView, CacheEntriesView, CacheEntryRow, CachePageTemplate, PageLink,
 };
@@ -98,24 +99,37 @@ pub async fn handle_clear(app: &Arc<App>) -> http::Result<Resp> {
 /// link (issue #418).
 pub async fn render(app: &Arc<App>, csrf: &str, params: &[u8], lang: Lang) -> http::Result<Resp> {
     let query = query_from(params, "");
-    let page = app.cache_entries(&query);
-    let html = CachePageTemplate {
-        csrf_token: csrf.to_string(),
+    let page = entries_page(app, &query).await;
+    let cache_enabled = app.cache_admin.read().is_some();
+    let html = match (CachePageTemplate {
+        csrf_token: crate::safe_csrf(csrf),
         active_nav: "cache",
         lang,
-        cache_enabled: app.cache_admin.read().is_some(),
+        cache_enabled,
         filter_host: query.host.clone().unwrap_or_default(),
         filter_path: query.path.clone().unwrap_or_default(),
         filter_tier: tier_param(query.tier),
         filter_sort: sort_param(query.sort),
         page: page.clone(),
         rows: rows_for(app, &page, lang, &query),
-        pages: page_links(&query, page.page_count),
-        filter_query: filter_query(&query, ""),
-    }
+        pages: page_links(&query, page.page_count, lang),
+        filtered: query.host.is_some() || query.path.is_some() || query.tier.is_some(),
+        total_size_display: pangolin_core::traffic::format_bytes(page.total_bytes),
+    })
     .render()
-    .unwrap_or_default();
-    crate::ok_html_with_csrf(html, csrf)
+    {
+        Ok(html) => html,
+        Err(e) => {
+            log::error!("cache: the catalog page did not render: {e}");
+            return internal_error_html(&e.to_string());
+        }
+    };
+    // The assets and the CSRF placeholder are substituted. The
+    // placeholder is replaced only where a template puts a token
+    // (the hidden field of a form, the `hx-vals` of a button), so the
+    // catalog's own labels cannot have the session's token written
+    // into them (issue #418).
+    ok_html(crate::render_with_assets_and_csrf(html, csrf))
 }
 
 /// `GET /api/cache/entries` — the catalog table, as an HTMX fragment.
@@ -130,26 +144,28 @@ pub async fn api_entries(
     lang: Lang,
 ) -> http::Result<Resp> {
     let query = query_from(params, "");
-    let page = app.cache_entries(&query);
-    let html = CacheEntriesView {
-        lang,
-        rows: rows_for(app, &page, lang, &query),
-        page: page.clone(),
-        pages: page_links(&query, page.page_count),
-        filter_query: filter_query(&query, ""),
-    }
-    .render()
-    .unwrap_or_default();
-    ok_html_no_store(crate::render_with_csrf(html, csrf))
+    let page = entries_page(app, &query).await;
+    let html = match entries_view(app, csrf, &page, &query, lang).render() {
+        Ok(html) => html,
+        Err(e) => {
+            log::error!("cache: the catalog table did not render: {e}");
+            return internal_error_html(&e.to_string());
+        }
+    };
+    ok_html_no_store(crate::render_with_assets_and_csrf(html, csrf))
 }
 
 /// `POST /cache/purge` — drop the cached objects the scope names.
 ///
-/// The body carries the scope and the target:
+/// The scope and its target ride in the **query string**:
 ///
 /// * `scope=entry` — `digest`
 /// * `scope=path` — `host` and `path`
 /// * `scope=site` — `site`, the site's name
+///
+/// The body's `_csrf` token is what the admin checks, and the
+/// filters ride along under their own names, so the refreshed table
+/// keeps the view the operator was looking at.
 ///
 /// The answer is the refreshed table: the row that was deleted
 /// disappears without a full page reload.
@@ -172,17 +188,58 @@ pub async fn handle_purge(
     // The refreshed table: the filters of the request survive the
     // deletion, so the operator lands on the view they asked for.
     let query = query_from(params, "filter_");
-    let page = app.cache_entries(&query);
-    let html = CacheEntriesView {
+    let page = entries_page(app, &query).await;
+    let html = match entries_view(app, csrf, &page, &query, lang).render() {
+        Ok(html) => html,
+        Err(e) => {
+            log::error!("cache: the catalog table did not render: {e}");
+            return internal_error_html(&e.to_string());
+        }
+    };
+    ok_html_no_store(crate::render_with_assets_and_csrf(html, csrf))
+}
+
+/// The catalog table, as the fragment renders it.
+///
+/// The page, the fragment and the deletion's answer all show the same
+/// table: one builder, three callers.
+fn entries_view(
+    app: &Arc<App>,
+    csrf: &str,
+    page: &pangolin_core::cache::CacheEntryPage,
+    query: &CacheEntryQuery,
+    lang: Lang,
+) -> CacheEntriesView {
+    CacheEntriesView {
+        csrf_token: crate::safe_csrf(csrf),
         lang,
-        rows: rows_for(app, &page, lang, &query),
+        cache_enabled: app.cache_admin.read().is_some(),
+        filtered: query.host.is_some() || query.path.is_some() || query.tier.is_some(),
         page: page.clone(),
-        pages: page_links(&query, page.page_count),
-        filter_query: filter_query(&query, ""),
+        rows: rows_for(app, page, lang, query),
+        pages: page_links(query, page.page_count, lang),
+        total_size_display: pangolin_core::traffic::format_bytes(page.total_bytes),
     }
-    .render()
-    .unwrap_or_default();
-    ok_html_no_store(crate::render_with_csrf(html, csrf))
+}
+
+/// The catalog, read on the blocking pool.
+///
+/// The scan walks both tiers' indexes: it is a short walk over the
+/// entries, but a cache with a hundred thousand objects is a walk
+/// that does not belong on the admin's async worker.
+async fn entries_page(
+    app: &Arc<App>,
+    query: &CacheEntryQuery,
+) -> pangolin_core::cache::CacheEntryPage {
+    let app = Arc::clone(app);
+    let query = query.clone();
+    match tokio::task::spawn_blocking(move || app.cache_entries(&query)).await {
+        Ok(page) => page,
+        Err(e) => {
+            log::warn!("cache: the catalog scan died: {e}");
+            pangolin_core::cache::CacheEntryPage::default()
+        }
+    }
 }
 
 /// The query the catalog answers, read from the request's parameters.
@@ -270,10 +327,12 @@ fn rows_for(
             let site = pangolin_core::index::lookup_site(&indexes, &entry.label.host)
                 .map(|site| site.name.clone())
                 .unwrap_or_default();
+            let address = format!("{}{}", entry.label.host, entry.label.path);
             CacheEntryRow {
                 digest: entry.digest.clone(),
                 host: entry.label.host.clone(),
                 path: entry.label.path.clone(),
+                address: address.clone(),
                 encoding: entry.label.encoding.clone(),
                 in_memory: entry.in_memory,
                 on_disk: entry.on_disk,
@@ -299,21 +358,59 @@ fn rows_for(
 /// The pages the operator can pick.
 ///
 /// The list is bounded: a cache with a thousand pages does not render
-/// a thousand links, it renders the pages around the current one.
-fn page_links(query: &CacheEntryQuery, page_count: usize) -> Vec<PageLink> {
+/// a thousand links, it renders the pages around the current one —
+/// and the first and the last, so every page stays reachable
+/// (issue #418).
+fn page_links(query: &CacheEntryQuery, page_count: usize, lang: Lang) -> Vec<PageLink> {
     if page_count == 0 {
         return Vec::new();
     }
-    let current = query.page.min(page_count.saturating_sub(1));
+    let last = page_count - 1;
+    let current = query.page.min(last);
+    let mut links: Vec<PageLink> = Vec::new();
+    // The first page: the operator must be able to go back to it.
+    if current > 2 {
+        links.push(page_link(query, 0, current, "1"));
+    }
+    // The previous page.
+    if current > 0 {
+        links.push(page_link(
+            query,
+            current - 1,
+            current,
+            &lang.t("cache.page_previous"),
+        ));
+    }
+    // The window around the current page.
     let first = current.saturating_sub(2);
-    let last = (current + 2).min(page_count.saturating_sub(1));
-    (first..=last)
-        .map(|number| PageLink {
-            number,
-            current: number == current,
-            href: page_href(query, number),
-        })
-        .collect()
+    let end = (current + 2).min(last);
+    for number in first..=end {
+        links.push(page_link(query, number, current, &(number + 1).to_string()));
+    }
+    // The next page.
+    if current < last {
+        links.push(page_link(
+            query,
+            current + 1,
+            current,
+            &lang.t("cache.page_next"),
+        ));
+    }
+    // The last page.
+    if current + 2 < last {
+        links.push(page_link(query, last, current, &(last + 1).to_string()));
+    }
+    links
+}
+
+/// One link of the pagination.
+fn page_link(query: &CacheEntryQuery, number: usize, current: usize, label: &str) -> PageLink {
+    PageLink {
+        number,
+        current: number == current,
+        href: page_href(query, number),
+        label: label.to_string(),
+    }
 }
 
 /// The link to one page of the catalog.
@@ -375,8 +472,8 @@ fn filter_query(query: &CacheEntryQuery, prefix: &str) -> String {
 /// would break the URL. The filters ride along, so the refreshed
 /// table keeps the view the operator was looking at.
 ///
-/// The body carries the CSRF token and nothing else — the admin reads
-/// it from the body, never from the query string.
+/// The body's CSRF token is what the admin checks: the admin reads it
+/// from the body, never from the query string.
 fn purge_url(scope: &str, target: &[(&str, &str)], query: &CacheEntryQuery) -> String {
     let mut parts: Vec<String> = vec![format!("scope={}", urlencoding::encode(scope))];
     for (name, value) in target {

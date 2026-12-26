@@ -43,6 +43,12 @@ pub struct CacheEntryRow {
     pub host: String,
     /// The path the object was stored for.
     pub path: String,
+    /// The object's address: the host and the path, the way the
+    /// operator reads it.
+    ///
+    /// The confirmations name it: a table of a hundred rows must not
+    /// offer a hundred identical "delete this?" questions.
+    pub address: String,
     /// The encoding the object was stored for.
     pub encoding: String,
     /// Whether the memory tier holds the object.
@@ -82,6 +88,11 @@ pub struct PageLink {
     pub current: bool,
     /// The link to the page.
     pub href: String,
+    /// The text the link shows.
+    ///
+    /// A page number for the pages themselves, "previous" and "next"
+    /// for the two that turn the page.
+    pub label: String,
 }
 
 /// The catalog page.
@@ -101,6 +112,8 @@ pub struct CachePageTemplate {
     pub lang: Lang,
     /// Whether the gateway runs with a cache.
     pub cache_enabled: bool,
+    /// Whether the operator filtered the catalog.
+    pub filtered: bool,
     /// The host filter the operator typed.
     pub filter_host: String,
     /// The path filter the operator typed.
@@ -115,8 +128,9 @@ pub struct CachePageTemplate {
     pub rows: Vec<CacheEntryRow>,
     /// The pages the operator can pick.
     pub pages: Vec<PageLink>,
-    /// The query string that keeps the filters.
-    pub filter_query: String,
+    /// The total size of the matched objects, as the operator reads
+    /// it.
+    pub total_size_display: String,
 }
 
 /// The catalog table.
@@ -127,14 +141,26 @@ pub struct CachePageTemplate {
 #[derive(Template)]
 #[template(path = "views/cache/_entries.html")]
 pub struct CacheEntriesView {
+    /// The session's CSRF token.
+    ///
+    /// The token is a **field**, not a placeholder the page
+    /// substitutes: the table renders the cache's own labels, and a
+    /// path that carries the literal `__CSRF__` would have the
+    /// session's token written into it (issue #418).
+    pub csrf_token: String,
     /// The interface language the fragment is rendered in.
     pub lang: Lang,
+    /// Whether the gateway runs with a cache.
+    pub cache_enabled: bool,
+    /// Whether the operator filtered the catalog.
+    pub filtered: bool,
     /// The page of the catalog.
     pub page: CacheEntryPage,
     /// The rows of the page.
     pub rows: Vec<CacheEntryRow>,
     /// The pages the operator can pick.
     pub pages: Vec<PageLink>,
-    /// The query string that keeps the filters.
-    pub filter_query: String,
+    /// The total size of the matched objects, as the operator reads
+    /// it.
+    pub total_size_display: String,
 }
