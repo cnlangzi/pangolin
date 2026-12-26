@@ -32,3 +32,6 @@ pub mod sites;
 pub mod system;
 pub mod traffic;
 pub mod tun;
+
+#[cfg(test)]
+mod tests;

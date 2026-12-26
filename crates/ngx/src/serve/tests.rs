@@ -59,32 +59,61 @@ async fn request(addr: SocketAddr, raw: &str) -> String {
     String::from_utf8_lossy(&answer).into_owned()
 }
 
-/// The admin listener answers the health endpoint.
+/// The admin listener answers the status endpoints without a session.
 ///
 /// The regression this pins: the admin UI is served by the
 /// gateway's own hyper listener now (issue #261), and the health
 /// endpoint has to keep answering on it.
+///
+/// The status endpoints are the operator's liveness probe, so they
+/// answer without credentials. The listener answers them before the
+/// admin handler sees the request — they never reach the session
+/// gate. The gate itself is pinned by
+/// `the_admin_anonymous_surface_is_the_status_endpoints` in
+/// `crates/admin/src/routes/tests.rs`.
 #[tokio::test]
-async fn the_admin_listener_answers_the_health_endpoint() {
+async fn the_admin_listener_answers_the_status_endpoints() {
     let (_dir, app) = test_app().await;
     let (addr, _sessions, shutdown) = start_listener(app).await;
 
+    for path in ["/health", "/ping"] {
+        let answer = request(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            answer.starts_with("HTTP/1.1 200 OK"),
+            "{path} must answer without a session: {answer:?}"
+        );
+        assert!(
+            answer
+                .to_ascii_lowercase()
+                .contains("content-type: text/plain"),
+            "{path} must answer as text: {answer:?}"
+        );
+        // The body is empty: the probe reads the status line, and a
+        // body would only make the answer bigger.
+        let body = answer.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        assert!(
+            body.is_empty(),
+            "{path} must answer with an empty body: {answer:?}"
+        );
+    }
+
+    // `/healthz` reports the generation's state: 200 while it serves,
+    // 503 while it drains. Either is an answer — the point is that it
+    // answers at all without a session.
     let answer = request(
         addr,
-        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
     )
     .await;
     shutdown.cancel();
 
     assert!(
-        answer.starts_with("HTTP/1.1 200 OK"),
-        "the health endpoint must answer: {answer:?}"
-    );
-    assert!(
-        answer
-            .to_ascii_lowercase()
-            .contains("content-type: text/plain"),
-        "the health endpoint must answer as text: {answer:?}"
+        answer.starts_with("HTTP/1.1 200 OK") || answer.starts_with("HTTP/1.1 503"),
+        "/healthz must answer without a session: {answer:?}"
     );
 }
 
