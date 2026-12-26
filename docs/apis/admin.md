@@ -30,6 +30,7 @@ fragments, not JSON.
 | `GET` | `/api/ratelimit/rules` | `text/html` fragment | the IP-rule table; it carries the substituted `_csrf` the delete buttons need |
 | `GET` | `/api/ratelimit/blocked` | `text/html` fragment | the live list of blocked clients |
 | `GET` | `/api/cache/card` | `text/html` fragment | the edge cache card that the admin UI polls |
+| `GET` | `/api/cache/entries` | `text/html` fragment | the edge cache's catalog table — the `/cache` page's rows, its totals and its pagination (issue #418). It carries the substituted `_csrf` the delete buttons need |
 | `GET` | `/api/logs/bots/summary` | `text/html` fragment | the summary that the bot logs page polls |
 | `GET` | `/api/logs/referers/summary` | `text/html` fragment | the summary that the referral logs page polls |
 | `GET` | `/api/tun/sessions` | `text/html` fragment | the live tunnel sessions of every node, grouped by node; the `/tun` page polls it |
@@ -52,6 +53,41 @@ responses depend on the endpoint, as listed below.
 | `POST` | `/api/domains/{domain}/edit` | `302` to `/domains` | update a domain — the edit form posts here |
 | `POST` | `/api/tun/{name}/sessions/{id}/activate` | `200`, `text/html` fragment | make the session the tunnel node's **Active** session; the answer is the refreshed sessions fragment |
 | `POST` | `/api/tun/{name}/sessions/{id}/disconnect` | `200`, `text/html` fragment | close the session; the answer is the refreshed sessions fragment |
+| `POST` | `/cache/purge` | `200`, `text/html` fragment | delete the cached objects the scope names; the answer is the refreshed catalog table (issue #418). The scope and its target ride in the query string — `scope=entry` and `digest`, `scope=path` and `host` + `path`, or `scope=site` and `site` — and the `_csrf` token in the body |
+
+## The edge cache's catalog
+
+`GET /api/cache/entries` answers the **table** of the `/cache` page:
+the cached objects, their totals and their pagination. The query
+string carries the filters:
+
+| Parameter | Meaning |
+| --- | --- |
+| `host` | keep the objects whose host contains this text |
+| `path` | keep the objects whose path contains this text |
+| `tier` | `memory`, `disk`, or empty for both |
+| `sort` | `size` or `last_used` (both descending) |
+| `page` | the page to answer — the first one is page 0 |
+
+The answer is a snapshot of the cache's contents, so it carries
+`Cache-Control: no-store`, and the substituted `_csrf` the delete
+buttons need.
+
+`POST /cache/purge` deletes the objects the scope names and answers
+with the **refreshed** table, so the row that was deleted disappears
+without a full page reload. The scope and its target ride in the
+query string; the `_csrf` token rides in the body. The three scopes
+are:
+
+| Scope | The query string carries | What it removes |
+| --- | --- | --- |
+| `entry` | `digest` | that one cached object |
+| `path` | `host`, `path` | the path's primary slot **and** every one of its variants |
+| `site` | `site` | every cached object whose host belongs to one of the site's domains |
+
+The endpoints need a session, and the POST needs the session's
+`_csrf` token — like every other write the admin UI makes. The
+behaviour is described in [the cache design](../design/cache.md).
 
 ## JSON
 

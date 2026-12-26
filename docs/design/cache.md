@@ -15,12 +15,14 @@ responses Pangolin caches and how it chooses a storage tier.
 - Prefer small files to make better use of cache capacity.
 - A cache read or write failure does not fail the request; requests the
   cache cannot serve go to the upstream backend.
+- The operator sees what the cache holds and can drop one entry, one
+  path or one site of it — from the admin UI, with a session.
 
 ## Non-goals
 
-- Exposing the invalidation or the counters on `/api/v1/` — the
-  dashboard-facing API is a published contract, and extending it is
-  a change of its own.
+- Exposing the catalog, the invalidation or the counters on
+  `/api/v1/` — the dashboard-facing API is a published contract, and
+  extending it is a change of its own.
 - Per-site cache policies (a database table, an admin page, an
   `/api/v1/` endpoint).
 - Varying on the origin's own `Vary` declaration.
@@ -158,9 +160,9 @@ mitigations, in the order they are worth reaching for:
 2. **Let it expire.** The entry's freshness is the origin's
    `max-age` (capped by `cache.ttl`), so a stale answer is a
    `max-age` away.
-3. **Invalidate the path.** A `PURGE /app.css` drops the entry, and
-   the next request goes to the origin — see
-   [Invalidation](#invalidation).
+3. **Invalidate the path.** The admin's cache page drops the
+   entry of `/app.css`, and the next request goes to the origin —
+   see [Invalidation](#invalidation).
 
 **What it buys.** A file that is requested with a changing query
 string — a signed URL, a cache-buster that changes every build —
@@ -304,18 +306,35 @@ An entry is **two files**, both under
 | File | What it holds |
 | --- | --- |
 | `<digest>.body` | the body, written once and never changed |
-| `<digest>.meta` | a 20-byte header and the serialized metadata |
+| `<digest>.meta` | a 42-byte header, the label and the serialized metadata |
 
 The digest is derived from the cache key alone: no user input
 reaches a path, so there is no path-traversal surface.
 
-The `.meta` header is the magic `PGLM` (4 bytes), the length of the
-internal metadata (u32), the length of the header metadata (u32) and
-the length of the body (u64) — 20 bytes in all — followed by the two
-serialized metadata blocks. The body length is in the header so that
-a reader knows the size of the body **before** it opens the `.body`
-file: that is what makes a range request answerable from the disk
-tier.
+The `.meta` header is the magic `PGLN` (4 bytes), the version (u8),
+the flags (u8), the length of the label (u32), the length of the body
+(u64), the creation time (u64), the fresh-until time (u64), the
+length of the internal metadata (u32) and the length of the header
+metadata (u32) — 42 bytes in all — followed by the label and the two
+serialized metadata blocks.
+
+The body length is in the header so that a reader knows the size of
+the body **before** it opens the `.body` file: that is what makes a
+range request answerable from the disk tier.
+
+**The label is the first thing after the header.** The label is the
+entry's own address — the host, the path and the encoding it was
+stored for — and the three components are length-prefixed inside the
+label block, so no separator can be ambiguous. The label is there
+because an entry that does not carry its own address cannot be
+listed, and the disk tier is the tier that survives a restart
+(issue #418).
+
+**The creation time and the fresh-until time sit next to it**, for the
+same reason: they are the two fields the operator reads, and keeping
+them in the header means the startup sweep reads a **bounded
+prefix** — the fixed header and the label — and never parses
+pingora's blocks.
 
 **The body is written first, the metadata second, and the index
 last.** A reader therefore never sees half an entry: the metadata
@@ -334,12 +353,20 @@ harmless:
 | a `.bin` file | deletes it — the **old** format (issue #334) |
 | a `.meta` without a `.body` | deletes it — the body never landed |
 | a `.body` without a `.meta` | deletes it — the metadata never landed |
+| a `.meta` of a **previous format** | deletes it and its body — the entry has no address (issue #418) |
 | a `.meta` **and** a `.body` | adopts the pair and indexes it |
 
 The old format held the metadata and the body in one `<digest>.bin`
 file. It is **discarded, not read**: the upgrade starts with a cold
 disk cache, and no request is answered from a file the gateway does
 not understand.
+
+The format before the label carried the magic `PGLM` and no address.
+Its entries are discarded the same way: the sweep reads the first
+four bytes of every `.meta` file, and a magic other than `PGLN`
+means the pair belongs to a format this gateway does not understand.
+The disk cache starts cold on the upgrade — the same precedent as the
+change from the `.bin` format.
 
 #### The disk tier's I/O runs on the blocking pool
 
@@ -425,61 +452,108 @@ second.
   the entry and nothing else. The request is answered from the origin
   and the client sees no `5xx`.
 
+## The catalog
+
+The cache is a black box to the operator without a catalog: the
+counters say *how much* is cached, not *what*.
+
+A **cached object** is one stored response, identified by the
+**label** it carries: the normalized host, the path without the query
+string, and the encoding the response was stored for (the empty
+string when the request carried no `Accept-Encoding`). The label is
+the entry's own address.
+
+The label travels with the entry. The proxy's `cache_key_callback`
+already holds the host and the path, and it reads the request's
+`Accept-Encoding` — the same header the variance is computed from —
+so it puts the label into the cache key's **extensions**, and the
+storage reads it back where the key is already at hand. The label is
+**not** parsed back out of the key's framed bytes: that would copy
+the key's encoding rule into a second place, and the two could drift.
+
+Without the label a listing could not be built: the memory tier's
+index was `HashMap<u128, Arc<MemoryEntry>>` and carried no address,
+the disk tier's index rows carried only a size and a last-used
+stamp, and the metadata file held pingora's own blocks — never the
+request's host and path.
+
+### The catalog is merged across the two tiers
+
+Both tiers keep their own index, keyed by digest. The catalog
+**merges** them: one row per cached object, with the tiers marked and
+the two tiers' hit counts summed. The operator thinks in objects
+("this URL"), not in tiers.
+
+A row carries the digest, the label, whether the object is in the
+memory tier, whether it is on the disk, whether it occupies its
+path's **primary slot**, its size, when it was created, when it stays
+fresh until, when it was last used, and its hit count.
+
+The **primary slot** is the entry stored under the path's primary
+digest — the first variant stored for that path. The other encodings
+live under the combined digest `Blake2b(primary‖variance)`. The
+engine tells the two apart by the variance the key carries, and the
+storage remembers the answer in the entry and in the metadata file.
+
+### The catalog is a snapshot
+
+The catalog is read **without blocking the data path**: the scan
+holds the tiers' read lock only, no disk I/O runs while a tier lock
+is held, and no entry's string is copied while the lock is held. The
+label is behind a shared pointer, so the snapshot clones the pointer
+and the text is copied only when the page is built — long after the
+lock is gone.
+
+The hit counters are relaxed atomics inside the entries, so a hit
+adds one increment and takes no lock. The memory tier's hit path is
+therefore exactly as it was: one hash lookup under a read lock, one
+atomic increment, and the reference bit.
+
+### The catalog's filters
+
+The operator filters by a host substring, by a path substring and by
+the tier, sorts by the size or by the last use (both descending), and
+pages 50 rows at a time. The answer carries the number of matching
+objects and their total size — the totals describe the **whole**
+filtered set, not the page.
+
 ## Invalidation
 
 A cached asset that was published again has to take effect at once.
 There are two ways to make that happen, and they answer two
 different questions.
 
-### `PURGE` — one path
+### The admin's cache page — one entry, one path or one site
 
-A `PURGE` request for a path drops the entry that path names:
+The cache page lists the catalog and deletes from it. Three scopes
+are available, and they are the three questions an operator asks:
 
-```http
-PURGE /app.css HTTP/1.1
-Host: example.com
-```
+| Scope | What it names | What it removes |
+| --- | --- | --- |
+| **entry** | the object's digest | that one object |
+| **path** | a host and a path | the path's primary slot **and** every one of its variants |
+| **site** | a site's name | every cached object whose host belongs to one of the site's domains |
 
-The answer is the cache engine's own:
+The **path** scope is resolved by label: every object whose (host,
+path) matches. That is what makes it reach the variants — a digest of
+a single object cannot, because the variants live under the combined
+digest.
 
-| Answer | Meaning |
-| --- | --- |
-| `200` | the entry was there and is gone |
-| `404` | there was no entry for that path |
-| `405` | the path could never be cached — its extension is not on `cache.types` |
-| `500` | the storage failed; the entry is still there |
+The **site** scope is resolved with the router's own wildcard rule
+(`pangolin_core::index::host_matches_domains`), so a wildcard domain
+covers the hosts under it. The admin resolves the site's name to its
+domain literals from the live routing index, the way the log pages'
+site selector does.
 
-A purge never reaches the origin and never creates an entry: it
-only ever removes one. It does not count as a lookup either — a
-purge is not a hit and not a miss.
+All three go through **one removal path**: it takes the set of
+digests, removes each of them from the memory tier and from the disk
+tier, bumps the storage's generation so a queued spill cannot bring
+a removed entry back, and republishes the tiers' occupancy. The
+deletion is **blocking I/O**, so it runs on the blocking pool, the way
+the admin's clear does.
 
-**The purge is not authenticated.** Any client that can reach the
-gateway may drop any cached entry. That is a deliberate trade-off:
-the purge is an operational tool, and the operator's way of using it
-is a `curl` from wherever they sit — a shared secret or an IP
-allowlist would put a second mechanism between the operator and the
-cache. What an unauthenticated purge can do is limited: it can only
-**remove** an entry, never inject one, so the worst case is a cold
-cache — the origin serves the assets it would have served on the
-first request anyway. The answers are a small oracle (a `200` says
-the asset was cached, a `404` that it was not), and the asset URLs
-are public. A deployment that cannot accept even that should put the
-gateway behind an authenticating proxy; the cache has no
-configuration of its own for it.
-
-**What a purge drops.** The key is the path *without* the query
-string, so `PURGE /app.css` drops `/app.css?v=1` and `/app.css?v=2`
-as well: they are one entry.
-
-The encoding is a *variant* of the entry, and a variant lives in a
-secondary slot. A secondary slot is only reachable through the
-primary one — the lookup finds the primary first, and only a
-mismatch sends it on to the variants. A purge drops the primary
-slot, so no variant is reachable any more. The primary's
-provenance timestamp is the tombstone of its variants: a variant
-that was stored before the purge is older than the primary that
-replaced it, so the engine does not serve it either. The next
-request for the path — in any encoding — goes to the origin.
+An object that is already gone is counted as **missing** and the rest
+of the scope is still deleted: a deletion is a count, not an error.
 
 ### The admin's "clear the cache" — everything
 
@@ -501,12 +575,44 @@ The counters are **not** reset: they are the cache's history, not
 its occupancy. The occupancy they publish *is* reset, because the
 tiers are empty afterwards.
 
+### The public listener refuses `PURGE`
+
+**The public `PURGE` is gone.** The public listener answers `405`
+to a `PURGE` request for **every** path, and the request never
+reaches the origin.
+
+> **Breaking change (issue #418).** The unauthenticated
+> `PURGE /path` on the public listener no longer exists. It is
+> replaced by the admin's cache page, which deletes one entry, one
+> path or one site.
+>
+> **What an operator's script has to change.** A script that purged
+> a path with `curl -X PURGE https://example.com/app.css` now gets a
+> `405` and an empty cache. It has to go through the admin UI
+> instead: sign in at `admin.addr`, open `/cache`, and use the
+> "delete path" action — or post to `POST /cache/purge` with the
+> session's cookie and its `_csrf` token, and `scope=path`, the
+> host and the path.
+>
+> **Why.** The cache has no clearing entry point that does not
+> require an admin session any more. A session cookie is host-only
+> and `SameSite=Strict`, so it cannot authenticate a request on the
+> public listener in practice — which is why the replacement is the
+> admin UI and not a cookie on the public listener.
+
+The refusal comes **before** the site lookup: the answer does not
+depend on the cache being enabled, does not consume a site's
+rate-limit budget, and never reaches the origin. The site's traffic
+counters do not move either, and the access-log row carries no site,
+like a request for an unknown host.
+
 ### What is not here
 
-- **Per-site invalidation.** There is no way to say "drop the cache
-  of this one site": a purge names a path, and the clear empties
-  everything.
-- **A published API.** Neither the purge nor the counters are on
+- **Per-site cache policies.** The site scope removes the cached
+  objects of a site; it does not configure how a site is cached. A
+  policy is a database table, an admin page and an `/api/v1/`
+  endpoint of its own.
+- **A published API.** Neither the catalog nor the counters are on
   `/api/v1/`: that API is a contract with the dashboard, and
   extending it is a change of its own.
 
@@ -551,13 +657,12 @@ dashboard.
 ## Where the cache sits in the request
 
 ```
-request_filter        site lookup, rate limit, origin protection
-        │
+request_filter        a PURGE is refused here, before the site lookup
+        │             site lookup, rate limit, origin protection
         ▼
 proxy_cache
    request_cache_filter   the cache is enabled for the eligible requests
-   is_purge               a PURGE stops here and never reaches the origin
-   cache_key_callback     scheme + host + path
+   cache_key_callback     scheme + host + path, and the label
    predictor              a key remembered as uncacheable bypasses the cache
    cache_lookup           memory tier, then disk tier
    admission              the hotness threshold
@@ -572,9 +677,11 @@ does. That is the same order the gateway has always had, and it is
 what an operator expects: the cache does not become a way around the
 rate limiter.
 
-A `PURGE` goes through the same two gates and then stops at the
-cache: it is a request about the cache, not a request for the
-asset.
+A `PURGE` does not reach any of them: it is refused in
+`request_filter`, before the site lookup. The answer is a `405` and
+a short plain text that names the admin endpoint that does the job —
+the request never reaches the origin, and it never consumes a site's
+rate-limit budget.
 
 ## Configuration
 
@@ -589,8 +696,9 @@ for the keys and their defaults.
 | `crates/ngx/src/cache/storage.rs` | the two tiers and the `Storage` implementation |
 | `crates/ngx/src/cache/admission.rs` | the hotness threshold and its decay |
 | `crates/ngx/src/cache/freshness.rs` | how a response's freshness is decided |
-| `crates/ngx/src/cache/key.rs` | the cache key and its variance |
+| `crates/ngx/src/cache/key.rs` | the cache key, its variance and the label |
+| `crates/ngx/src/cache/catalog.rs` | the catalog: the merge, the filters, the sort and the page |
 | `crates/ngx/src/cache/stats.rs` | the counters |
-| `crates/pangolin-core/src/cache.rs` | the public counters and the `CacheAdmin` trait |
-| `crates/ngx/src/proxy.rs` | the `ProxyHttp` hooks that wire the cache up |
-| `crates/admin/src/routes/cache.rs` | the admin's cache card and the "clear the cache" action |
+| `crates/pangolin-core/src/cache.rs` | the public counters, the catalog's types and the `CacheAdmin` trait |
+| `crates/ngx/src/proxy.rs` | the `ProxyHttp` hooks that wire the cache up, and the `PURGE` refusal |
+| `crates/admin/src/routes/cache.rs` | the admin's cache card, the catalog page and the deletion |
