@@ -76,6 +76,7 @@ fn test_fresh_until() -> u64 {
 fn test_row(size: u64, last_used: u64) -> DiskEntryRow {
     DiskEntryRow {
         size,
+        body_size: size,
         last_used: AtomicU64::new(last_used),
         label: test_label("/a.css"),
         created: test_created(),
@@ -473,7 +474,13 @@ async fn disk_hit_promotion_does_not_await_spill() {
     let hex = key::digest_hex(key::digest(&on_disk));
     storage
         .disk
-        .put(&hex, &test_stamp("/on-disk.css"), &serialized, &[b'd'; 512])
+        .put(
+            &hex,
+            &test_stamp("/on-disk.css"),
+            0,
+            &serialized,
+            &[b'd'; 512],
+        )
         .expect("write the entry to the disk");
 
     // Every permit of the write gate is held: the background spill
@@ -510,6 +517,130 @@ async fn disk_hit_promotion_does_not_await_spill() {
     assert!(
         body_path.exists(),
         "the spill must be written once the write gate opens"
+    );
+}
+
+/// The hit count survives a spill.
+///
+/// The disk tier is where a hot object ends up, and a hot object
+/// that loses its count on the way is the one the operator wants to
+/// see (issue #418).
+#[tokio::test]
+async fn the_hit_count_survives_a_spill() {
+    let dir = TempDir::new().expect("tempdir");
+    // The memory tier takes objects up to 1 KiB and holds 1 KiB: the
+    // promotion of the disk entry pushes the one that is in memory
+    // out, and that one goes to the disk.
+    let storage = storage(dir.path(), 1024, 1024 * 1024, 1024 * 1024, 1024);
+    let in_memory = test_key("/in-memory.css");
+    store(storage, &in_memory, &[b'm'; 1024]).await;
+
+    // The object is served three times: the counter goes up.
+    let span = Span::inactive().handle();
+    for _ in 0..3 {
+        let found = storage.lookup(&in_memory, &span).await.expect("lookup");
+        assert!(found.is_some(), "the object must be found");
+    }
+
+    // A disk hit promotes the disk entry and pushes the memory tier
+    // over its budget. The first eviction gives the hot object a
+    // second chance — the reference bit — and the second one takes
+    // it: its spill is on its way to the disk tier.
+    let on_disk = test_key("/on-disk.css");
+    let meta = test_meta(SystemTime::now() + Duration::from_secs(60));
+    let serialized = meta.serialize().expect("serialize");
+    let hex = key::digest_hex(key::digest(&on_disk));
+    storage
+        .disk
+        .put(
+            &hex,
+            &test_stamp("/on-disk.css"),
+            0,
+            &serialized,
+            &[b'd'; 512],
+        )
+        .expect("write the entry to the disk");
+    for _ in 0..2 {
+        let _ = storage.lookup(&on_disk, &span).await.expect("lookup");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The spill lands.
+    let (_, body_path) = entry_paths(dir.path(), &in_memory);
+    for _ in 0..100 {
+        if body_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(body_path.exists(), "the spill must land");
+
+    // The catalog still knows how often the object was served.
+    let page = storage.catalog(&CacheEntryQuery::default());
+    let row = page
+        .entries
+        .iter()
+        .find(|row| row.label.path == "/in-memory.css")
+        .expect("the spilled object must be listed");
+    assert_eq!(row.hits, 3, "the hit count must survive the spill");
+}
+
+/// A removal does not drop the spills of the other objects.
+///
+/// A spill that was queued before the removal must not write the
+/// **removed** object back — but the spills of the objects that are
+/// still there must go through (issue #418).
+#[tokio::test]
+async fn a_removal_does_not_drop_the_spills_of_the_other_objects() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage = storage(dir.path(), 1024, 1024 * 1024, 1024 * 1024, 1024);
+    let in_memory = test_key("/in-memory.css");
+    store(storage, &in_memory, &[b'm'; 1024]).await;
+
+    // Every permit of the write gate is held: the background spill
+    // waits for one of them.
+    let gate = storage.spill_writes.clone();
+    let mut permits = Vec::new();
+    for _ in 0..SPILL_WRITES {
+        permits.push(gate.clone().acquire_owned().await.expect("a permit"));
+    }
+
+    // The promotion pushes the in-memory object out: its spill is
+    // queued behind the gate.
+    let on_disk = test_key("/on-disk.css");
+    let meta = test_meta(SystemTime::now() + Duration::from_secs(60));
+    let serialized = meta.serialize().expect("serialize");
+    let hex = key::digest_hex(key::digest(&on_disk));
+    storage
+        .disk
+        .put(
+            &hex,
+            &test_stamp("/on-disk.css"),
+            0,
+            &serialized,
+            &[b'd'; 512],
+        )
+        .expect("write the entry to the disk");
+    let span = Span::inactive().handle();
+    let _ = storage.lookup(&on_disk, &span).await.expect("lookup");
+
+    // The promoted object is removed while the spill waits.
+    let digest = u128::from_str_radix(&key::digest_hex(key::digest(&on_disk)), 16).expect("digest");
+    let (removed, _) = storage.remove_digests(&[digest]);
+    assert_eq!(removed, 1, "the promoted object must be removed");
+
+    // The gate opens: the spill of the **other** object lands.
+    drop(permits);
+    let (_, body_path) = entry_paths(dir.path(), &in_memory);
+    for _ in 0..100 {
+        if body_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        body_path.exists(),
+        "the spill of an object that is still there must not be dropped"
     );
 }
 

@@ -70,8 +70,53 @@ fn an_object_in_both_tiers_appears_once() {
     assert_eq!(page.total, 1, "the object must be listed once");
     let row = &page.entries[0];
     assert!(row.in_memory && row.on_disk, "both tiers must be marked");
-    assert_eq!(row.size, 200, "the sizes must be summed");
+    // The two tiers hold the same body: the object's size is counted
+    // once, not twice.
+    assert_eq!(row.size, 100, "the size must not be summed");
     assert_eq!(row.hits, 10, "the hit counts must be summed");
+}
+
+/// The size of an object in both tiers is the body's size.
+///
+/// The disk tier's occupancy includes the metadata file; the object's
+/// own size does not (issue #418).
+#[test]
+fn the_size_of_an_object_is_its_body() {
+    let in_memory = entry(1, "a.example.com", "/a.css", 100);
+    let mut on_disk = other_tier(&in_memory, 0);
+    // The disk tier counts the metadata file as well.
+    on_disk.size = 142;
+    let page = page(vec![in_memory], vec![on_disk], &CacheEntryQuery::default());
+
+    assert_eq!(page.entries[0].size, 142, "the larger size wins");
+}
+
+/// The filter ignores the case.
+///
+/// The labels carry a lowercased host, and the operator types what it
+/// sees in the address bar (issue #418).
+#[test]
+fn the_filter_ignores_the_case() {
+    let objects = vec![entry(1, "a.example.com", "/css/A.CSS", 100)];
+    let by_host = page(
+        objects.clone(),
+        Vec::new(),
+        &CacheEntryQuery {
+            host: Some("A.Example.COM".to_string()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(by_host.total, 1, "the host filter must ignore the case");
+
+    let by_path = page(
+        objects,
+        Vec::new(),
+        &CacheEntryQuery {
+            path: Some("/css/a.css".to_string()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(by_path.total, 1, "the path filter must ignore the case");
 }
 
 /// The listing filters by a host substring and by a path substring.

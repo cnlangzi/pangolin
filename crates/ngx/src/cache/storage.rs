@@ -125,6 +125,13 @@ const LABEL_HEADER_LEN: usize = 12;
 /// gateway reserve a gigabyte.
 const MAX_LABEL_LEN: usize = 64 * 1024;
 
+/// How many removals the storage remembers.
+///
+/// The set exists to stop a queued spill from writing a removed
+/// object back. A spill lives for milliseconds, so a few thousand
+/// entries are far more than the window it has to cover.
+const REMOVED_TRACKED: usize = 4096;
+
 /// How long an entry keeps its place in the eviction order.
 ///
 /// The stamp is written at most once a second: a hot key is read
@@ -187,6 +194,17 @@ pub struct EdgeCacheStorage {
     /// burst of evictions would otherwise write a warning per
     /// eviction.
     dropped_spills: AtomicU64,
+    /// The digests a scoped removal took out of the cache.
+    ///
+    /// A spill that was queued before the removal must not write the
+    /// removed object back to the disk tier. The **epoch** drops every
+    /// queued spill — the right answer for a clear, but too coarse for
+    /// a scoped removal: it would drop the spills of unrelated objects
+    /// and lose them (issue #418).
+    ///
+    /// The set is bounded: it holds the last removals, which is far
+    /// more than the window a queued spill can live in.
+    removed: parking_lot::Mutex<std::collections::HashSet<u128>>,
 }
 
 impl EdgeCacheStorage {
@@ -214,6 +232,7 @@ impl EdgeCacheStorage {
             spill_slots: Arc::new(Semaphore::new(SPILL_SLOTS)),
             epoch: AtomicU64::new(0),
             dropped_spills: AtomicU64::new(0),
+            removed: parking_lot::Mutex::new(std::collections::HashSet::new()),
         };
         storage.publish_usage();
         storage
@@ -250,6 +269,9 @@ impl EdgeCacheStorage {
     pub fn clear_all(&self) {
         self.memory.clear();
         self.disk.clear();
+        // Every object is gone: the removals the set remembered are
+        // part of it.
+        self.removed.lock().clear();
         // The generation moves on: the spills that were queued before
         // the clear are dropped, so a cleared entry does not come
         // back from the background.
@@ -293,7 +315,7 @@ impl EdgeCacheStorage {
             let hex = key::digest_hex(digest);
             let disk = &self.disk;
             let outcome =
-                tokio::task::spawn_blocking(move || disk.put(&hex, &stamp, &meta, &body)).await;
+                tokio::task::spawn_blocking(move || disk.put(&hex, &stamp, 0, &meta, &body)).await;
             match outcome {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => return Err(e),
@@ -338,27 +360,35 @@ impl EdgeCacheStorage {
     pub fn remove_digests(&self, digests: &[u128]) -> (usize, u64) {
         let mut removed = 0usize;
         let mut bytes = 0u64;
-        let mut changed = false;
+        let mut taken: Vec<u128> = Vec::new();
         for digest in digests {
             let in_memory = self.memory.remove(*digest);
             let hex = key::digest_hex(*digest);
             let on_disk = self.disk.remove(&hex);
-            if in_memory.is_some() || on_disk.is_some() {
-                removed += 1;
-                changed = true;
-            }
-            if let Some(entry) = in_memory {
-                bytes += entry.body.len() as u64;
-            }
-            if let Some(size) = on_disk {
-                bytes += size;
-            }
+            // The object is one object, even when both tiers hold it:
+            // its size is counted once.
+            let size = in_memory
+                .map(|entry| entry.body.len() as u64)
+                .into_iter()
+                .chain(on_disk)
+                .max();
+            let Some(size) = size else {
+                continue;
+            };
+            removed += 1;
+            bytes += size;
+            taken.push(*digest);
         }
-        if changed {
-            // The generation moves on: a spill that was queued before
-            // the removal is dropped, so the entry the operator removed
-            // does not come back from the background.
-            self.epoch.fetch_add(1, Ordering::Relaxed);
+        if !taken.is_empty() {
+            // The removed digests are remembered: a spill that was
+            // queued before the removal must not write them back, but
+            // the spills of the **other** objects must go through.
+            let mut known = self.removed.lock();
+            if known.len() >= REMOVED_TRACKED {
+                // The oldest removals are long past any queued spill.
+                known.clear();
+            }
+            known.extend(taken);
         }
         self.publish_usage();
         (removed, bytes)
@@ -492,12 +522,18 @@ impl EdgeCacheStorage {
             let inner = counters.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 for victim in spilled {
+                    // The object was removed while the spill waited:
+                    // it must not come back from the background.
+                    if storage.removed.lock().contains(&victim.digest) {
+                        debug!("cache: dropping a spilled object: it was removed");
+                        continue;
+                    }
                     // An entry whose metadata cannot be read is dropped
                     // rather than spilled: the disk copy would be
                     // unreadable too.
                     let Some(meta) = victim.meta else { continue };
                     let hex = key::digest_hex(victim.digest);
-                    match disk.put(&hex, &victim.stamp, &meta, &victim.body) {
+                    match disk.put(&hex, &victim.stamp, victim.hits, &meta, &victim.body) {
                         Ok(()) => inner.record_eviction(),
                         Err(e) => {
                             inner.record_error();
@@ -1302,6 +1338,7 @@ impl MemoryTier {
                         victim.fresh_until.load(Ordering::Relaxed),
                         victim.is_primary,
                     ),
+                    hits: victim.hits.load(Ordering::Relaxed),
                     meta,
                     body: victim.body.clone(),
                 }
@@ -1408,6 +1445,12 @@ struct SpilledEntry {
     /// The object's own address and its freshness — the disk tier
     /// persists them.
     stamp: EntryStamp,
+    /// How often the object was served before it was spilled.
+    ///
+    /// The counter travels with the object: the disk tier is where a
+    /// hot object ends up, and a hot object that loses its count on
+    /// the way is the one the operator wants to see (issue #418).
+    hits: u64,
     /// The serialized metadata, or `None` when it could not be read
     /// (a poisoned lock) — such an object cannot be spilled.
     meta: Option<(Vec<u8>, Vec<u8>)>,
@@ -1492,7 +1535,17 @@ struct DiskIndex {
 /// use without taking the index's write lock (issue #418).
 struct DiskEntryRow {
     /// The bytes the file occupies.
+    ///
+    /// The file is the body **and** the metadata, so this is the
+    /// tier's occupancy — what the budget and the eviction order
+    /// count.
     size: u64,
+    /// The bytes the object's body occupies.
+    ///
+    /// This is the object's own size: the metadata file is the
+    /// tier's overhead, not the object's. The catalog shows this one
+    /// (issue #418).
+    body_size: u64,
     /// When the file was last used, in nanoseconds since the epoch.
     ///
     /// The stamp is written at most once a second: a hot key is read
@@ -1709,6 +1762,7 @@ impl DiskTier {
                 digest.clone(),
                 DiskEntryRow {
                     size: meta.len() + body.len(),
+                    body_size: body.len(),
                     last_used: AtomicU64::new(opened),
                     label: Arc::new(header.label),
                     created: header.created,
@@ -1791,13 +1845,15 @@ impl DiskTier {
             return;
         };
         let size = row.size;
-        // The object's hit count survives a rewrite of its file: a
-        // revalidation does not un-serve the object (issue #418).
+        // The object's hit count never goes down: a revalidation does
+        // not un-serve the object, and a spill carries the count the
+        // memory tier accumulated (issue #418).
         let hits = index
             .entries
             .get(&digest)
             .map(|old| old.hits.load(Ordering::Relaxed))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            + row.hits.load(Ordering::Relaxed);
         row.hits.store(hits, Ordering::Relaxed);
         if let Some(old) = index.insert(digest, row) {
             self.bytes.fetch_sub(old.size, Ordering::Relaxed);
@@ -1862,7 +1918,9 @@ impl DiskTier {
                 Some(TierEntry {
                     digest: value,
                     label: row.label.clone(),
-                    size: row.size,
+                    // The object's own size: the metadata file is the
+                    // tier's overhead, not the object's.
+                    size: row.body_size,
                     created: row.created,
                     fresh_until: row.fresh_until,
                     last_used: nanos_to_secs(row.last_used.load(Ordering::Relaxed)),
@@ -1962,6 +2020,7 @@ impl DiskTier {
         &self,
         digest: &str,
         stamp: &EntryStamp,
+        hits: u64,
         meta: &(Vec<u8>, Vec<u8>),
         body: &[u8],
     ) -> Result<()> {
@@ -1997,12 +2056,13 @@ impl DiskTier {
             digest.to_string(),
             DiskEntryRow {
                 size: body_size + meta_size,
+                body_size: body_size as u64,
                 last_used: AtomicU64::new(now_nanos()),
                 label: stamp.label.clone(),
                 created: stamp.created,
                 fresh_until: stamp.fresh_until,
                 is_primary: stamp.is_primary,
-                hits: AtomicU64::new(0),
+                hits: AtomicU64::new(hits),
             },
         );
         self.enforce_budget();
@@ -2078,6 +2138,7 @@ impl DiskTier {
             digest.to_string(),
             DiskEntryRow {
                 size: body.len() + meta_size,
+                body_size: body.len(),
                 last_used: AtomicU64::new(now_nanos()),
                 label: Arc::new(header.label),
                 created: header.created,
@@ -2112,9 +2173,9 @@ impl DiskTier {
         }
         let row = self.forget(digest);
         match (deleted, row) {
-            (true, Some(row)) => Some(row.size),
+            (true, Some(row)) => Some(row.body_size),
             (true, None) => Some(0),
-            (false, Some(row)) => Some(row.size),
+            (false, Some(row)) => Some(row.body_size),
             (false, None) => None,
         }
     }
