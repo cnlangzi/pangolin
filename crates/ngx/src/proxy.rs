@@ -2498,6 +2498,11 @@ async fn refuse_purge(session: &mut Session) {
     header
         .insert_header("Content-Length", body.len().to_string().as_bytes())
         .ok();
+    // A 405 has to name the methods the resource does serve
+    // (RFC 9110, 15.5.6).
+    header
+        .insert_header("Allow", "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS")
+        .ok();
     if let Err(e) = session.write_response_header(Box::new(header), false).await {
         error!("failed to write the PURGE refusal header: {}", e);
         return;
