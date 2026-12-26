@@ -1,6 +1,6 @@
 {# UTC JSONL dates. Each `link.href` is a full-page GET for the
    page that included this sidebar (history or stats). #}
-<aside class="card p-4 h-fit">
+<aside class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4 h-fit">
   <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3">{{ lang.t("logs.available_dates") }}</h2>
   {% if date_links.is_empty() %}
     <p class="text-xs text-slate-500 dark:text-slate-400">{{ lang.t("logs.no_jsonl_yet") }}</p>

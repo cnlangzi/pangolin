@@ -10,15 +10,15 @@
 {# the endpoint's view struct carries exactly those, so the two       #}
 {# renders cannot drift apart.                                         #}
   <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-    <div class="card p-4">
+    <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4">
       <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("referers.total_hits") }}</div>
       <div class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">{{ summary.total_hits }}</div>
     </div>
-    <div class="card p-4">
+    <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4">
       <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("referers.distinct_pairs") }}</div>
       <div class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">{{ summary.unique_pairs }}</div>
     </div>
-    <div class="card p-4">
+    <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4">
       <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("referers.top_referrer") }}</div>
       <div class="mt-1 text-2xl font-semibold text-slate-900 dark:text-white">
         {% if top_rows.is_empty() %}
@@ -40,7 +40,7 @@
   {# it points at is the per-day log the rows are written to; that    #}
   {# stream has its own drop counter, reported by the writer panel.  #}
   {% if summary.dropped_unique_pairs > 0 %}
-  <div class="card overflow-hidden mb-6">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden mb-6">
     <div class="px-4 py-3 bg-amber-100 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 text-sm">
       <p>{{ lang.tf("referers.saturation_hint_1", self.saturation_args()) }}</p>
       <p class="mt-1">{{ lang.t("referers.saturation_hint_2") }} <code>log.referer.dir</code> <code>referer-YYYY-MM-DD.jsonl</code> {{ lang.t("referers.saturation_hint_3") }}</p>
@@ -50,7 +50,7 @@
 
   {# ── Top-N table (server-rendered) ─────────────────────────────────── #}
   {% if !top_rows.is_empty() %}
-  <div class="card overflow-hidden mb-6">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden mb-6">
     <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700">
       <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("referers.top_referrers_title") }}</h2>
     </div>

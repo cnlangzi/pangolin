@@ -104,10 +104,10 @@ async fn render_bots_with_empty_stats_returns_valid_html() {
         html.contains("<title>Bot logs"),
         "base.html layout not applied: {html}"
     );
-    // The log pages hang under the app bar's Logs group, and the
-    // group names them by their own title keys (issue #413).
+    // The log pages sit in the sidebar under Observability, named by
+    // their own title keys.
     assert!(
-        html.contains("Bot logs</a>"),
+        html.contains("Bot logs</span>"),
         "nav Bot logs link missing: {html}"
     );
     // CSRF / asset placeholders substituted (per docs/admin/template-guide.md).
@@ -2329,7 +2329,7 @@ async fn render_referers_with_empty_stats_returns_valid_html() {
         "base.html layout not applied: {html}"
     );
     assert!(
-        html.contains("Referral logs</a>"),
+        html.contains("Referral logs</span>"),
         "nav Referral logs link missing: {html}"
     );
     assert!(html.contains("<code>Referer</code>"), "HTTP header renamed");

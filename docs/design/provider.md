@@ -122,9 +122,9 @@ Four entries carry a caveat the operator has to know:
   entry" rule.** `ChainLast` reads the rightmost entry of the chain,
   which is the visitor's address because CloudFront and the Tencent
   CDN *append* it. A proxy in front of the origin — CloudFront's
-  **Origin Shield**, the Tencent **中间源** — appends *its* address to
-  the end of the chain too, and the rightmost entry is then that
-  hop's. The visitor's address is one entry further left, and every
+  **Origin Shield**, Tencent's own **intermediate proxy** — appends *its*
+  address to the end of the chain too, and the rightmost entry is then
+  that hop's. The visitor's address is one entry further left, and every
   per-IP decision collapses onto the hop's address.
 
 ### Where the two descriptions come from

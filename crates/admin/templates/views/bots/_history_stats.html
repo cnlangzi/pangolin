@@ -10,7 +10,7 @@
   {% endif %}
 
   {% if filter.host.is_empty() %}
-  <div class="card overflow-hidden mb-6">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden mb-6">
       <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
         <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">
           {{ lang.t("bots.hosts_in_file") }}
@@ -62,7 +62,7 @@
     {% endif %}
 
     {% if !filter.path.is_empty() %}
-    <div class="card overflow-hidden">
+    <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden">
       <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3">
         <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">
           {{ lang.t("bots.col.bots_title") }}
@@ -115,7 +115,7 @@
       </div>
     </div>
     {% else if !filter.bot_name.is_empty() %}
-    <div class="card overflow-hidden">
+    <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden">
       <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
         <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">
           {{ lang.t("bots.paths_title") }}
@@ -183,7 +183,7 @@
     </div>
     {% else if !filter.host.is_empty() %}
     <div id="bots-stats-summary" class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-      <div class="card px-4 py-3">
+      <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm px-4 py-3">
         <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("bots.crawl") }}</p>
         {% if stats.focus.bot_name.is_empty() %}
           <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">{{ lang.t("bots.no_bot_hits") }}</p>
@@ -196,7 +196,7 @@
           </p>
         {% endif %}
       </div>
-      <div class="card px-4 py-3">
+      <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm px-4 py-3">
         <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("bots.last_status") }}</p>
         <p class="mt-1 text-sm text-slate-700 dark:text-slate-200 tabular-nums">
           404 <span id="stats-404">{{ stats.paths_404 }}</span>
@@ -204,7 +204,7 @@
           · 5xx <span id="stats-5xx">{{ stats.paths_5xx }}</span>
         </p>
       </div>
-      <div class="card px-4 py-3">
+      <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm px-4 py-3">
         <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("bots.crawl_files") }}</p>
         <p id="stats-robots" class="mt-1 text-sm font-mono text-slate-700 dark:text-slate-200">
           {% if stats.robots.seen %}
@@ -225,7 +225,7 @@
       </div>
     </div>
 
-    <div class="card overflow-hidden mb-6">
+    <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden mb-6">
       <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
         <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">
           {{ lang.t("bots.by_bot") }}
@@ -281,7 +281,7 @@
       </div>
     </div>
 
-    <div class="card overflow-hidden mb-6">
+    <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden mb-6">
       <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700">
         <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">
           {{ lang.t("bots.needs_attention") }}
@@ -321,7 +321,7 @@
       </div>
     </div>
 
-    <div class="card overflow-hidden">
+    <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden">
       <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
         <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">
           {{ lang.t("bots.by_path") }}

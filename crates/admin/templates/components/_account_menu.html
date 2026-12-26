@@ -1,33 +1,28 @@
 {#
-components/_account_menu.html — the account button and its panel (issue #413).
+components/_account_menu.html — the account button and its panel.
 
-One button in the bar's right cluster. Its panel holds the language
-list and the sign-out form, so the operator has one place to go.
+The last item of the sidebar. Its panel holds the language list and
+the sign-out form, so the operator has one place to go.
 
 A dependency-free `<details>` + `<summary>` dropdown: the panel opens
 without JavaScript.
 
-The panel is `static xl:absolute`. In the desktop bar it floats below
-the trigger; in the drawer it expands in flow. The same fragment
-serves both, so the language list and the sign-out form are written
-once.
+The panel is `absolute` and floats above the trigger: the account
+menu sits at the bottom of the dark sidebar. The entries inside the
+panel follow the theme, so they carry a light and a dark colour each.
 
-The panel follows the theme, like the language switcher of the login
-page does — both are panels that float over a surface, and the entries
-inside them carry a light and a dark colour each.
-
-The visible label is `xl:hidden`: at 1280 pixels and wider only the
-icon shows, and the `aria-label` carries the name — it is the same
-string, so the label-in-name rule holds.
+The visible label is `data-nav-label`: the collapse script hides it
+when the sidebar is an icon rail, and the `aria-label` carries the
+name — it is the same string, so the label-in-name rule holds.
 #}
 <details class="relative">
-  <summary class="flex items-center gap-2 cursor-pointer list-none rounded-lg px-3 py-3 xl:py-2 text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800" aria-label="{{ lang.t("nav.account") }}">
-    <svg class="w-5 h-5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+  <summary data-nav-item class="flex items-center lg:justify-center gap-2.5 cursor-pointer list-none rounded-lg px-3 py-3 lg:py-2 text-sm font-medium text-slate-300 transition-colors hover:text-white hover:bg-slate-800" aria-label="{{ lang.t("nav.account") }}">
+    <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
       <path stroke-linecap="round" stroke-linejoin="round" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"/>
     </svg>
-    <span class="xl:hidden">{{ lang.t("nav.account") }}</span>
+    <span data-nav-label class="lg:hidden">{{ lang.t("nav.account") }}</span>
   </summary>
-  <div class="static xl:absolute z-50 right-0 mt-1 w-56 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-lg py-1">
+  <div class="absolute z-50 left-0 bottom-full mb-1 w-56 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-lg py-1">
     {% if lang.available_langs().len() >= 2 %}
     <p class="px-3 py-1.5 text-xs font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">{{ lang.t("nav.language") }}</p>
     {% endif %}

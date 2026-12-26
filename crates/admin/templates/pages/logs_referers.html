@@ -3,11 +3,11 @@
 {% block title %}{{ lang.t("referers.page_title") }} — Pangolin{% endblock %}
 
 {% block content %}
-<main class="px-4 py-6 md:px-6 lg:px-8 max-w-7xl mx-auto">
+<main class="min-w-0 w-full px-4 py-6 md:px-6 lg:px-8">
   <div class="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
     <div>
       <h1 class="text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">{{ lang.t("referers.title") }}</h1>
-      <p class="text-slate-600 dark:text-gray-300 text-sm md:text-base mt-1">
+      <p class="text-slate-600 dark:text-slate-300 text-sm md:text-base mt-1">
         {{ lang.t("referers.subtitle") }}
       </p>
     </div>
@@ -28,7 +28,7 @@
   {# scopes the summary card *and* the live tail below to that site's #}
   {# configured domains; "All sites" shows everything. #}
   <form method="get" action="/logs/referers"
-        class="card p-4 mb-6 grid grid-cols-2 md:grid-cols-4 gap-3 items-end">
+        class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm p-4 mb-6 grid grid-cols-2 md:grid-cols-4 gap-3 items-end">
     {% include "views/referers/_site_selector.html" %}
     <div class="flex gap-2 col-span-2 md:col-span-1">
       <button type="submit"
@@ -76,7 +76,7 @@
   {# a site is selected at all — an empty domain list with a scope on #}
   {# means "a site was named that has no domains", which must show no #}
   {# rows rather than every site's rows. #}
-  <div id="referers-table" class="card overflow-hidden" data-site-domains="{{ self.site_domains_attr() }}" data-site-scoped="{{ site_scoped }}">
+  <div id="referers-table" class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden" data-site-domains="{{ self.site_domains_attr() }}" data-site-scoped="{{ site_scoped }}">
     <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
       <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("referers.live_tail") }}</h2>
       <span class="text-xs text-slate-500 dark:text-slate-400">{{ lang.t("referers.bounded_buffer") }}</span>

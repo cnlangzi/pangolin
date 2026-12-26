@@ -4,69 +4,131 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{% block title %}Pangolin{% endblock %}</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="/assets/logo.png">
 <link href="/assets/app.css?v=__CSS_HASH__" rel="stylesheet">
 <script>window.__PANGOLIN_I18N = {{ lang.js_dict()|safe }};</script>
 {# Without JavaScript the tab strip cannot switch the panels, so the page #}
 {# falls back to the scrolling form it used to be: every panel is shown #}
-{# and the strip is hidden. The drawer cannot be opened either, so below #}
-{# 1280 pixels it is shown unconditionally and the menu button that would #}
-{# open it is hidden. A browser that runs scripts never parses the       #}
-{# content of a <noscript> element, so the rules apply to exactly the    #}
-{# browsers that need them. See "Navigation and how a change travels" in #}
+{# and the strip is hidden. The overlay drawer cannot be opened either, #}
+{# so below 1024 pixels the sidebar is put in the document flow and the #}
+{# menu button that would open it is hidden. A browser that runs scripts #}
+{# never parses the content of a <noscript> element, so the rules apply #}
+{# to exactly the browsers that need them. See "The shell" in           #}
 {# docs/admin/ui-ux.md.                                                  #}
 <noscript>
   <style>
     [data-tab-panel]{display:block !important}
     [data-tab-strip]{display:none !important}
-    @media not all and (min-width:1280px){
-      [data-nav-panel]{display:flex !important}
+    @media not all and (min-width:1024px){
+      [data-nav-panel]{display:flex !important;position:relative !important;width:100% !important;height:auto !important}
       [data-nav-toggle]{display:none !important}
+      [data-nav-backdrop]{display:none !important}
+    }
+    [data-nav-collapse]{display:none !important}
+    @media (min-width:1024px){
+      [data-nav-panel]{width:16rem !important}
+      [data-nav-label],[data-nav-group]{display:revert !important}
     }
   </style>
 </noscript>
 </head>
-<body class="bg-white dark:bg-slate-900 min-h-screen font-sans antialiased text-slate-900 dark:text-slate-100">
+<body class="bg-slate-50 dark:bg-slate-950 min-h-screen font-sans antialiased text-slate-900 dark:text-slate-100">
 
-{# The application bar (issue #413). Its height is a contract: 36 pixels #}
-{# of logo plus py-3 makes 60 pixels, and six sticky offsets depend on   #}
-{# that number. The destinations live in components/_nav_items.html and  #}
-{# are included once here and once in the drawer, so the two lists cannot #}
-{# drift apart.                                                          #}
-<header class="sticky top-0 z-50 bg-slate-900 dark:bg-slate-800 border-b border-slate-700 dark:border-slate-700 shadow-sm">
-  <div class="flex items-center gap-3 px-4 py-3 max-w-7xl mx-auto">
-    <a href="/" class="flex items-center gap-2.5 shrink-0 text-white font-bold text-lg">
-      <div class="w-9 h-9 rounded-xl bg-accent-500 flex items-center justify-center shadow-lg">
-        <svg class="w-5 h-5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-          <path d="M12 2L2 7l10 5 10-5-10-5z"/>
-          <path d="M2 17l10 5 10-5"/>
-          <path d="M2 12l10 5 10-5"/>
-        </svg>
-      </div>
-      <span class="hidden sm:inline">Pangolin</span>
+{# The dashboard shell. Below 1024 pixels a 60-pixel top bar holds the #}
+{# menu button; at lg and wider that bar is hidden. The destinations   #}
+{# live in components/_nav_items.html and are included once.           #}
+<div class="min-h-screen lg:flex">
+  <div data-nav-backdrop class="hidden lg:hidden fixed inset-0 z-40 bg-slate-900/60" aria-hidden="true"></div>
+
+  <aside id="nav-drawer" data-nav-panel aria-label="{{ lang.t("nav.label_menu") }}"
+         class="hidden lg:flex lg:flex-col fixed lg:sticky top-0 left-0 z-50 w-64 lg:w-16 shrink-0 h-screen lg:overflow-visible max-lg:overflow-y-auto bg-slate-900 dark:bg-slate-950 border-r border-slate-800">
+    {# The rail stays in the viewport. Brand and account stay put;
+       only the destination list scrolls when it does not fit.
+       See "The pinned shell" in docs/admin/ui-ux.md. #}
+    <a href="/" data-nav-item class="flex items-center lg:justify-center gap-2.5 h-[60px] px-4 shrink-0 text-white border-b border-slate-800 min-w-0">
+      {# Preflight caps an image at the parent width, so the mark
+         keeps its 24-pixel size with max-w-none. #}
+      <img src="/assets/logo.png" alt="" width="24" height="24" class="w-6 h-6 max-w-none shrink-0">
+      <span data-nav-label class="lg:hidden min-w-0 flex items-baseline gap-1.5">
+        <span class="font-bold text-lg leading-none">Pangolin</span>
+        <span class="text-xs font-medium text-slate-400 whitespace-nowrap">{{ lang.t("nav.brand_by") }}</span>
+      </span>
     </a>
-    <nav data-nav-desktop class="hidden xl:flex items-center gap-1 min-w-0 flex-1" aria-label="{{ lang.t("nav.label_main") }}">
+    {# Only this list scrolls, and only when the destinations do not
+       fit between the brand and the account menu. #}
+    <nav class="flex-1 min-h-0 flex flex-col px-3 py-4 lg:py-3 overflow-y-auto" aria-label="{{ lang.t("nav.label_main") }}">
       {% include "components/_nav_items.html" %}
     </nav>
-    <div class="flex items-center gap-2 shrink-0">
-      <div class="hidden xl:block">
-        {% include "components/_account_menu.html" %}
-      </div>
-      <button type="button" data-nav-toggle class="xl:hidden text-slate-300 hover:text-white p-2 rounded-lg hover:bg-slate-700 transition-colors" aria-expanded="false" aria-controls="nav-drawer" aria-label="{{ lang.t("nav.menu") }}">
-        <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16"/>
-        </svg>
-      </button>
-    </div>
-  </div>
-  <nav id="nav-drawer" data-nav-panel class="hidden xl:hidden border-t border-slate-700 px-4 py-3 flex flex-col gap-1 max-h-[calc(100vh-60px)] overflow-y-auto" aria-label="{{ lang.t("nav.label_menu") }}">
-    {% include "components/_nav_items.html" %}
-    <div class="border-t border-slate-700 mt-2 pt-2">
+    <div class="mt-auto shrink-0 border-t border-slate-800 p-3">
       {% include "components/_account_menu.html" %}
     </div>
-  </nav>
-</header>
+    {# The collapse control sits on the divider, centered in the
+       viewport, so it stays reachable while the page scrolls. #}
+    <button type="button" data-nav-collapse
+            class="hidden lg:flex fixed top-1/2 left-16 z-[60] h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-slate-700 bg-slate-900 text-slate-300 shadow-sm hover:text-white hover:bg-slate-800 transition-colors"
+            aria-expanded="false"
+            aria-label="{{ lang.t("nav.expand") }}"
+            data-label-collapse="{{ lang.t("nav.collapse") }}"
+            data-label-expand="{{ lang.t("nav.expand") }}">
+      <svg data-nav-collapse-icon class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M8.25 4.5l7.5 7.5-7.5 7.5"/>
+      </svg>
+    </button>
+  </aside>
+  {# A stored expanded choice is applied here, before the first paint
+     of the canvas. The deferred bundle would otherwise leave an
+     expanded rail as icons until it ran. See "Collapse" in
+     docs/admin/ui-ux.md. #}
+  <script>
+    (function () {
+      var panel = document.getElementById('nav-drawer');
+      if (!panel) return;
+      var wide = window.matchMedia && window.matchMedia('(min-width: 1024px)').matches;
+      var stored = null;
+      try { stored = window.localStorage.getItem('pangolin.nav.collapsed'); } catch (e) {}
+      var collapsed = wide && stored !== '0';
+      panel.classList.toggle('lg:w-16', collapsed);
+      panel.classList.toggle('lg:w-64', !collapsed);
+      var marks = panel.querySelectorAll('[data-nav-label], [data-nav-group]');
+      for (var i = 0; i < marks.length; i++) marks[i].classList.toggle('lg:hidden', collapsed);
+      var items = panel.querySelectorAll('[data-nav-item]');
+      for (var j = 0; j < items.length; j++) items[j].classList.toggle('lg:justify-center', collapsed);
+      var sections = panel.querySelectorAll('[data-nav-section]');
+      if (collapsed) {
+        for (var s = 0; s < sections.length; s++) sections[s].open = true;
+      }
+      var collapse = panel.querySelector('[data-nav-collapse]');
+      if (collapse) {
+        collapse.classList.toggle('left-16', collapsed);
+        collapse.classList.toggle('left-64', !collapsed);
+        var icon = collapse.querySelector('[data-nav-collapse-icon]');
+        if (icon) icon.classList.toggle('rotate-180', !collapsed);
+      }
+    })();
+  </script>
 
-{% block content %}{% endblock %}
+  <div class="flex-1 min-w-0 flex flex-col min-h-screen">
+    <header class="lg:hidden sticky top-0 z-30 h-[60px] bg-white/90 dark:bg-slate-900/90 backdrop-blur border-b border-slate-200 dark:border-slate-800">
+      <div class="flex items-center gap-2 h-full px-4 min-w-0">
+        <button type="button" data-nav-toggle class="text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors" aria-expanded="false" aria-controls="nav-drawer" aria-label="{{ lang.t("nav.menu") }}">
+          <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16"/>
+          </svg>
+        </button>
+        <a href="/" class="flex items-center gap-2 min-w-0 text-slate-900 dark:text-white">
+          <img src="/assets/logo.png" alt="" width="24" height="24" class="w-6 h-6 max-w-none shrink-0">
+          <span class="min-w-0 flex items-baseline gap-1.5">
+            <span class="font-bold truncate">Pangolin</span>
+            <span class="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">{{ lang.t("nav.brand_by") }}</span>
+          </span>
+        </a>
+      </div>
+    </header>
+
+    {% block content %}{% endblock %}
+  </div>
+</div>
 
 {# The IP-lookup menu (issue #149). It lives **outside** the content  #}
 {# block, so the tables that open it — which htmx replaces every two  #}

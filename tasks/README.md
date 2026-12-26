@@ -1,58 +1,58 @@
-# 穿山甲 Rust 重写 — 任务拆分
+# Pangolin Rust rewrite — task breakdown
 
-## 分支
+## Branch
 `fix/rust`
 
-## 当前状态
-- Phase 1: ngx (Gateway) — 🔄 进行中
-- Phase 2: tun (Tunnel 客户端) — ❌ TODO
-- Phase 3: admin 后台 SSR + htmx — ❌ TODO
-- Phase 4: 测试（Pebble ACME）— ❌ TODO
+## Current status
+- Phase 1: ngx (Gateway) — 🔄 in progress
+- Phase 2: tun (tunnel client) — ❌ TODO
+- Phase 3: admin backend SSR + htmx — ❌ TODO
+- Phase 4: testing (Pebble ACME) — ❌ TODO
 
-## 任务文件
+## Task files
 
-| 文件 | 说明 |
-|------|------|
-| `phase-1-ngx.md` | ngx 核心（proxy/admin/serve/tunnel/main/ACME） |
-| `phase-2-tun.md` | tun 客户端 |
-| `phase-3-admin.md` | admin 后台 SSR + htmx |
-| `phase-4-testing.md` | Pebble ACME 集成测试 |
+| File | Subject |
+|------|---------|
+| `phase-1-ngx.md` | the ngx core (proxy/admin/serve/tunnel/main/ACME) |
+| `phase-2-tun.md` | the tun client |
+| `phase-3-admin.md` | the admin backend SSR + htmx |
+| `phase-4-testing.md` | the Pebble ACME integration tests |
 
-## Phase 1 详细任务（当前进行中）
+## Phase 1 tasks (the current phase)
 
-### ngx main 组装
-- [ ] 配置加载（TOML → Config）
+### The ngx main assembly
+- [ ] config loading (TOML → Config)
 - [ ] SQLite init + migrate
-- [ ] 索引构建（sites/domains/tokens → Indexes）
-- [ ] 三个服务注册（HTTP proxy / HTTP server / Tunnel WS）
-- [ ] TLS listener
+- [ ] index building (sites/domains/tokens → Indexes)
+- [ ] registering the three services (HTTP proxy / HTTP server / Tunnel WS)
+- [ ] the TLS listener
 
-### Tunnel WS 端点
-- [ ] 独立 TcpListener（不用 pingora ServerSession）
-- [ ] WS 握手 + 子协议升级
-- [ ] 注册 frame 处理（tun 身份验证）
-- [ ] request/response frame 路由
-- [ ] 多 tun 并发管理
+### The tunnel WS endpoint
+- [ ] a standalone TcpListener (not pingora's ServerSession)
+- [ ] the WS handshake + subprotocol upgrade
+- [ ] registering the frame handlers (tun authentication)
+- [ ] the request/response frame routing
+- [ ] managing several tunnels at once
 
-### ACME Cert Manager
-- [ ] stub → 完整实现（instant-acme + rcgen）
-- [ ] 首次申请 + 泛域名支持
-- [ ] 续期检查（启动时 + 后台定时）
-- [ ] autorenew / manual 两种模式
+### The ACME certificate manager
+- [ ] stub → full implementation (instant-acme + rcgen)
+- [ ] the first issuance + wildcard support
+- [ ] the renewal check (at startup + on a timer in the background)
+- [ ] the two modes: autorenew / manual
 
-## 已完成
-- [x] pangolin-core (1653行) — types/parse/index/db/config
+## Done
+- [x] pangolin-core (1653 lines) — types/parse/index/db/config
 - [x] proxy.rs — impl ProxyHttp
 - [x] admin.rs — Admin API REST endpoints
 - [x] serve.rs — impl ServeHttp
-- [x] pingora 升级 0.4 → 0.8.0（CI Rust 1.96 兼容）
-- [x] Makefile 重构（lint/build/ui/test-e2e）
-- [x] CI 复用 Makefile，双绿灯（Rust build + UI build）
+- [x] the pingora upgrade 0.4 → 0.8.0 (CI runs Rust 1.96)
+- [x] the Makefile rework (lint/build/ui/test-e2e)
+- [x] CI reuses the Makefile, two green lights (Rust build + UI build)
 
-## 当前阻塞项
-暂无
+## Current blockers
+None.
 
-## 已提交 commit
+## Commits
 ```
 2a2eb14 ci: remove integration job (no test code yet)
 e0f277a chore: upgrade pingora from 0.4 to 0.8.0
@@ -62,9 +62,9 @@ fa69260 ci: reuse Makefile targets instead of inline cargo/npm commands
 9ea94f5 chore: add Makefile for local development
 ```
 
-## CI 状态
-| Job | 状态 |
-|-----|------|
+## CI status
+| Job | Status |
+|-----|--------|
 | Rust build + unit tests | ✅ |
 | Admin UI build | ✅ |
-| Integration tests | ⏭ 暂时跳过（无测试代码 + pebble 镜像不可用） |
+| Integration tests | ⏭ skipped for now (no test code yet + the pebble image is unavailable) |

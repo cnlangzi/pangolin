@@ -1268,8 +1268,15 @@ async fn cache_e2e_the_admin_card_shows_the_occupancy_and_the_evictions() {
     client.login("admin", "admin").await.expect("login");
 
     let mut card = cache_card(&client).await;
+    // The spill to the disk is a **background** write: `EdgeCacheStorage::spill`
+    // counts the eviction when the file lands and publishes the tiers'
+    // occupancy right after it. Waiting for the eviction alone would read the
+    // card in the window between the two, so the wait is on the disk tier —
+    // the last step of the flow, and the one the eviction precedes. The
+    // unit test that covers the same window waits the same way
+    // (`wait_for_disk_entries`, crates/ngx/src/cache/storage/tests.rs).
     for _ in 0..20 {
-        if card.get("evictions").map(String::as_str) == Some("1") {
+        if card.get("disk_entries").map(String::as_str) == Some("1 entries") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

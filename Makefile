@@ -375,7 +375,7 @@ build-css: download-ui-tools
 	bin/tailwindcss -i $(TAILWIND_INPUT) -o $(TAILWIND_OUTPUT) --minify || exit 1; \
 	if [ $$had_prev = 1 ] && cmp -s $$prev $(TAILWIND_OUTPUT); then \
 		cp -p $$prev $(TAILWIND_OUTPUT); \
-		echo "  app.css 内容未变 — 保留 mtime，不触发重编"; \
+		echo "  app.css unchanged — mtime kept, no rebuild"; \
 	fi
 	@echo "  build-css done → $(TAILWIND_OUTPUT)"
 
@@ -396,7 +396,7 @@ build-ui: download-ui-tools
 	bin/tailwindcss -i $(TAILWIND_INPUT) -o $(TAILWIND_OUTPUT) || exit 1; \
 	if [ $$had_prev = 1 ] && cmp -s $$prev $(TAILWIND_OUTPUT); then \
 		cp -p $$prev $(TAILWIND_OUTPUT); \
-		echo "  app.css 内容未变 — 保留 mtime，不触发重编"; \
+		echo "  app.css unchanged — mtime kept, no rebuild"; \
 	fi
 	@echo "  build-ui done → $(TAILWIND_OUTPUT)"
 

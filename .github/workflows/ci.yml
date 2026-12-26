@@ -33,7 +33,7 @@ jobs:
   # release compile starts from the tree the lint phase warmed.
   # ----------------------------------------------------------------
   lint-build:
-    name: Lint + tests + build (gate + release compile)
+    name: lint-build
     # ubuntu-22.04, not ubuntu-latest: the packaging job below
     # installs the binaries this job produces on debian:12 (glibc
     # 2.36) and rockylinux:9 (glibc 2.34), and a binary compiled on

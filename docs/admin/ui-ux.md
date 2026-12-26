@@ -62,7 +62,7 @@ Five rules hold everywhere:
 Every full page is:
 
 ```html
-<main class="px-4 py-6 md:px-6 lg:px-8 max-w-7xl mx-auto">
+<main class="min-w-0 w-full px-4 py-6 md:px-6 lg:px-8">
   <div class="mb-6">
     <a href="/<list>">…back…</a>
     <h1 id="<page>-title">…title…</h1>
@@ -72,93 +72,169 @@ Every full page is:
 </main>
 ```
 
-- The `<main>` is **wide**: `max-w-7xl`, the same width the list pages
-  use. A narrow column turns a short field into a 1200-pixel input box
-  and leaves the rest of the screen empty.
+- The `<main>` fills the content column: `min-w-0 w-full`, with the
+  same padding on every page. A `max-w-*` cap left unused canvas
+  beside the sidebar, and pages looked wide or narrow depending on
+  the viewport. `min-w-0` keeps a long URL in a table or an activity
+  row from stretching the page past a phone viewport: the `<main>` is
+  a flex item of the content column, and without those two classes
+  the item sizes to its content instead of to the column.
 - The back link, the title and the subtitle live in a block of their
-  own above the body, so every page opens the same way.
-- The application bar above the `<main>` is **60 pixels tall** (a
-  36-pixel logo plus `py-3`). Six sticky offsets depend on that
-  number: the form header's `top-[60px]`, the bot filter row's
-  `top-[104px]` and the settings page's three `lg:top-[120px]`
-  panels. If the bar's height changes, all of them change with it.
+  own above the body, so every page opens the same way. A form
+  page's action buttons sit below that block and above the tabs,
+  on their own row.
+- Below 1024 pixels a **60-pixel top bar** (`h-[60px]`) holds the
+  menu button. Two sticky offsets depend on that number on a narrow
+  viewport: the form header's `top-[60px]` and the bot filter row's
+  `top-[151px]`. At `lg` and wider there is no top bar, so the same
+  headers stick at `lg:top-0` and `lg:top-[91px]`, and the settings
+  side panels at `lg:top-[107px]`.
+- The page canvas is `bg-slate-50 dark:bg-slate-950`. Cards, tables
+  and form panels sit on that canvas as white (or `dark:bg-slate-800`)
+  surfaces, so a list and a dashboard read as one product. The
+  `slate-*` scale is the warm neutral derived from the mark (§8),
+  not Tailwind's cool grey.
 
-### The application bar
+### The shell
 
-The bar above the `<main>` is the application bar: the brand on the
-left, the navigation in the middle, the account menu on the right. It
-is the only navigation between the pages, so its shape is a contract.
+Every full page is a dashboard shell: a **sidebar** of destinations
+and the `<main>` of §2. Below 1024 pixels a 60-pixel top bar opens
+the overlay drawer. The sidebar is the only navigation between the
+pages, so its shape is a contract.
 
 **Composition.**
 
 | Part | Markup | What it holds |
 | --- | --- | --- |
-| The brand | `<a href="/">` | the logo and the wordmark |
-| The row | `<nav data-nav-desktop class="hidden xl:flex">` | the destinations |
-| The account menu | `<details>` | the language list and the sign-out form |
-| The menu button | `<button data-nav-toggle>` | opens the drawer |
-| The drawer | `<nav id="nav-drawer" data-nav-panel>` | the same destinations, in flow |
+| The sidebar | `<aside id="nav-drawer" data-nav-panel>` | the brand, the destinations, the collapse control and the account menu |
+| The destinations | `<nav>` inside the sidebar | the grouped list, written once |
+| The account menu | `<details>` at the bottom of the sidebar | the language list and the sign-out form |
+| The collapse control | `<button data-nav-collapse>` | a button on the vertical divider that expands the desktop icon rail, or collapses it again |
+| The top bar | `<header class="h-[60px] lg:hidden">` | the menu button on a narrow viewport |
+| The menu button | `<button data-nav-toggle>` | opens the overlay drawer |
+| The backdrop | `[data-nav-backdrop]` | closes the drawer on a click |
+| The brand mark | `/assets/logo.png` | the KynoCDN mark at 24×24 pixels; `/favicon.ico` is the same mark |
 
 The destinations are written **once**, in
-`components/_nav_items.html`, and included by the row and by the
-drawer. The two lists used to be written out twice, and they drifted
-apart: a destination in one of them and not the other is a page the
-operator cannot reach.
+`components/_nav_items.html`, and included by the sidebar. The
+desktop sidebar and the mobile drawer are the same panel: a
+destination that lived in two lists drifted apart, and a page the
+operator cannot reach is a page that does not exist. The account
+menu is the last item of that panel.
 
-**Breakpoints.** The row is shown at **1280 pixels** (`xl`) and
-wider; below that the bar shows the menu button and the drawer. The
-1024–1279 pixel band uses the drawer as well: the row would need
-about 1013 of the 1024 pixels it has, and a label that is one
-character longer breaks the row.
+**Groups.** The destinations fall into four groups, and each group
+carries a catalog label:
 
-**The 60-pixel contract.** The bar is 60 pixels tall: a 36-pixel logo
-plus `py-3`. The row's entries carry `xl:py-0 xl:h-9` — 36 pixels,
-the logo's height — so the bar does not grow and the sticky offsets
-keep their values.
+| Group | Key | Destinations |
+| --- | --- | --- |
+| Overview | `nav.dashboard` | `/` |
+| Resources | `nav.group.resources` | `/sites`, `/domains`, `/tun`, `/certs`, `/dns` |
+| Observability | `nav.group.observability` | `/traffic`, `/ratelimit`, and the four log pages |
+| System | `nav.group.system` | `/settings` |
 
-**The width budget.** The nine entries plus the Logs group need about
-869 pixels at `text-sm`, the brand about 114 and the account button
-about 40 — roughly 1055 of the 1248 pixels the `max-w-7xl` container
-offers at 1280 pixels, so about 15 percent of headroom. The durable
-guard is the **cap of ten top-level entries**: a new destination is a
-decision, not a row that quietly grows past the bar's width.
+The four log pages — access, bot, referral and tunnel — are one
+family. They sit under the Observability group as ordinary entries,
+named by the title keys their own pages use (`logs.title`,
+`bots.title`, `referers.title`, `logs_tun.title`), so the navigation
+and the page heading say the same thing in one place.
 
-**The active treatment.** The current page is white over a 2-pixel
-`border-accent-500` underline and carries `aria-current="page"` —
-the same treatment the page subnavs use, so the bar and the subnav
-read as one system. The other entries are `text-slate-300` and light
-up on hover.
+**Section fold.** Resources, Observability and System are
+disclosures. Overview stays outside them. At most one section is
+open: opening another closes the one that was open, so the list is
+less likely to need a scroll. The section that holds the current
+page opens with the page; on Overview every section starts closed.
+A collapsed icon rail shows every destination icon, because the
+section titles are hidden and a closed section would hide the
+icons the rail exists to show. Expanding the rail restores the
+single open section.
 
-**The disclosure.** The four log pages — access, bot, referral and
-tunnel — are one family, and they hang under one `<details>` group
-instead of taking four slots in the row. The group opens without
-JavaScript, and its four children are named by the title keys their
-own pages use (`logs.title`, `bots.title`, `referers.title`,
-`logs_tun.title`), so the navigation and the page heading say the
-same thing in one place.
+**Breakpoints.** The sidebar is shown at **1024 pixels** (`lg`) and
+wider, fixed to the left of the canvas. Below that the top bar shows
+the menu button, and the same sidebar opens as an overlay drawer.
+The old 1280-pixel (`xl`) breakpoint existed because a horizontal
+row of destinations ran out of width; a vertical list does not.
 
-The group and the account menu are native `<details>` elements, and
-that is what keeps them usable without JavaScript. They open and close
-on their own; they do **not** close on `Escape` or on a click
-outside — the only thing the script closes is the drawer, because the
-drawer is the only one of the three that the script opened.
+**Collapse.** At `lg` and wider the sidebar opens as an icon rail
+(`lg:w-16`). Labels, group titles and the brand lockup hide; the
+icons, the brand mark and the account icon stay. The collapse
+control is a small button that sits on the vertical divider between
+the sidebar and the canvas, centered in the viewport. A click
+expands the rail to 256 pixels, and a second click collapses it
+again; the chevron points toward the action. The choice is stored
+in `localStorage` under `pangolin.nav.collapsed` (`1` collapsed,
+`0` expanded) and applied again on the next page — a blocking
+script right after the sidebar applies a stored expanded choice
+before the deferred bundle runs, so a reload of an expanded rail
+does not flash as icons. With no stored choice the rail stays
+collapsed. Below 1024 pixels the overlay drawer is always the full
+256-pixel panel: a collapsed drawer would hide the labels the
+operator opened the menu to read. Without JavaScript the desktop
+sidebar stays expanded, because the control that would open it
+cannot run.
 
-**The drawer.** Below 1280 pixels the drawer carries the same
-destinations in flow below the bar. Its rows are `py-3 text-sm` — 44
-pixels, a touch target — and it scrolls (`max-h-… overflow-y-auto`)
-when it does not fit. Without JavaScript it is shown unconditionally
-(the `<noscript>` rules in `layouts/base.html`): a phone without a
+**The brand lockup.** The sidebar brand is the mark at 24×24
+pixels, the word `Pangolin`, and beside it the smaller line
+`by KynoCDN` (`nav.brand_by`). The mobile top bar uses the same
+lockup. When the sidebar collapses to icons, the words hide and
+the mark stays. At 24 pixels the mark sits inside the 60-pixel
+brand row and the 64-pixel icon rail with a margin on each side.
+The image keeps that size (`max-w-none`): the stylesheet otherwise
+caps an image at the parent width.
+
+**The 60-pixel contract.** Below 1024 pixels the top bar is 60
+pixels tall (`h-[60px]`). At `lg` and wider the top bar is hidden
+(`lg:hidden`) and the content starts at the top of the canvas.
+
+**The active treatment.** The current page carries a 2-pixel
+`border-l-2 border-accent-500` bar, a `bg-slate-800` fill, white
+text, and `aria-current="page"`. The other entries are
+`text-slate-300` and light up on hover. Each entry carries an icon
+and its label; the icon is decorative (`aria-hidden`).
+
+**The drawer.** Below 1024 pixels the sidebar is an overlay: `fixed`,
+`z-50`, and `hidden` until the menu button opens it. A
+`[data-nav-backdrop]` covers the page behind it. The script closes
+the drawer on `Escape`, on a click of the backdrop, and when the
+window grows past 1024 pixels — the persistent sidebar takes over,
+and a drawer left open would sit on top of it. The rows are
+`py-3 text-sm` — 44 pixels, a touch target. At `lg` and wider the
+same rows tighten to `lg:py-2`, because a pointer does not need a
+thumb target and the shorter rows keep the list inside the window.
+
+**The pinned shell.** Admin consoles keep the navigation in the
+viewport while the page scrolls. The sidebar is `lg:sticky
+lg:top-0 lg:h-screen`: the brand stays at the top, the account
+menu stays at the bottom, and only the destination list scrolls
+when it is taller than the space between them. The sidebar itself
+does not scroll away with the page — that left a gap under
+Account and hid the brand. A list that fits shows no scrollbar.
+The rail does not clip its overflow: the account panel is wider
+than the collapsed icon rail, and a clipped panel hides the
+language list and the sign-out.
+
+Without JavaScript the overlay cannot be opened, so below 1024
+pixels the `<noscript>` rules in `layouts/base.html` put the sidebar
+**in the document flow** and hide the menu button: a phone without a
 script would otherwise have no navigation at all.
+
+The account menu is a native `<details>` element, and that is what
+keeps it usable without JavaScript. It opens and closes on its own;
+it does **not** close on `Escape` or on a click outside — the only
+thing the script closes is the drawer, because the drawer is the
+only one of the two that the script opened. The panel opens upward:
+the menu sits at the bottom of the sidebar.
 
 **The ARIA contract.**
 
 | Element | Attribute | Value |
 | --- | --- | --- |
-| The row | `aria-label` | `nav.label_main` — "Main navigation" |
-| The drawer | `aria-label` | `nav.label_menu` — "Navigation menu" |
+| The destinations | `aria-label` | `nav.label_main` — "Main navigation" |
+| The sidebar | `aria-label` | `nav.label_menu` — "Navigation menu" |
 | The menu button | `aria-label` | `nav.menu` — "Menu" |
 | The menu button | `aria-expanded` | `false` while the drawer is closed |
 | The menu button | `aria-controls` | the drawer's `id` |
+| The collapse button | `aria-label` | `nav.collapse` while expanded, `nav.expand` while collapsed |
+| The collapse button | `aria-expanded` | `true` while the sidebar shows its labels |
 | The current entry | `aria-current` | `page` |
 | The account button | `aria-label` | `nav.account` — the same string as its visible label |
 
@@ -170,32 +246,65 @@ script would otherwise have no navigation at all.
 | **Form** | `/sites/new`, `/domains/new`, `/dns/new`, `/tun/new`, `/certs/new` | the form header, the error summary, the form body (§4) |
 | **Summary** | `/` (Overview), `/traffic` (Traffic), `/ratelimit` (Rate limiting) | a grid of widgets, each polled or static |
 | **Log** | `/logs`, `/logs/access/history`, `/logs/access/stats`, `/logs/bots`, `/logs/referers`, `/logs/tun` | live counters plus a table or a stream |
+| **Login** | `/login` | a centred brand stack and the sign-in card; the language switcher sits in the page corner |
 
 This document describes the **form** pages in full. The other types
 follow the same skeleton; their widgets are described where the
 behaviour they show is described (`docs/design/*`).
 
+### The login page
+
+The login page is a centred column: the mark, the brand lockup, the
+sign-in card, and the tagline. The language switcher sits in the
+**top-right corner of the page** (`fixed top-4 right-4`), outside
+that column. A switcher parked between the mark and the title
+breaks the stack: the control is the only right-aligned thing on a
+centred page, and it reads as a stray label rather than as page
+chrome.
+
+### The Overview
+
+The Overview stacks, from top to bottom: the title and the quick
+actions, the five KPI cards, the traffic counters, the edge-cache
+card, the live **Blocked clients** list, and **Recent ACME
+activity**. The blocked list sits above the activity feed so an
+attack is the first live panel the operator reads; the ACME feed
+is the longer log and stays at the bottom of the page.
+
 ## 4. Form pages
 
 ### The form header
 
-Every form page opens with one **page-level form header**:
+Every form page opens with one **page-level form header**. The
+buttons use the same primary and secondary recipes as the list
+pages, and they sit one row above the tabs so the two controls
+do not share a baseline:
 
 ```html
-{# The page-level form header: the page's own navigation on the left,
-   the form's action buttons on the right. #}
+{# The page-level form header: the form's action buttons on the
+   first row, the page's own navigation on the second. The buttons
+   are the list-page recipes; the tabs keep the underline row. #}
 <div data-form-header
-     class="sticky top-[60px] z-40 min-h-11 mb-6 flex items-center justify-between gap-4
-            px-3 rounded-lg border border-slate-200 dark:border-slate-700
-            bg-white dark:bg-slate-800">
-  <div data-form-header-nav class="min-w-0 flex-1">
-    …the tab strip (sites) / the subnav (settings) / nothing…
+     class="sticky top-[60px] lg:top-0 z-40 mb-4
+            bg-slate-50 dark:bg-slate-950">
+  <div class="flex flex-wrap items-center justify-end gap-2 pb-3">
+    <div data-form-header-actions class="flex flex-wrap items-center justify-end gap-2">
+      <a class="…the secondary button…">…cancel…</a>
+      <button type="submit" class="…the primary button…">…</button>
+    </div>
   </div>
-  <div data-form-header-actions class="flex items-center gap-2 shrink-0">
-    …the submit button and the cancel link…
+  <div data-form-header-nav
+       class="min-w-0 border-b border-slate-200 dark:border-slate-700">
+    …the tab strip (sites) / the subnav (settings)…
   </div>
 </div>
 ```
+
+A short form drops the sticky classes, the canvas fill, the
+action-row padding and the bottom rule: with no tabs, a rule
+under two buttons is a second divider above the form card. The
+tab strip carries no rule of its own — the navigation slot's
+bottom border is the rule the active tab sits on.
 
 The three hooks are the contract:
 
@@ -210,15 +319,30 @@ The three hooks are the contract:
   it too: `assets/app.js` finds the panels with
   `strip.closest('form')`, so a strip outside the form would break the
   switch.
-- The header **sticks below the application bar** on the site form and
-  on the settings page: those two pages are long enough for the
-  operator to lose the button. The other four forms are short, so
-  their header is a static row at the top of the form — a sticky bar
-  over three fields is decoration.
-- The header has an **opaque background** (`bg-white dark:bg-slate-800`),
-  because the content that scrolls behind it must not show through.
-- `min-h-11` (44 pixels) is a **minimum**, not a fixed height: the
-  site form's tab strip wraps on a narrow viewport and the header grows
+- The header **sticks below the mobile top bar** (`top-[60px]`) and
+  at the top of the canvas on a wide viewport (`lg:top-0`) on the
+  site form and on the settings page: those two pages are long
+  enough for the operator to lose the button. The other four forms
+  are short, so their header is a static row at the top of the form
+  — a sticky bar over three fields is decoration.
+- The header is a **toolbar on the canvas**, not a card. The
+  buttons are the page-level primary and secondary buttons — the
+  same recipes the list pages use for New site — so the action
+  reads as the page's own control. The tabs stay an underline
+  row on the next line. A button that sat on the tab rule, even
+  a compact one, shared a baseline with the tabs and lost that
+  distinction.
+- The primary action is the rightmost control, as it is on a list
+  page. Cancel and the other secondary actions sit to its left.
+- A sticky header has an **opaque canvas background**
+  (`bg-slate-50 dark:bg-slate-950`), because the content that
+  scrolls behind it must not show through. A static header leaves
+  the canvas showing and needs no fill of its own.
+- The stacked header is taller than the old single row. The bot
+  filter row and the settings side panels stick below that
+  measured height; the offset is named in those sections and
+  moves when the header's height moves.
+- On a narrow viewport the tab strip wraps and the header grows
   with it.
 
 ### The error summary
@@ -274,7 +398,7 @@ once more to reach the second group of fields.
 ### The site form's tab strip
 
 ```html
-<div data-tab-strip class="border-b border-slate-200 dark:border-slate-700">
+<div data-tab-strip>
   <nav role="tablist" aria-labelledby="site-form-title" class="flex flex-wrap gap-6 -mb-px">
     <a href="{{ tab_url }}" data-tab-link="basic" role="tab" id="site-tab-basic"
        aria-controls="site-panel-basic"
@@ -300,7 +424,7 @@ once more to reach the second group of fields.
 
 ```html
 <div data-bot-list>
-  <div class="sticky top-[104px] z-30 -mx-6 px-6 mb-3 flex flex-wrap items-center gap-3
+  <div class="sticky top-[151px] lg:top-[91px] z-30 -mx-6 px-6 mb-3 flex flex-wrap items-center gap-3
               bg-white dark:bg-slate-800 py-2">
     …the filter box, the counter, the two bulk buttons…
   </div>
@@ -310,13 +434,17 @@ once more to reach the second group of fields.
 </div>
 ```
 
-The filter row sticks at **104 pixels** — the 60-pixel application bar
-plus the 44-pixel form header. The offset is a second hardcoded
-constant, and it assumes the header is exactly 44 pixels tall: on a
-narrow viewport the tab strip wraps, the header grows with it, and the
-header (opaque, `z-40`) paints over the **top** of the filter row
-(`z-30`). The row's controls are then half covered until the operator
-scrolls the page past the header.
+The filter row sticks at **151 pixels** below 1024 pixels — the
+60-pixel top bar plus the 91-pixel stacked form header — and at
+**91 pixels** (`lg:top-[91px]`) on a wide viewport, where there is
+no top bar. The 91-pixel header is the 40-pixel action row, the
+12-pixel gap under it, the 38-pixel tab row and the rule the tabs
+sit on.
+The offset is a hardcoded constant, and it assumes that height:
+on a narrow viewport the tab strip wraps, the header grows with
+it, and the header (opaque, `z-40`) paints over the **top** of
+the filter row (`z-30`). The row's controls are then half covered
+until the operator scrolls the page past the header.
 
 That is the trade-off the layout makes: the strip wraps (the tabs stay
 reachable) and the header grows (the buttons stay reachable), and the
@@ -415,8 +543,8 @@ GET, so the panels share one page but each one is a fresh render.
 | --- | --- |
 | A tab link | the panel swaps, the URL changes, **the page does not reload** — what the operator typed stays |
 | A subnav link | the page reloads with the other panel open |
-| The Logs disclosure | the group's four log pages open under the trigger; the page does not reload |
-| The menu button | the drawer opens below the bar; `Escape` closes it, and so does widening the window past 1280 pixels |
+| The menu button | the overlay drawer opens; `Escape`, a click of the backdrop, and widening the window past 1024 pixels close it |
+| The collapse button | the button on the divider expands the desktop icon rail, or collapses it again; the choice survives a reload |
 | The save key in the form header | the form of the **open** panel is submitted |
 | A bulk button in the bot list | the rows the filter shows are ticked or unticked |
 | A delete button | an HTMX `DELETE`; the row disappears without a reload |
@@ -438,6 +566,16 @@ used to be. The rules live in a `<noscript>` block in
   <style>
     [data-tab-panel]{display:block !important}
     [data-tab-strip]{display:none !important}
+    @media not all and (min-width:1024px){
+      [data-nav-panel]{display:flex !important;position:relative !important;width:100% !important;height:auto !important}
+      [data-nav-toggle]{display:none !important}
+      [data-nav-backdrop]{display:none !important}
+    }
+    [data-nav-collapse]{display:none !important}
+    @media (min-width:1024px){
+      [data-nav-panel]{width:16rem !important}
+      [data-nav-label],[data-nav-group]{display:revert !important}
+    }
   </style>
 </noscript>
 ```
@@ -508,6 +646,13 @@ the tokens and nothing else.
               disabled:bg-slate-50 disabled:text-slate-500">
 ```
 
+### Form header action
+
+The buttons in `data-form-header-actions` are the primary and
+secondary buttons above. A list page's New key and a form's
+Create key are the same control; the form adds Cancel as the
+secondary button beside it.
+
 ### Card (the form body's panel)
 
 ```html
@@ -515,6 +660,53 @@ the tokens and nothing else.
                 bg-white dark:bg-slate-800 p-6 space-y-5">
   …
 </section>
+```
+
+### KPI card
+
+```html
+<a href="/sites" class="rounded-xl border border-slate-200 dark:border-slate-700
+                       bg-white dark:bg-slate-800 shadow-sm p-4 md:p-5 h-full
+                       hover:border-accent-500 transition-colors">
+  <div class="flex items-start justify-between gap-3">
+    <div>
+      <div class="text-xs uppercase tracking-wider text-slate-500 dark:text-slate-400">Sites</div>
+      <div class="mt-1 text-2xl md:text-3xl font-bold tabular-nums text-slate-900 dark:text-white">12</div>
+    </div>
+    <span class="inline-flex h-9 w-9 items-center justify-center rounded-lg
+                 bg-accent-50 dark:bg-accent-500/10 text-accent-600 dark:text-accent-400">
+      <svg class="w-5 h-5" aria-hidden="true" …></svg>
+    </span>
+  </div>
+</a>
+```
+
+### Sidebar entry
+
+```html
+<a href="/sites"
+   class="flex items-center gap-2.5 whitespace-nowrap rounded-lg px-3 py-3
+          text-sm font-medium border-l-2 transition-colors
+          border-transparent text-slate-300 hover:text-white hover:bg-slate-800">
+  <svg class="w-4 h-4 shrink-0" aria-hidden="true" …></svg>
+  <span>Sites</span>
+</a>
+```
+
+The current entry swaps the border and the fill:
+`border-accent-500 bg-slate-800 text-white`, and carries
+`aria-current="page"`.
+
+### Page toolbar
+
+```html
+<div class="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+  <div>
+    <h1 class="text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">…title…</h1>
+    <p class="text-slate-600 dark:text-slate-300 text-sm md:text-base mt-1">…subtitle…</p>
+  </div>
+  <a href="/sites/new" class="…the primary button…">…add…</a>
+</div>
 ```
 
 ### Notes (error / warning / success)
@@ -620,19 +812,43 @@ The hook's behaviour is in `app.js`; a template never writes it again.
 
 ## 8. Colour, typography, dark mode
 
-The source of the tokens is `tailwind.config.js`.
+The source of the tokens is `tailwind.config.js`. The palette is
+derived from the KynoCDN mark (`assets/logo.png`): a red-orange
+hexagon, a white `K`, and a transparent ground.
+
+### How the mark sets the rules
+
+The opaque pixels of the mark average `#CA3B29`. That red-orange is
+the identity. The `K` is near-white (`#F8F8F8`). A filled control
+that carries white text uses a stop at least as dark as `#CA3B29`,
+because that pair is 5.04:1; the brighter rim of the hexagon
+(`#E04020`) is 4.27:1 and fails AA for a 14-pixel label.
+
+Three families, one meaning each:
+
+1. **`accent-*` is the identity.** Primary buttons, links, the focus
+   ring, the current nav bar, the selected tab. It is never a
+   warning, a success, or a danger.
+2. **`slate-*` is the warm neutral.** The mark sits on a warm
+   red-orange; a cool grey canvas makes the brand look pasted on.
+   The class names stay `slate-*` so the templates do not change,
+   and `tailwind.config.js` remaps the scale to the warm values.
+3. **State colours keep the state they name.** `amber-*` is a
+   warning, `red-*` is an error or a deletion, `emerald-*` is a
+   success or an online state. A colour that carries a state is
+   never used for the identity.
 
 ### Colour tokens
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `accent-500` | `#F59E0B` | the primary button, the links, the selected state |
-| `accent-600` / `accent-700` | `#D97706` / `#B45309` | hover / active |
-| `accent-50` … `accent-900` | the amber scale | accents |
-| `slate-50` / `slate-100` | — | the page and card background (light) |
-| `slate-200` / `slate-300` | — | the borders and the rules |
-| `slate-500` / `slate-600` / `slate-700` | — | the secondary text, the placeholders |
-| `slate-800` / `slate-900` | — | the background and the headings (dark) |
+| `accent-500` | `#CA3B29` | the primary button, the links, the selected state |
+| `accent-600` / `accent-700` | `#B02F20` / `#8F261A` | hover / active |
+| `accent-50` … `accent-900` | the red-orange scale of the mark | accents |
+| `slate-50` / `slate-100` | `#FBF9F7` / `#F6F2EE` | the page canvas and the card background (light) |
+| `slate-200` / `slate-300` | `#EAE4DE` / `#D9D2CC` | the borders and the rules |
+| `slate-500` / `slate-600` / `slate-700` | `#746C66` / `#5A504B` / `#453C38` | the secondary text, the placeholders |
+| `slate-800` / `slate-900` / `slate-950` | `#2A2320` / `#1A1512` / `#0F0B09` | the sidebar, the dark canvas, the headings |
 | `red-50 … red-900` | — | the errors, the deletions, the danger |
 | `emerald-100 … emerald-900` | — | the successes, the online state, the enabled state |
 | `amber-50 … amber-900` | — | the warnings (a secret in cleartext, a stale list) |
@@ -675,9 +891,10 @@ The font stack is Tailwind's default; no font is bundled:
 
 ### Dark mode
 
-The dark mode follows the system (`darkMode: 'media'`). Every surface
-that the light mode paints white is painted `dark:bg-slate-800` in the
-dark one, and every border `dark:border-slate-700`.
+The dark mode follows the system (`darkMode: 'media'`). The canvas
+is `bg-slate-50 dark:bg-slate-950`. Every surface that the light mode
+paints white is painted `dark:bg-slate-800` in the dark one, and
+every border `dark:border-slate-700`.
 
 ## 9. Accessibility
 
@@ -728,14 +945,13 @@ the catalog works.
 Before a change to the admin UI lands:
 
 - [ ] The page follows the skeleton in §2: the `<main>` is
-      `max-w-7xl`, the back link / title / subtitle block is above the
-      body.
-- [ ] The application bar keeps its contract: the row's `py-3` and
-      the 36-pixel logo are unchanged, so the sticky offsets keep their
+      `min-w-0 w-full`, the back link / title / subtitle
+      block is above the body.
+- [ ] The mobile top bar keeps its 60-pixel height (`h-[60px]`),
+      and it is hidden at `lg`, so the sticky offsets keep their
       values.
 - [ ] A destination is added to `components/_nav_items.html` — once,
-      not to the row and the drawer separately — and the row keeps at
-      most ten top-level entries.
+      in the sidebar that the desktop and the drawer share.
 - [ ] A form page carries the form header (§4), the submit button is
       in `data-form-header-actions`, and the header is inside the
       `<form>`.
@@ -761,16 +977,15 @@ extended.
 | --- | --- | --- |
 | The `@apply` component classes (`.btn*`, `.card`, `.input`, `.alert*`, `.table*`, `.badge*`, `.nav-link*`, `.spinner`, `.status-*`, `.checkbox`, `.radio`, `.textarea`, `.select`) | `assets/tailwindcss.css` (marked `@deprecated`) | **only delete, never add.** A new component is a utility (§7) |
 
-The list, summary, and log pages still use the legacy
-classes. That is the **deviation**, not the rule: they are migrated
-when they are touched, and the migration is a pull request of its own.
-The six form pages carry none of them.
+The six form pages carry none of the legacy classes. A list, summary
+or log page that still uses one is migrated in the change that
+touches it; a new page writes the utility.
 
 Three conventions keep the legacy classes out, and each of them was a
 deviation once:
 
 - **No scroll container inside a form** — the page scrolls (§4).
-- **`amber-*`, never `orange-*`** — the functional colours are the
-  amber scale (§8).
+- **`amber-*`, never `orange-*`** — amber is a warning, not the
+  identity (§8).
 - **One load of `app.js`** — `layouts/base.html` loads it; a page
   never loads it again.

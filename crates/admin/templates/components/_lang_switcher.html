@@ -11,12 +11,12 @@ choose from — a one-item dropdown is noise. The decision is
 soon as a second catalog has text in it.
 
 The entries live in `components/_lang_menu.html`, which the account
-menu of the application bar uses as well — the list of languages is
+menu of the sidebar uses as well — the list of languages is
 written once.
 
 The colour is inherited from the container the switcher is placed in
-(`text-slate-700 dark:text-slate-300` on the light login page), so the
-same fragment works in both.
+(`text-slate-700 dark:text-slate-300` on the login page's corner
+slot), so the same fragment works in both.
 #}
 {% if lang.available_langs().len() >= 2 %}
 <details class="relative">

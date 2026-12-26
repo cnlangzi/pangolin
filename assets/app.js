@@ -4,6 +4,8 @@
 // Provides all interactive behaviour for the admin panels:
 //
 //   - navigation drawer (data-nav-toggle → data-nav-panel)
+//   - sidebar collapse (data-nav-collapse → icon rail at lg)
+//   - nav sections (data-nav-section → one open group at a time)
 //   - DNS provider kind radiogroup → toggles [data-kind-panel] visibility
 //   - secret-field show/hide (data-toggle-password=<input id>)
 //   - secret-field mask/replace (data-show-replace, data-show-mask)
@@ -44,16 +46,17 @@
   }
   fillLangSwitcherNext();
 
-  // ── The navigation drawer (issue #413) ─────────────────────────────────
+  // ── The navigation drawer ──────────────────────────────────────────────
   //
-  // The bar shows the whole navigation row at 1280 pixels and wider;
-  // below that it shows a drawer that the menu button opens. The drawer
-  // is a panel in the flow of the page, so the script only flips its
-  // `hidden` class and keeps the button's `aria-expanded` in sync.
+  // The sidebar is the persistent navigation at 1024 pixels and wider;
+  // below that the same panel is an overlay drawer that the menu button
+  // opens. The script flips the panel's `hidden` class, keeps the
+  // button's `aria-expanded` in sync, and shows the backdrop that
+  // covers the page behind the drawer.
   //
-  // Escape closes the drawer and returns the focus to the button, and
-  // the drawer closes when the window grows past the breakpoint: the
-  // full row takes over, and a drawer left open would hang below it.
+  // Escape, a click of the backdrop, and growing the window past the
+  // breakpoint all close the drawer. The persistent sidebar takes over
+  // at 1024 pixels, and a drawer left open would sit on top of it.
   //
   // The button that opened the drawer is remembered: it is the one
   // whose `aria-expanded` is kept in sync and the one the focus goes
@@ -69,13 +72,32 @@
     return document.querySelector('[data-nav-toggle]');
   }
 
+  function navBackdrop() {
+    return document.querySelector('[data-nav-backdrop]');
+  }
+
   function setNavOpen(panel, toggle, open) {
     if (panel) panel.classList.toggle('hidden', !open);
     if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    var backdrop = navBackdrop();
+    if (backdrop) backdrop.classList.toggle('hidden', !open);
+  }
+
+  function closeNav() {
+    var panel = navPanel();
+    if (!panel || panel.classList.contains('hidden')) return;
+    var toggle = navToggleButton || navToggle();
+    setNavOpen(panel, toggle, false);
+    if (toggle && toggle.focus) toggle.focus();
+    navToggleButton = null;
   }
 
   document.addEventListener('click', function (e) {
     var target = e.target;
+    if (target && target.closest && target.closest('[data-nav-backdrop]')) {
+      closeNav();
+      return;
+    }
     var btn = target && target.closest ? target.closest('[data-nav-toggle]') : null;
     if (!btn) return;
     var panel = navPanel();
@@ -90,28 +112,138 @@
     // the focus has to stay inside it — the menu button is behind the
     // dialog, so moving the focus there would leave the top layer.
     if (document.querySelector('dialog[open]')) return;
-    var panel = navPanel();
-    if (!panel || panel.classList.contains('hidden')) return;
-    var toggle = navToggleButton || navToggle();
-    setNavOpen(panel, toggle, false);
-    if (toggle && toggle.focus) toggle.focus();
-    navToggleButton = null;
+    closeNav();
   });
 
-  // The drawer goes away when the window grows past the breakpoint.
+  // ── The sidebar collapse ───────────────────────────────────────────────
   //
-  // The breakpoint is Tailwind's `xl` — the one the layout's `xl:flex`
-  // and `xl:hidden` classes use (crates/admin/templates/layouts/base.html).
-  // Change `theme.screens.xl` in tailwind.config.js and this number
+  // At 1024 pixels and wider the sidebar opens as an icon rail.
+  // Labels, group titles and the brand lockup hide; the icons stay.
+  // A click expands the rail, and the choice is stored so the next
+  // page opens in the same width. With no stored choice the rail
+  // stays collapsed. Below the breakpoint the overlay drawer is
+  // always the full panel: a collapsed drawer would hide the labels
+  // the operator opened it to read.
+  var NAV_COLLAPSE_KEY = 'pangolin.nav.collapsed';
+
+  function navCollapseButton() {
+    return document.querySelector('[data-nav-collapse]');
+  }
+
+  function navIsWide() {
+    return !!(window.matchMedia && window.matchMedia('(min-width: 1024px)').matches);
+  }
+
+  function readNavCollapsed() {
+    try {
+      var stored = window.localStorage.getItem(NAV_COLLAPSE_KEY);
+      // No stored choice: the rail opens collapsed.
+      if (stored === null) return true;
+      return stored === '1';
+    } catch (e) {
+      return true;
+    }
+  }
+
+  function writeNavCollapsed(on) {
+    try {
+      window.localStorage.setItem(NAV_COLLAPSE_KEY, on ? '1' : '0');
+    } catch (e) {}
+  }
+
+  function setNavCollapsed(on) {
+    var panel = navPanel();
+    if (!panel) return;
+    var collapsed = !!on && navIsWide();
+    panel.classList.toggle('lg:w-16', collapsed);
+    panel.classList.toggle('lg:w-64', !collapsed);
+    var marks = panel.querySelectorAll('[data-nav-label], [data-nav-group]');
+    for (var i = 0; i < marks.length; i++) {
+      marks[i].classList.toggle('lg:hidden', collapsed);
+    }
+    var items = panel.querySelectorAll('[data-nav-item]');
+    for (var j = 0; j < items.length; j++) {
+      items[j].classList.toggle('lg:justify-center', collapsed);
+    }
+    var btn = navCollapseButton();
+    if (btn) {
+      btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      var label = collapsed
+        ? btn.getAttribute('data-label-expand')
+        : btn.getAttribute('data-label-collapse');
+      if (label) btn.setAttribute('aria-label', label);
+      var text = btn.querySelector('[data-nav-label]');
+      if (text && label) text.textContent = label;
+      // The control sits on the divider: collapsed the rail is
+      // 64 pixels, expanded it is 256, and the chevron points
+      // toward the action.
+      btn.classList.toggle('left-16', collapsed);
+      btn.classList.toggle('left-64', !collapsed);
+      var icon = btn.querySelector('[data-nav-collapse-icon]');
+      if (icon) icon.classList.toggle('rotate-180', !collapsed);
+    }
+    syncNavSections(collapsed);
+  }
+
+  // A collapsed icon rail hides the section titles, so every section
+  // stays open and the icons stay reachable. An expanded rail keeps
+  // one section open: the one that holds the current page.
+  function syncNavSections(collapsed) {
+    var panel = navPanel();
+    if (!panel || !panel.querySelectorAll) return;
+    var sections = panel.querySelectorAll('[data-nav-section]');
+    if (!sections.length) return;
+    if (collapsed) {
+      for (var i = 0; i < sections.length; i++) sections[i].open = true;
+      return;
+    }
+    var current = panel.querySelector('[aria-current="page"]');
+    for (var j = 0; j < sections.length; j++) {
+      var owns = !!(current && sections[j].contains && sections[j].contains(current));
+      sections[j].open = owns;
+    }
+  }
+
+  document.addEventListener('toggle', function (e) {
+    var section = e.target;
+    if (!section || !section.getAttribute || section.getAttribute('data-nav-section') === null) return;
+    var panel = navPanel();
+    var collapsed = !!(panel && panel.classList.contains('lg:w-16') && navIsWide());
+    if (collapsed) {
+      section.open = true;
+      return;
+    }
+    if (!section.open || !panel || !panel.querySelectorAll) return;
+    var sections = panel.querySelectorAll('[data-nav-section]');
+    for (var i = 0; i < sections.length; i++) {
+      if (sections[i] !== section) sections[i].open = false;
+    }
+  }, true);
+
+  setNavCollapsed(readNavCollapsed());
+
+  document.addEventListener('click', function (e) {
+    var target = e.target;
+    var btn = target && target.closest ? target.closest('[data-nav-collapse]') : null;
+    if (!btn) return;
+    var next = !readNavCollapsed();
+    writeNavCollapsed(next);
+    setNavCollapsed(next);
+  });
+
+  // The drawer goes away when the window grows past the breakpoint,
+  // and the collapse state is applied again: a collapsed choice made
+  // on a wide screen must not shrink the overlay drawer.
+  //
+  // The breakpoint is Tailwind's `lg` — the one the layout's `lg:flex`
+  // and `lg:hidden` classes use (crates/admin/templates/layouts/base.html).
+  // Change `theme.screens.lg` in tailwind.config.js and this number
   // together.
   if (window.matchMedia) {
-    var wide = window.matchMedia('(min-width: 1280px)');
+    var wide = window.matchMedia('(min-width: 1024px)');
     var onWidthChange = function () {
-      if (!wide.matches) return;
-      var panel = navPanel();
-      if (!panel) return;
-      setNavOpen(panel, navToggleButton || navToggle(), false);
-      navToggleButton = null;
+      if (wide.matches) closeNav();
+      setNavCollapsed(readNavCollapsed());
     };
     if (wide.addEventListener) wide.addEventListener('change', onWidthChange);
     else if (wide.addListener) wide.addListener(onWidthChange);

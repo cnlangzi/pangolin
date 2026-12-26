@@ -88,7 +88,7 @@
       {% else %}
       <span class="inline-flex items-center text-xs font-medium px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-400 dark:text-slate-500">{{ lang.t("common.off") }}</span>
       {% endif %}
-      <code class="block truncate max-w-full text-xs text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-700 px-2 py-0.5 rounded font-mono" title="{{ site.backend }}">{{ site.backend }}</code>
+      <code class="block min-w-0 truncate max-w-full text-xs text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-700 px-2 py-0.5 rounded font-mono" title="{{ site.backend }}">{{ site.backend }}</code>
       <div class="flex gap-1 mt-3">
         <a href="/sites/edit?name={{ site.name }}"
           class="flex-1 text-center text-sm text-accent-600 dark:text-accent-400 hover:text-accent-700 dark:hover:text-accent-300 border border-accent-200 dark:border-accent-500/30 hover:bg-accent-50 dark:hover:bg-accent-500/10 rounded-lg py-1.5 transition-colors">{{ lang.t("common.edit") }}</a>

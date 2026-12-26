@@ -3,26 +3,29 @@
 {% block title %}{{ lang.t("settings.page_title") }} — Pangolin{% endblock %}
 
 {% block content %}
-<main class="px-4 py-6 md:px-6 lg:px-8 max-w-7xl mx-auto">
-  <h1 class="text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">{{ lang.t("settings.title") }}</h1>
-  <p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-    {{ lang.t("settings.subtitle") }}
-  </p>
+<main class="min-w-0 w-full px-4 py-6 md:px-6 lg:px-8">
+  <div class="mb-6">
+    <h1 class="text-2xl md:text-3xl font-bold text-slate-900 dark:text-white">{{ lang.t("settings.title") }}</h1>
+    <p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+      {{ lang.t("settings.subtitle") }}
+    </p>
+  </div>
 
   {# ── The form header ─────────────────────────────────────────────── #}
-  {# The page's own bar: the panel navigation on the left, the save key
-     on the right.  The save key submits the **open** panel's form — the
-     server renders it for the active tab, so it always points at the
-     right one (issue #396). #}
+  {# The page's own bar: the save key on the first row, the panel
+     navigation on the second.  The save key submits the **open**
+     panel's form — the server renders it for the active tab, so it
+     always points at the right one (issue #396). #}
   <div data-form-header
-    class="sticky top-[60px] z-40 min-h-11 mb-6 flex items-center justify-between gap-4 px-3
-           rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800">
-    <div data-form-header-nav class="min-w-0 flex-1">
-      {% include "views/settings/_subnav.html" %}
+    class="sticky top-[60px] lg:top-0 z-40 mb-4 bg-slate-50 dark:bg-slate-950">
+    <div class="flex flex-wrap items-center justify-end gap-2 pb-3">
+      <div data-form-header-actions class="flex flex-wrap items-center justify-end gap-2">
+        <button type="submit" form="settings-{{ active_tab }}-form"
+          class="inline-flex items-center justify-center gap-2 rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 transition disabled:opacity-50 disabled:cursor-not-allowed">{{ lang.t("common.save") }}</button>
+      </div>
     </div>
-    <div data-form-header-actions class="flex items-center gap-2 shrink-0">
-      <button type="submit" form="settings-{{ active_tab }}-form"
-        class="inline-flex items-center justify-center rounded-lg bg-accent-500 hover:bg-accent-600 active:bg-accent-700 px-4 py-2.5 text-sm font-medium text-white shadow-sm hover:shadow-md hover:-translate-y-px active:translate-y-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-500 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed transition">{{ lang.t("common.save") }}</button>
+    <div data-form-header-nav class="min-w-0 border-b border-slate-200 dark:border-slate-700">
+      {% include "views/settings/_subnav.html" %}
     </div>
   </div>
 
@@ -32,14 +35,14 @@
   {# link, a refresh and the back button all work without any      #}
   {# client-side JavaScript.                                          #}
   <section id="settings-panel-gateway" {% if active_tab != "gateway" %}hidden{% endif %}
-    class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 mt-6">
+    class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6">
     <form id="settings-gateway-form" method="POST" action="/settings">
       {% include "components/_csrf.html" %}
       <div class="grid gap-6 lg:grid-cols-12 items-start">
         {# The left column carries the group: its title, what it is #}
         {# for and how fresh it is.  The button that saves it lives in #}
         {# the page's form header (issue #396).                          #}
-        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-[120px]">
+        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-[107px]">
           <div>
             <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("settings.panel.gateway") }}</h2>
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -312,11 +315,11 @@
   {# settings live in the database, not in `ngx.yml`, and a failure #}
   {# to save them must not block the gateway settings above.        #}
   <section id="settings-panel-reputation" {% if active_tab != "reputation" %}hidden{% endif %}
-    class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 mt-6">
+    class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6">
     <form id="settings-reputation-form" method="POST" action="/settings/badbots" data-testid="badbots-form">
       {% include "components/_csrf.html" %}
       <div class="grid gap-6 lg:grid-cols-12 items-start">
-        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-[120px]">
+        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-[107px]">
           <div>
             <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("settings.ip_reputation") }}</h2>
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
@@ -441,12 +444,12 @@
   {# live in the database, not in `ngx.yml`, and a failure to save them #}
   {# must not block the other panels.                                     #}
   <section id="settings-panel-dashboard" {% if active_tab != "dashboard" %}hidden{% endif %}
-    class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6 mt-6">
+    class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-6">
     <form id="settings-dashboard-form" method="POST" action="/settings/dashboard" data-testid="dashboard-form">
       {% include "components/_csrf.html" %}
       <div class="grid gap-6 lg:grid-cols-12 items-start">
         {# ── The left column: the channel's state ──────────────────── #}
-        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-[120px]" data-testid="dashboard-side">
+        <div class="lg:col-span-4 space-y-4 lg:sticky lg:top-[107px]" data-testid="dashboard-side">
           <div>
             <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("settings.dashboard.title") }}</h2>
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">

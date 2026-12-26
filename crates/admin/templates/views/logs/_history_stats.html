@@ -18,13 +18,13 @@
 
   {# ── Summary cards ────────────────────────────────────────────── #}
   <div id="access-stats-summary" class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
-    <div class="card px-4 py-3">
+    <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm px-4 py-3">
       <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("logs.total_hits") }}</p>
       <p id="stats-total-hits" class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
         {% if stats.has_error() %}—{% else %}{{ stats.total_hits }}{% endif %}
       </p>
     </div>
-    <div class="card px-4 py-3">
+    <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm px-4 py-3">
       <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("logs.distinct_hosts") }}</p>
       <p id="stats-distinct-hosts" class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
         {% if stats.has_error() %}—{% else %}{{ stats.distinct_hosts }}{% endif %}
@@ -33,7 +33,7 @@
       <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ lang.t("logs.hosts_capped") }}</p>
       {% endif %}
     </div>
-    <div class="card px-4 py-3">
+    <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm px-4 py-3">
       <p class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ lang.t("logs.distinct_visitors") }}</p>
       <p id="stats-distinct-visitors" class="mt-1 text-2xl font-semibold tabular-nums text-slate-900 dark:text-white">
         {% if stats.has_error() %}—{% else %}{{ stats.distinct_client_ips }}{% endif %}
@@ -45,7 +45,7 @@
   </div>
 
   {# ── By host ─────────────────────────────────────────────────── #}
-  <div class="card overflow-hidden mb-6">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden mb-6">
     <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
       <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("logs.by_host") }}</h2>
       <p class="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
@@ -125,7 +125,7 @@
   </div>
 
   {# ── By path ─────────────────────────────────────────────────── #}
-  <div class="card overflow-hidden">
+  <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-sm overflow-hidden">
     <div class="px-4 py-2.5 border-b border-slate-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
       <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">{{ lang.t("logs.by_path") }}</h2>
       <p class="text-xs text-slate-500 dark:text-slate-400 tabular-nums">

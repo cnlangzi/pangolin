@@ -3,8 +3,8 @@
 //! ## The process model
 //!
 //! ```text
-//! systemd ──MAINPID──> supervisor（常驻，不服务流量）
-//!                         └── generation（服务流量，可被替换）
+//! systemd ──MAINPID──> supervisor (resident, serves no traffic)
+//!                         └── generation (serves traffic, replaceable)
 //! ```
 //!
 //! The **supervisor** is the resident parent: it forks the
@@ -25,16 +25,18 @@
 //! ## The handover
 //!
 //! ```text
-//! supervisor                新 generation              老 generation
+//! supervisor                   new generation             old generation
 //!     │  fork + execve           │                          │
-//!     ├─────────────────────────>│ 绑定 6 个监听点           │
-//!     │                          │（SO_REUSEPORT，与老代共存）│
-//!     │                          ├─ 写 ready 字节 ─────────>│  supervisor 读到
-//!     │  ── SIGUSR2 ───────────────────────────────────────> │  A 段：停止接受新连接
-//!     │                          │                          │  B 段：关掉 tunnel 会话
-//!     │                          │                          │  C 段：等在途请求
-//!     │                          │                          │  退出
-//!     │  ── SIGUSR1（新代重建索引）─>│
+//!     ├─────────────────────────>│ binds the six listeners  │
+//!     │                          │ (SO_REUSEPORT: the port  │
+//!     │                          │  is shared with the old  │
+//!     │                          │  generation)             │
+//!     │                          ├─ writes the ready byte ─>│ the supervisor reads it
+//!     │  ── SIGUSR2 ───────────────────────────────────────> │ A: stops accepting connections
+//!     │                          │                          │ B: tunnel sessions closed
+//!     │                          │                          │ C: in-flight requests done
+//!     │                          │                          │ exits
+//!     │  ── SIGUSR1 ────────────────>│ the new generation rebuilds its indexes
 //! ```
 //!
 //! The port is held throughout: the incoming generation binds it
