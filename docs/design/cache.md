@@ -425,9 +425,12 @@ from the origin again. It never fails a request, and it is not
 counted: `CacheStats` is a published contract and does not grow a
 counter for it.
 
-A **purge** or a **clear** that lands while a spill waits wins: the
-spill is dropped, so the entry the operator removed does not come
-back from the background.
+A **removal** that lands while a spill waits wins: the spill skips
+the object the operator removed, so it does not come back from the
+background — and the spills of the **other** objects go through, so
+one deletion does not cost the cache a thousand objects. A **clear**
+drops every queued spill: every object is gone, so every spill is
+stale.
 
 #### The index is touched at most once a second
 
@@ -489,6 +492,26 @@ memory tier, whether it is on the disk, whether it occupies its
 path's **primary slot**, its size, when it was created, when it stays
 fresh until, when it was last used, and its hit count.
 
+**The size is the object's own size — the body.** The disk tier's
+metadata file is the tier's overhead, not the object's, so a row
+shows what the object weighs and not what the cache spends on it. An
+object that sits in both tiers has **one** size, not two: the larger
+of the two tiers' body sizes. The tiers' occupancy — what the budget
+and the eviction order count — is a different number, and that is the
+one the dashboard's card shows.
+
+**The hit count never goes down.** A tier's counter is **added** to
+the one the object already had, so an object that is served from
+memory, spilled to the disk and served again keeps its count. The
+count travels with the object: the disk tier's row is seeded with the
+count the memory tier had when the object was spilled, and the two
+tiers' counts are summed in the row.
+
+**The creation time is the earliest, the freshness the latest.** The
+object was created when its **first** copy was stored, and it stays
+fresh until the **last** copy says: a revalidation moves the
+freshness forward without moving the creation time.
+
 The **primary slot** is the entry stored under the path's primary
 digest — the first variant stored for that path. The other encodings
 live under the combined digest `Blake2b(primary‖variance)`. The
@@ -509,6 +532,13 @@ adds one increment and takes no lock. The memory tier's hit path is
 therefore exactly as it was: one hash lookup under a read lock, one
 atomic increment, and the reference bit.
 
+Only the **page's** rows are built: the merge, the filter and the
+sort run on the tiers' own entries, so a cache with a hundred
+thousand objects does not cost a hundred thousand allocations to show
+the first fifty rows. The admin runs the scan on the **blocking
+pool**: the walk is short, but it is a walk over every object, and it
+does not belong on an async worker.
+
 ### The catalog's filters
 
 The operator filters by a host substring, by a path substring and by
@@ -516,6 +546,10 @@ the tier, sorts by the size or by the last use (both descending), and
 pages 50 rows at a time. The answer carries the number of matching
 objects and their total size — the totals describe the **whole**
 filtered set, not the page.
+
+The host and the path filters **ignore the case**: the host is
+stored lower-cased, so a filter that did not would answer an empty
+table to an object that is there.
 
 ## Invalidation
 
@@ -547,13 +581,25 @@ site selector does.
 
 All three go through **one removal path**: it takes the set of
 digests, removes each of them from the memory tier and from the disk
-tier, bumps the storage's generation so a queued spill cannot bring
-a removed entry back, and republishes the tiers' occupancy. The
+tier, remembers the removed digests so a queued spill cannot bring a
+removed object back, and republishes the tiers' occupancy. The
 deletion is **blocking I/O**, so it runs on the blocking pool, the way
 the admin's clear does.
 
+**A scoped removal does not cost the other objects their spills.** The
+removal remembers the digests it took out — a bounded set, a few
+thousand, far more than the window a queued spill lives in — and a
+spill that is waiting skips exactly those objects. The generation is
+bumped by the **clear** alone, where every object is gone and every
+queued spill is indeed stale. Dropping every queued spill for a
+single deleted object would throw away objects that were already
+evicted from memory: they would be gone from the cache until the
+origin was asked for them again.
+
 An object that is already gone is counted as **missing** and the rest
 of the scope is still deleted: a deletion is a count, not an error.
+An object that sits in both tiers is counted **once**, with the size
+of its body — the tiers' overhead is not the object's size.
 
 ### The admin's "clear the cache" — everything
 
@@ -579,7 +625,9 @@ tiers are empty afterwards.
 
 **The public `PURGE` is gone.** The public listener answers `405`
 to a `PURGE` request for **every** path, and the request never
-reaches the origin.
+reaches the origin. The answer carries an `Allow` header — the
+methods the listener does serve — because RFC 9110 asks for one on a
+`405`.
 
 > **Breaking change (issue #418).** The unauthenticated
 > `PURGE /path` on the public listener no longer exists. It is

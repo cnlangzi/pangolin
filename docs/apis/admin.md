@@ -30,7 +30,7 @@ fragments, not JSON.
 | `GET` | `/api/ratelimit/rules` | `text/html` fragment | the IP-rule table; it carries the substituted `_csrf` the delete buttons need |
 | `GET` | `/api/ratelimit/blocked` | `text/html` fragment | the live list of blocked clients |
 | `GET` | `/api/cache/card` | `text/html` fragment | the edge cache card that the admin UI polls |
-| `GET` | `/api/cache/entries` | `text/html` fragment | the edge cache's catalog table — the `/cache` page's rows, its totals and its pagination (issue #418). It carries the substituted `_csrf` the delete buttons need |
+| `GET` | `/api/cache/entries` | `text/html` fragment | the edge cache's catalog table — the `/cache` page's rows, its totals and its pagination (issue #418). It carries the `_csrf` the delete buttons need |
 | `GET` | `/api/logs/bots/summary` | `text/html` fragment | the summary that the bot logs page polls |
 | `GET` | `/api/logs/referers/summary` | `text/html` fragment | the summary that the referral logs page polls |
 | `GET` | `/api/tun/sessions` | `text/html` fragment | the live tunnel sessions of every node, grouped by node; the `/tun` page polls it |
@@ -63,15 +63,18 @@ string carries the filters:
 
 | Parameter | Meaning |
 | --- | --- |
-| `host` | keep the objects whose host contains this text |
-| `path` | keep the objects whose path contains this text |
+| `host` | keep the objects whose host contains this text — the case is ignored |
+| `path` | keep the objects whose path contains this text — the case is ignored |
 | `tier` | `memory`, `disk`, or empty for both |
 | `sort` | `size` or `last_used` (both descending) |
 | `page` | the page to answer — the first one is page 0 |
 
 The answer is a snapshot of the cache's contents, so it carries
-`Cache-Control: no-store`, and the substituted `_csrf` the delete
-buttons need.
+`Cache-Control: no-store`, and the `_csrf` the delete buttons need.
+
+The endpoint has two callers: the `/cache` page's **clear the cache**
+button fetches the table again through it once the cache is emptied,
+and the deletion's own answer is the refreshed table.
 
 `POST /cache/purge` deletes the objects the scope names and answers
 with the **refreshed** table, so the row that was deleted disappears
