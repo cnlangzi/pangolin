@@ -37,6 +37,8 @@ const REPRESENTATIVE_ROUTES: &[(&str, &str)] = &[
     ("/ratelimit", "GET"),
     ("/logs", "GET"),
     ("/settings", "GET"),
+    // The edge cache's catalog — the page and its table (issue #418).
+    ("/cache", "GET"),
     // The language switcher: it writes the language cookie, so it is a
     // functional route like every other one (issue #419).
     ("/lang/en", "GET"),
@@ -49,6 +51,7 @@ const REPRESENTATIVE_ROUTES: &[(&str, &str)] = &[
     ("/api/traffic/kpis", "GET"),
     ("/api/ratelimit/kpis", "GET"),
     ("/api/cache/card", "GET"),
+    ("/api/cache/entries", "GET"),
     ("/api/logs/bots/summary", "GET"),
     ("/api/tun/sessions", "GET"),
     ("/api/settings/dashboard/status", "GET"),

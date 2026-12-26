@@ -1250,6 +1250,44 @@ impl App {
         }
     }
 
+    /// The catalog of the cached objects (issue #418).
+    ///
+    /// A gateway that runs without a cache answers with an empty page:
+    /// there is nothing to list, and that is not a failure.
+    ///
+    /// The scan does no disk I/O, so it runs on the caller's thread.
+    pub fn cache_entries(
+        &self,
+        query: &crate::cache::CacheEntryQuery,
+    ) -> crate::cache::CacheEntryPage {
+        let admin = self.cache_admin.read().clone();
+        admin.map(|admin| admin.entries(query)).unwrap_or_default()
+    }
+
+    /// Drop the cached objects the scope names (issue #418).
+    ///
+    /// A gateway that runs without a cache removes nothing.
+    ///
+    /// The disk tier's deletion is **blocking I/O**, so it runs on the
+    /// blocking pool, the way the clear does.
+    pub async fn purge_cache(
+        &self,
+        scope: &crate::cache::CachePurgeScope,
+    ) -> crate::cache::CachePurgeResult {
+        let admin = self.cache_admin.read().clone();
+        let Some(admin) = admin else {
+            return crate::cache::CachePurgeResult::default();
+        };
+        let scope = scope.clone();
+        match tokio::task::spawn_blocking(move || admin.purge(&scope)).await {
+            Ok(result) => result,
+            Err(e) => {
+                log::warn!("cache: the cache purge died: {e}");
+                crate::cache::CachePurgeResult::default()
+            }
+        }
+    }
+
     /// Rebuild the IP reputation library from the operator's settings
     /// (issue #141).
     ///

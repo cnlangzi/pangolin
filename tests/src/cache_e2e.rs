@@ -981,6 +981,80 @@ fn data_metric(html: &str, attribute: &str, metric: &str) -> Option<String> {
         .map(|el| el.text().collect::<String>().trim().to_string())
 }
 
+/// The admin's catalog table, read from the admin's fragment.
+async fn cache_entries(client: &AdminClient) -> String {
+    let resp = client
+        .get("/api/cache/entries")
+        .await
+        .expect("GET /api/cache/entries");
+    assert_eq!(resp.status().as_u16(), 200);
+    resp.text().await.expect("body")
+}
+
+/// The rows of the catalog table: the digest, the host, the path and
+/// the encoding of every row.
+///
+/// The row carries the four as `data-` attributes, so a test reads
+/// them without scraping the rendered cells.
+async fn catalog_rows(html: &str) -> Vec<(String, String, String, String)> {
+    let doc = Html::parse_document(html);
+    let selector = Selector::parse("tr[data-cache-digest]").expect("selector");
+    doc.select(&selector)
+        .map(|row| {
+            let attribute = |name: &str| row.value().attr(name).unwrap_or_default().to_string();
+            (
+                attribute("data-cache-digest"),
+                attribute("data-cache-host"),
+                attribute("data-cache-path"),
+                attribute("data-cache-encoding"),
+            )
+        })
+        .collect()
+}
+
+/// Purge through the admin, the way the page's buttons do.
+///
+/// The answer is the refreshed table: the row that was deleted
+/// disappears without a full page reload.
+async fn admin_purge(client: &AdminClient, form: &[(&str, &str)]) -> String {
+    let page = client
+        .get("/cache")
+        .await
+        .expect("GET /cache")
+        .text()
+        .await
+        .expect("the page");
+    // The token comes from the page's own "clear the cache" button:
+    // the delete buttons only exist when the table has rows, and a
+    // purge of an absent object must work without any.
+    let doc = Html::parse_document(&page);
+    let selector = Selector::parse("button[hx-post=\"/cache/clear\"]").expect("selector");
+    let vals = doc
+        .select(&selector)
+        .next()
+        .expect("the page carries the clear button")
+        .value()
+        .attr("hx-vals")
+        .expect("the button carries the token");
+    let json: serde_json::Value = serde_json::from_str(vals).expect("the hx-vals are JSON");
+    let csrf = json["_csrf"]
+        .as_str()
+        .expect("the button carries a token")
+        .to_string();
+    let mut fields: Vec<(&str, &str)> = vec![("_csrf", csrf.as_str())];
+    fields.extend_from_slice(form);
+    let resp = client
+        .post_form("/cache/purge", &fields)
+        .await
+        .expect("POST /cache/purge");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "the purge answers with the refreshed table"
+    );
+    resp.text().await.expect("body")
+}
+
 /// The cache card's counters, read from the admin's fragment.
 async fn cache_card(client: &AdminClient) -> HashMap<String, String> {
     let resp = client
@@ -1037,12 +1111,66 @@ async fn card_csrf(client: &AdminClient) -> String {
         .to_string()
 }
 
-/// A purge drops the entry, so the next request goes to the origin.
+/// A purge on the public listener is refused.
 ///
-/// The contract: `PURGE /a.css` answers `200`, and the `GET /a.css`
-/// that follows is a miss — the origin sees it.
+/// The cache has no clearing entry point that does not require an
+/// admin session, so the public listener answers `405` for every
+/// path — and the request never reaches the origin (issue #418).
 #[tokio::test]
-async fn cache_e2e_a_purge_drops_the_entry() {
+async fn cache_e2e_a_purge_on_the_public_listener_is_not_allowed() {
+    let backend = CountingBackend::start().await;
+    let ngx = start_gateway(&backend, &cache_config(1)).await;
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+
+    let response = request(&addr, "cache.test", "PURGE", "/a.css", &[]).await;
+    assert!(
+        response.contains("405"),
+        "a purge on the public listener must answer 405: {response}"
+    );
+    assert_eq!(
+        backend.count(),
+        0,
+        "a refused purge must never reach the origin"
+    );
+
+    // The refusal does not depend on the path: every path is refused.
+    let response = request(&addr, "cache.test", "PURGE", "/index.html", &[]).await;
+    assert!(
+        response.contains("405"),
+        "every path must be refused: {response}"
+    );
+    assert_eq!(backend.count(), 0, "the origin must not see the request");
+}
+
+/// The admin lists the cached objects.
+///
+/// The catalog is the operator's view of the cache: every cached
+/// object, with its URL, its encoding, its tier and its size
+/// (issue #418).
+#[tokio::test]
+async fn cache_e2e_the_admin_lists_the_cached_entries() {
+    let backend = CountingBackend::start().await;
+    let ngx = start_gateway(&backend, &cache_config(1)).await;
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+
+    let _ = request(&addr, "cache.test", "GET", "/a.css", &[]).await;
+
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.expect("login");
+
+    let rows = catalog_rows(&cache_entries(&client).await).await;
+    assert_eq!(rows.len(), 1, "the catalog must list the cached object");
+    assert_eq!(rows[0].1, "cache.test", "the host");
+    assert_eq!(rows[0].2, "/a.css", "the path");
+}
+
+/// A purge through the admin drops the entry, so the next request
+/// goes to the origin.
+///
+/// The contract: the admin's purge answers with the refreshed table,
+/// and the `GET /a.css` that follows is a miss — the origin sees it.
+#[tokio::test]
+async fn cache_e2e_the_admin_purge_drops_the_entry() {
     let backend = CountingBackend::start().await;
     let ngx = start_gateway(&backend, &cache_config(1)).await;
     let addr = format!("127.0.0.1:{}", ngx.http_port);
@@ -1054,15 +1182,15 @@ async fn cache_e2e_a_purge_drops_the_entry() {
     assert_eq!(header(&response, "X-Cache").as_deref(), Some("HIT"));
     assert_eq!(backend.count(), 1);
 
-    // The purge.
-    let response = request(&addr, "cache.test", "PURGE", "/a.css", &[]).await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.expect("login");
+    let digest = catalog_rows(&cache_entries(&client).await).await[0]
+        .0
+        .clone();
+    let table = admin_purge(&client, &[("scope", "entry"), ("digest", &digest)]).await;
     assert!(
-        response.contains("200 OK"),
-        "the purge must answer 200: {response}"
-    );
-    assert!(
-        !response.contains("X-Cache"),
-        "a purge does not read the cache: {response}"
+        catalog_rows(&table).await.is_empty(),
+        "the refreshed table must not list the deleted object"
     );
 
     // The asset is gone: the next request goes to the origin.
@@ -1075,48 +1203,38 @@ async fn cache_e2e_a_purge_drops_the_entry() {
     assert_eq!(backend.count(), 2, "the origin must see the request again");
 }
 
-/// A purge of an entry the cache does not hold answers `404`.
+/// A purge of an entry the cache does not hold removes nothing.
 ///
-/// The `404` is the engine's own semantic: there was nothing to
-/// invalidate.
+/// The scope names an object that is not there: the answer is the
+/// refreshed table, and no error is raised (issue #418).
 #[tokio::test]
-async fn cache_e2e_a_purge_of_an_absent_entry_is_not_found() {
+async fn cache_e2e_a_purge_of_an_absent_entry_removes_nothing() {
     let backend = CountingBackend::start().await;
     let ngx = start_gateway(&backend, &cache_config(1)).await;
-    let addr = format!("127.0.0.1:{}", ngx.http_port);
 
-    // Nothing was ever cached for this path.
-    let response = request(&addr, "cache.test", "PURGE", "/never.css", &[]).await;
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.expect("login");
+    let table = admin_purge(
+        &client,
+        &[
+            ("scope", "entry"),
+            ("digest", "00000000000000000000000000000000"),
+        ],
+    )
+    .await;
     assert!(
-        response.contains("404"),
-        "a purge of an absent entry must answer 404: {response}"
+        catalog_rows(&table).await.is_empty(),
+        "nothing was there and nothing is listed"
     );
 }
 
-/// A purge of a path the cache could never hold answers `405`.
-///
-/// `/index.html` is not on the whitelist, so there is nothing to
-/// invalidate — the engine says "not purgeable".
-#[tokio::test]
-async fn cache_e2e_a_purge_of_an_uncacheable_path_is_not_allowed() {
-    let backend = CountingBackend::start().await;
-    let ngx = start_gateway(&backend, &cache_config(1)).await;
-    let addr = format!("127.0.0.1:{}", ngx.http_port);
-
-    let response = request(&addr, "cache.test", "PURGE", "/index.html", &[]).await;
-    assert!(
-        response.contains("405"),
-        "a purge of an uncacheable path must answer 405: {response}"
-    );
-    assert_eq!(backend.count(), 0, "a purge must never reach the origin");
-}
-
-/// A purge drops every encoding variant of the path.
+/// Deleting a path drops every encoding variant of the path.
 ///
 /// The cache varies on the encoding, so `gzip` and `br` are two
-/// entries. A purge names the path, not a variant — both are gone.
+/// objects. The path scope names the path, not a variant — both are
+/// gone (issue #418).
 #[tokio::test]
-async fn cache_e2e_a_purge_drops_every_encoding_variant() {
+async fn cache_e2e_deleting_a_path_drops_every_variant() {
     let backend = CountingBackend::start().await;
     let ngx = start_gateway(&backend, &cache_config(1)).await;
     let addr = format!("127.0.0.1:{}", ngx.http_port);
@@ -1139,10 +1257,26 @@ async fn cache_e2e_a_purge_drops_every_encoding_variant() {
         &[("Accept-Encoding", "br")],
     )
     .await;
-    assert_eq!(backend.count(), 2, "the two encodings are two entries");
+    assert_eq!(backend.count(), 2, "the two encodings are two objects");
 
-    let response = request(&addr, "cache.test", "PURGE", "/a.css", &[]).await;
-    assert!(response.contains("200 OK"), "{response}");
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.expect("login");
+    let rows = catalog_rows(&cache_entries(&client).await).await;
+    assert_eq!(rows.len(), 2, "the catalog must list both variants");
+
+    let table = admin_purge(
+        &client,
+        &[
+            ("scope", "path"),
+            ("host", "cache.test"),
+            ("path", "/a.css"),
+        ],
+    )
+    .await;
+    assert!(
+        catalog_rows(&table).await.is_empty(),
+        "the refreshed table must not list the deleted objects"
+    );
 
     // Both variants are gone: both go to the origin again.
     let response = request(
@@ -1174,10 +1308,70 @@ async fn cache_e2e_a_purge_drops_every_encoding_variant() {
     assert_eq!(backend.count(), 4, "both variants must reach the origin");
 }
 
+/// A purge reclaims the variant entries.
+///
+/// The variants used to survive a purge: the primary slot was gone, so
+/// the variants were unreachable, but they kept occupying the memory
+/// and the disk budget. The deletion reclaims them — the catalog does
+/// not list them and the tiers' occupancy drops (issue #418).
+#[tokio::test]
+async fn cache_e2e_a_purge_reclaims_the_variant_entries() {
+    let backend = CountingBackend::start().await;
+    let ngx = start_gateway(&backend, &cache_config(1)).await;
+    let addr = format!("127.0.0.1:{}", ngx.http_port);
+
+    let _ = request(
+        &addr,
+        "cache.test",
+        "GET",
+        "/a.css",
+        &[("Accept-Encoding", "gzip")],
+    )
+    .await;
+    let _ = request(
+        &addr,
+        "cache.test",
+        "GET",
+        "/a.css",
+        &[("Accept-Encoding", "br")],
+    )
+    .await;
+
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.expect("login");
+    let before = cache_card(&client).await;
+    assert_eq!(
+        before.get("memory_entries").map(String::as_str),
+        Some("2 entries"),
+        "the memory tier must hold both variants: {before:?}"
+    );
+
+    let table = admin_purge(
+        &client,
+        &[
+            ("scope", "path"),
+            ("host", "cache.test"),
+            ("path", "/a.css"),
+        ],
+    )
+    .await;
+    assert!(
+        catalog_rows(&table).await.is_empty(),
+        "the variants must not be listed any more"
+    );
+
+    let after = cache_card(&client).await;
+    assert_eq!(
+        after.get("memory_entries").map(String::as_str),
+        Some("0 entries"),
+        "the variants must be reclaimed: {after:?}"
+    );
+}
+
 /// A purge drops the query variants too.
 ///
 /// The key does not carry the query string, so `/a.css?v=1` and
-/// `/a.css?v=2` are one entry — and a purge of the path drops it.
+/// `/a.css?v=2` are one object — and a deletion of the path drops it.
 #[tokio::test]
 async fn cache_e2e_a_purge_drops_the_query_variants() {
     let backend = CountingBackend::start().await;
@@ -1193,8 +1387,17 @@ async fn cache_e2e_a_purge_drops_the_query_variants() {
     );
     assert_eq!(backend.count(), 1);
 
-    let response = request(&addr, "cache.test", "PURGE", "/a.css", &[]).await;
-    assert!(response.contains("200 OK"), "{response}");
+    let client = AdminClient::new(&ngx);
+    client.login("admin", "admin").await.expect("login");
+    admin_purge(
+        &client,
+        &[
+            ("scope", "path"),
+            ("host", "cache.test"),
+            ("path", "/a.css"),
+        ],
+    )
+    .await;
 
     let response = request(&addr, "cache.test", "GET", "/a.css?v=2", &[]).await;
     assert_eq!(

@@ -14,6 +14,7 @@
 //! that only changes the query string is not visible to the cache — is
 //! written down in `docs/design/cache.md`.
 
+use pangolin_core::cache::CacheEntryLabel;
 use pingora::cache::CacheKey;
 use pingora::cache::key::{CacheHashKey, HashBinary, hash_key};
 
@@ -72,6 +73,40 @@ pub fn digest(key: &CacheKey) -> u128 {
 /// matches the engine's own `CacheKey::combined`.
 pub fn digest_hex(digest: u128) -> String {
     format!("{digest:032x}")
+}
+
+/// Put the request's label into the key's extensions.
+///
+/// The label is the entry's own address: the storage is keyed by a
+/// digest and by nothing else, so an entry that does not carry its
+/// address cannot be listed — and the disk tier, the tier that
+/// survives a restart, could not be listed at all (issue #418).
+///
+/// The label travels in the key's **extensions** — a type map — rather
+/// than in the key's bytes: the bytes are hashed, and a label in them
+/// would change every digest the cache has ever written.
+pub fn set_label(key: &mut CacheKey, label: CacheEntryLabel) {
+    key.extensions.insert(label);
+}
+
+/// The label the key carries, if it has one.
+///
+/// A key without a label is a key the cache did not build — the
+/// storage answers for it without an address, and the catalog skips
+/// it.
+pub fn label(key: &CacheKey) -> Option<&CacheEntryLabel> {
+    key.extensions.get::<CacheEntryLabel>()
+}
+
+/// Whether the key names its path's **primary slot**.
+///
+/// The primary slot is the entry stored under the path's primary
+/// digest — the first variant stored for that path. The other
+/// encodings live under the combined digest `Blake2b(primary‖variance)`,
+/// and the engine tells the two apart by the variance the key carries
+/// (issue #418).
+pub fn is_primary(key: &CacheKey) -> bool {
+    key.get_variance_key().is_none()
 }
 
 #[cfg(test)]
